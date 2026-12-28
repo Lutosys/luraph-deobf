@@ -1,0 +1,1455 @@
+pub mod cleanup;
+pub mod dom;
+
+use std::collections::{HashMap, HashSet};
+
+use crate::deser::ProtoId;
+use crate::ir::{BlockId, IrFunc, IrVal, Terminator};
+use crate::opt::{
+    count_global_reg_uses, FuncLowerState, FuncSemInfo, LoweredBlock, OutExpr, OutLhs, OutStmt,
+};
+
+pub use dom::{CfgAnalysis, IrreducibleScc, NaturalLoop};
+
+#[derive(Clone, Copy)]
+struct LoopCtx {
+    loop_header: BlockId,
+    continue_bb: BlockId,
+    break_bb: Option<BlockId>,
+    for_body_bb: Option<BlockId>,
+}
+
+pub struct StructuredFunc {
+    pub proto_id: ProtoId,
+    pub name: String,
+    pub params: Vec<String>,
+    pub is_vararg: bool,
+    pub is_bootstrap: bool,
+    pub is_native_jit: bool,
+    pub locals: Vec<String>,
+    pub upvals_used: Vec<u32>,
+    pub uses_rt: bool,
+    pub uses_chunk: bool,
+    pub uses_regs_table: bool,
+    pub body: Vec<OutStmt>,
+}
+
+/// Rewrite Luraph's duplicate bottom-of-loop `ForNumStep` / `ForGenStep` back-edge blocks
+/// (identical `(body_bb, exit_bb)` to the canonical `For*Prep -> Jump(hdr)` header block)
+/// into plain `Terminator::Jump(hdr)` before dominator/loop analysis so every `for` loop
+/// has a single header with zero fake inner `while` or nested empty `for` loops.
+fn normalize_duplicate_for_steps(func: &IrFunc) -> Option<IrFunc> {
+    let mut for_headers: HashMap<(BlockId, BlockId), BlockId> = HashMap::new();
+    for bb in &func.blocks {
+        let is_prep = bb.ops.iter().any(|(_, op)| {
+            matches!(
+                op,
+                crate::ir::IrOp::ForNumPrep { .. } | crate::ir::IrOp::ForGenPrep { .. }
+            )
+        });
+        if is_prep {
+            if let Terminator::Jump(hdr) = bb.term {
+                if let Some(hbb) = func.blocks.get(hdr) {
+                    match hbb.term {
+                        Terminator::ForNumStep {
+                            body_bb, exit_bb, ..
+                        }
+                        | Terminator::ForGenStep {
+                            body_bb, exit_bb, ..
+                        } => {
+                            for_headers.insert((body_bb, exit_bb), hdr);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if for_headers.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    let mut cloned = func.clone();
+    for bb in &mut cloned.blocks {
+        match bb.term {
+            Terminator::ForNumStep {
+                body_bb, exit_bb, ..
+            }
+            | Terminator::ForGenStep {
+                body_bb, exit_bb, ..
+            } => {
+                if let Some(&hdr) = for_headers.get(&(body_bb, exit_bb)) {
+                    if bb.id != hdr {
+                        bb.term = Terminator::Jump(hdr);
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if changed {
+        Some(cloned)
+    } else {
+        None
+    }
+}
+
+/// Structure an optimized `IrFunc` into goto-free Luau `StructuredFunc` using dominator trees,
+/// post-dominator merge points, natural loops, localized state-machine fallback ONLY for
+/// genuinely irreducible multi-entry SCCs, and AST readability/scoping cleanup passes.
+pub fn structure_func(
+    orig_func: &IrFunc,
+    proto_names: HashMap<ProtoId, String>,
+    sem_info: Option<&FuncSemInfo>,
+) -> StructuredFunc {
+    let normalized = normalize_duplicate_for_steps(orig_func);
+    let func = normalized.as_ref().unwrap_or(orig_func);
+    let dom = CfgAnalysis::compute(func);
+    let global_uses = count_global_reg_uses(func);
+    let mut lower = FuncLowerState::build(func, proto_names, sem_info);
+
+    // Lower every reachable block's straight-line ops AND terminator expressions once
+    let mut lowered_blocks: Vec<LoweredBlock> = Vec::with_capacity(func.blocks.len());
+    for bb in &func.blocks {
+        if dom.reachable[bb.id] {
+            lowered_blocks.push(lower.lower_block_ops(bb, &global_uses));
+        } else {
+            lowered_blocks.push(LoweredBlock {
+                stmts: Vec::new(),
+                for_num_prep: None,
+                for_gen_prep: None,
+                term_cond: None,
+                term_return: None,
+                term_tailcall: None,
+            });
+        }
+    }
+
+    // Build map from `ForNumStep` / `ForGenStep` header block -> prep info from its entry predecessor,
+    // and fuse `v1, v2, v3 = pairs(t)` immediately preceding `ForGenPrep` straight into `for ... in pairs(t)`!
+    let mut for_num_info: HashMap<BlockId, (OutExpr, OutExpr, OutExpr)> = HashMap::new();
+    let mut for_gen_info: HashMap<BlockId, Vec<OutExpr>> = HashMap::new();
+    for bb in &func.blocks {
+        if let Some((_, ref s, ref l, ref st)) = lowered_blocks[bb.id].for_num_prep {
+            if let Terminator::Jump(tgt) = bb.term {
+                for_num_info.insert(tgt, (s.clone(), l.clone(), st.clone()));
+            }
+        }
+        if let Some((base_reg, ref iters)) = lowered_blocks[bb.id].for_gen_prep.clone() {
+            if let Terminator::Jump(tgt) = bb.term {
+                let n0 = lower.name_for_reg(base_reg);
+                let n1 = lower.name_for_reg(base_reg + 1);
+                let n2 = lower.name_for_reg(base_reg + 2);
+                // Check if this block (or its sole immediate jump predecessor when this block is empty)
+                // ends with `n0, n1, n2 = iter_call(...)`!
+                let mut fused: Option<Vec<OutExpr>> = None;
+                let try_pop_iter = |blk: &mut LoweredBlock| -> Option<Vec<OutExpr>> {
+                    let is_match = matches!(
+                        blk.stmts.last(),
+                        Some(OutStmt::Assign { targets, values })
+                        if targets.len() == 3
+                            && values.len() == 1
+                            && matches!(&targets[0], OutLhs::Var(a) if a == &n0)
+                            && matches!(&targets[1], OutLhs::Var(b) if b == &n1)
+                            && matches!(&targets[2], OutLhs::Var(c) if c == &n2)
+                    );
+                    if is_match {
+                        if let Some(OutStmt::Assign { values, .. }) = blk.stmts.pop() {
+                            return Some(values);
+                        }
+                    }
+                    None
+                };
+                if let Some(v) = try_pop_iter(&mut lowered_blocks[bb.id]) {
+                    fused = Some(v);
+                } else if lowered_blocks[bb.id].stmts.is_empty() && dom.preds[bb.id].len() == 1 {
+                    let pred_id = dom.preds[bb.id][0];
+                    if matches!(func.blocks[pred_id].term, Terminator::Jump(t) if t == bb.id) {
+                        if let Some(v) = try_pop_iter(&mut lowered_blocks[pred_id]) {
+                            fused = Some(v);
+                        }
+                    }
+                }
+                for_gen_info.insert(tgt, fused.unwrap_or_else(|| iters.clone()));
+            }
+        }
+    }
+
+    let n_blocks = func.blocks.len();
+    let mut structurer = RegionStructurer {
+        func,
+        dom: &dom,
+        lowered: &lowered_blocks,
+        lower: &mut lower,
+        for_num_info: &for_num_info,
+        for_gen_info: &for_gen_info,
+        structured_irred: HashSet::new(),
+        active_loops: HashSet::new(),
+        visit_counts: vec![0usize; n_blocks],
+        total_visits: 0,
+        max_total_visits: (n_blocks.saturating_mul(4)).clamp(256, 100_000),
+    };
+
+    let mut body = Vec::new();
+    if func.entry < func.blocks.len() {
+        let mut emitted = HashSet::new();
+        structurer.emit_region(func.entry, None, None, &mut emitted, 0, &mut body);
+    }
+
+    // Build parameter list (preserving resolved Roblox event parameter names)
+    let params = lower.param_names.clone();
+    let param_set: HashSet<&str> = params.iter().map(|s| s.as_str()).collect();
+
+    // Run AST readability passes: guard-clause flattening, Luraph numeric-for recovery,
+    // table literal fusion, trailing bare return cleanup, and scoped `local x = expr` placement!
+    let locals = cleanup::cleanup_and_scope_body(&mut body, &param_set);
+
+    let mut unused_locals_set: HashSet<String> = HashSet::new();
+    let mut upvals_set: HashSet<u32> = HashSet::new();
+    let mut uses_rt = false;
+    let mut uses_chunk = false;
+    let mut uses_regs_table = false;
+    collect_stmt_locals(
+        &body,
+        &param_set,
+        &mut unused_locals_set,
+        &mut upvals_set,
+        &mut uses_rt,
+        &mut uses_chunk,
+        &mut uses_regs_table,
+    );
+    let mut upvals_used: Vec<u32> = upvals_set.into_iter().collect();
+    upvals_used.sort_unstable();
+
+    StructuredFunc {
+        proto_id: func.proto_id,
+        name: func.name.clone(),
+        params,
+        is_vararg: func.is_vararg,
+        is_bootstrap: func.is_bootstrap,
+        is_native_jit: func.is_native_jit,
+        locals,
+        upvals_used,
+        uses_rt,
+        uses_chunk,
+        uses_regs_table,
+        body,
+    }
+}
+
+struct RegionStructurer<'a> {
+    func: &'a IrFunc,
+    dom: &'a CfgAnalysis,
+    lowered: &'a [LoweredBlock],
+    lower: &'a mut FuncLowerState,
+    for_num_info: &'a HashMap<BlockId, (OutExpr, OutExpr, OutExpr)>,
+    for_gen_info: &'a HashMap<BlockId, Vec<OutExpr>>,
+    structured_irred: HashSet<usize>,
+    active_loops: HashSet<BlockId>,
+    visit_counts: Vec<usize>,
+    total_visits: usize,
+    max_total_visits: usize,
+}
+
+const MAX_STRUCT_DEPTH: usize = 48;
+
+impl<'a> RegionStructurer<'a> {
+    fn is_in_loop(&self, b: BlockId, loop_ctx: Option<LoopCtx>) -> bool {
+        match loop_ctx {
+            Some(lctx) => self
+                .dom
+                .loops
+                .get(&lctx.loop_header)
+                .map_or(true, |lp| lp.body.contains(&b)),
+            None => true,
+        }
+    }
+
+    fn is_trivial_tail(&self, b: BlockId) -> bool {
+        if b >= self.func.blocks.len() {
+            return false;
+        }
+        if self.lowered[b].stmts.len() > 3 {
+            return false;
+        }
+        matches!(
+            self.func.blocks[b].term,
+            Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable
+        )
+    }
+
+    fn is_trivial_trampoline(&self, b: BlockId, stop_bb: Option<BlockId>) -> bool {
+        if b >= self.func.blocks.len() || self.lowered[b].stmts.len() > 2 {
+            return false;
+        }
+        matches!(self.func.blocks[b].term, Terminator::Jump(t) if Some(t) == stop_bb)
+    }
+
+    fn emit_region(
+        &mut self,
+        start_bb: BlockId,
+        stop_bb: Option<BlockId>,
+        loop_ctx: Option<LoopCtx>,
+        emitted: &mut HashSet<BlockId>,
+        depth: usize,
+        out: &mut Vec<OutStmt>,
+    ) {
+        let mut cur = start_bb;
+
+        loop {
+            if Some(cur) == stop_bb
+                || cur >= self.func.blocks.len()
+                || depth >= MAX_STRUCT_DEPTH
+                || self.total_visits >= self.max_total_visits
+            {
+                return;
+            }
+
+            // Loop back-edge / break / secondary-exit check
+            if let Some(lctx) = loop_ctx {
+                if cur == lctx.continue_bb {
+                    out.push(OutStmt::Continue);
+                    return;
+                }
+                if lctx.break_bb == Some(cur) {
+                    out.push(OutStmt::Break);
+                    return;
+                }
+                // Secondary exit outside the active loop body: allow inline emit ONLY for
+                // immediate Return/TailCall blocks so post-loop code is never duplicated inside a loop!
+                if !self.is_in_loop(cur, Some(lctx)) {
+                    if self.is_trivial_tail(cur) && self.visit_counts[cur] < 8 {
+                        self.visit_counts[cur] += 1;
+                        self.total_visits += 1;
+                        out.extend(self.lowered[cur].stmts.iter().cloned());
+                        match self.func.blocks[cur].term.clone() {
+                            Terminator::Return(rv) => {
+                                let vals = self.lowered[cur]
+                                    .term_return
+                                    .clone()
+                                    .unwrap_or_else(|| self.lower.lower_return_exprs(&rv));
+                                out.push(OutStmt::Return(vals));
+                            }
+                            Terminator::TailCall { func, args } => {
+                                let call = self.lowered[cur]
+                                    .term_tailcall
+                                    .clone()
+                                    .unwrap_or_else(|| self.lower.lower_tailcall_expr(&func, &args));
+                                out.push(OutStmt::Return(vec![call]));
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        out.push(OutStmt::Break);
+                    }
+                    return;
+                }
+            }
+
+            // Check if entering an irreducible multi-entry SCC!
+            if let Some(&scc_idx) = self.dom.node_to_irred.get(&cur) {
+                if !self.structured_irred.contains(&scc_idx) {
+                    self.structured_irred.insert(scc_idx);
+                    let exit = self.emit_irreducible_scc(scc_idx, cur, stop_bb, loop_ctx, out);
+                    match exit {
+                        Some(next_bb) if Some(next_bb) != stop_bb => {
+                            cur = next_bb;
+                            continue;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+
+            // Check if `cur` is the header of a Natural Loop not currently active!
+            if let Some(lp) = self.dom.loops.get(&cur) {
+                if !self.active_loops.contains(&cur) && self.visit_counts[cur] == 0 {
+                    self.active_loops.insert(cur);
+                    let next_after_loop = self.emit_natural_loop(lp.clone(), stop_bb, depth + 1, out);
+                    self.active_loops.remove(&cur);
+                    match next_after_loop {
+                        Some(ex) if Some(ex) != stop_bb => {
+                            cur = ex;
+                            continue;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+
+            // Prevent both intra-region cycles AND exponential cross-branch duplication!
+            let visit_cap = if self.is_trivial_tail(cur) {
+                6
+            } else if self.is_trivial_trampoline(cur, stop_bb) {
+                4
+            } else {
+                1
+            };
+            if !emitted.insert(cur) || self.visit_counts[cur] >= visit_cap {
+                return;
+            }
+            self.visit_counts[cur] += 1;
+            self.total_visits += 1;
+
+            // Emit this block's lowered statements
+            out.extend(self.lowered[cur].stmts.iter().cloned());
+
+            // Emit terminator control flow
+            let term = self.func.blocks[cur].term.clone();
+            match term {
+                Terminator::Jump(tgt) => {
+                    if Some(tgt) == stop_bb {
+                        return;
+                    }
+                    if let Some(lctx) = loop_ctx {
+                        if tgt == lctx.continue_bb {
+                            // Omit redundant trailing `continue` at the very end of a loop body
+                            return;
+                        }
+                        if lctx.break_bb == Some(tgt) {
+                            out.push(OutStmt::Break);
+                            return;
+                        }
+                    }
+                    cur = tgt;
+                }
+                Terminator::CondJump {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let cond_expr = self.lowered[cur]
+                        .term_cond
+                        .clone()
+                        .unwrap_or_else(|| self.lower.lower_cond_expr(&cond));
+                    let merge = self.choose_merge(cur, then_bb, else_bb, stop_bb, loop_ctx);
+
+                    let mut then_stmts = Vec::new();
+                    let mut else_stmts = Vec::new();
+
+                    let mut then_emitted = emitted.clone();
+                    self.emit_branch_edge(
+                        then_bb,
+                        merge.or(stop_bb),
+                        loop_ctx,
+                        &mut then_emitted,
+                        depth + 1,
+                        &mut then_stmts,
+                    );
+
+                    let mut else_emitted = emitted.clone();
+                    self.emit_branch_edge(
+                        else_bb,
+                        merge.or(stop_bb),
+                        loop_ctx,
+                        &mut else_emitted,
+                        depth + 1,
+                        &mut else_stmts,
+                    );
+
+                    push_clean_if(cond_expr, then_stmts, else_stmts, out);
+
+                    match merge {
+                        Some(m) if Some(m) != stop_bb => {
+                            cur = m;
+                        }
+                        _ => return,
+                    }
+                }
+                Terminator::ForNumStep {
+                    var_reg,
+                    body_bb,
+                    exit_bb,
+                } => {
+                    // Duplicate bottom-of-loop ForNumStep back-edge inside the same enclosing `for` loop!
+                    if let Some(lctx) = loop_ctx {
+                        if lctx.for_body_bb == Some(body_bb) && lctx.break_bb == Some(exit_bb) {
+                            return;
+                        }
+                    }
+                    // Standalone ForNumStep not caught as a loop header (rare single-shot)
+                    let vname = self.lower.name_for_reg(var_reg);
+                    let (start, limit, step) = self
+                        .for_num_info
+                        .get(&cur)
+                        .cloned()
+                        .unwrap_or((OutExpr::Num(1.0), OutExpr::Num(1.0), OutExpr::Num(1.0)));
+                    let mut body_stmts = Vec::new();
+                    let mut sub_emitted = HashSet::new();
+                    let inner_ctx = LoopCtx {
+                        loop_header: cur,
+                        continue_bb: cur,
+                        break_bb: Some(exit_bb),
+                        for_body_bb: Some(body_bb),
+                    };
+                    self.emit_region(
+                        body_bb,
+                        Some(cur),
+                        Some(inner_ctx),
+                        &mut sub_emitted,
+                        depth + 1,
+                        &mut body_stmts,
+                    );
+                    out.push(OutStmt::ForNum {
+                        var: vname,
+                        start,
+                        limit,
+                        step,
+                        body: body_stmts,
+                    });
+                    cur = exit_bb;
+                }
+                Terminator::ForGenStep {
+                    base_reg,
+                    var_regs,
+                    body_bb,
+                    exit_bb,
+                } => {
+                    // Duplicate bottom-of-loop ForGenStep back-edge inside the same enclosing `for` loop!
+                    if let Some(lctx) = loop_ctx {
+                        if lctx.for_body_bb == Some(body_bb) && lctx.break_bb == Some(exit_bb) {
+                            return;
+                        }
+                    }
+                    let vars: Vec<String> = var_regs
+                        .iter()
+                        .map(|&r| self.lower.name_for_reg(r))
+                        .collect();
+                    let iters = self.for_gen_info.get(&cur).cloned().unwrap_or_else(|| {
+                        vec![
+                            OutExpr::Var(self.lower.name_for_reg(base_reg)),
+                            OutExpr::Var(self.lower.name_for_reg(base_reg + 1)),
+                            OutExpr::Var(self.lower.name_for_reg(base_reg + 2)),
+                        ]
+                    });
+                    let mut body_stmts = Vec::new();
+                    let mut sub_emitted = HashSet::new();
+                    let inner_ctx = LoopCtx {
+                        loop_header: cur,
+                        continue_bb: cur,
+                        break_bb: Some(exit_bb),
+                        for_body_bb: Some(body_bb),
+                    };
+                    self.emit_region(
+                        body_bb,
+                        Some(cur),
+                        Some(inner_ctx),
+                        &mut sub_emitted,
+                        depth + 1,
+                        &mut body_stmts,
+                    );
+                    out.push(OutStmt::ForGen {
+                        vars,
+                        iters,
+                        body: body_stmts,
+                    });
+                    cur = exit_bb;
+                }
+                Terminator::Return(rv) => {
+                    let vals = self.lowered[cur]
+                        .term_return
+                        .clone()
+                        .unwrap_or_else(|| self.lower.lower_return_exprs(&rv));
+                    out.push(OutStmt::Return(vals));
+                    return;
+                }
+                Terminator::TailCall { func, args } => {
+                    let call = self.lowered[cur]
+                        .term_tailcall
+                        .clone()
+                        .unwrap_or_else(|| self.lower.lower_tailcall_expr(&func, &args));
+                    out.push(OutStmt::Return(vec![call]));
+                    return;
+                }
+                Terminator::IndirectJump { reg, targets } => {
+                    if targets.is_empty() {
+                        let rname = self.lower.name_for_reg(reg);
+                        out.push(OutStmt::Comment(format!(
+                            "unresolved indirect jump via {}",
+                            rname
+                        )));
+                        return;
+                    }
+                    let rname = self.lower.name_for_reg(reg);
+                    let mut cases_iter = targets.into_iter();
+                    if let Some((first_k, first_bb)) = cases_iter.next() {
+                        let first_cond = OutExpr::BinOp {
+                            op: crate::ir::IrBinOp::Eq,
+                            lhs: Box::new(OutExpr::Var(rname.clone())),
+                            rhs: Box::new(OutExpr::Num(first_k as f64)),
+                        };
+                        let mut then_body = Vec::new();
+                        let mut se = emitted.clone();
+                        self.emit_region(first_bb, stop_bb, loop_ctx, &mut se, depth + 1, &mut then_body);
+                        let mut elseifs = Vec::new();
+                        for (k, tbb) in cases_iter {
+                            let c = OutExpr::BinOp {
+                                op: crate::ir::IrBinOp::Eq,
+                                lhs: Box::new(OutExpr::Var(rname.clone())),
+                                rhs: Box::new(OutExpr::Num(k as f64)),
+                            };
+                            let mut eb = Vec::new();
+                            let mut se2 = emitted.clone();
+                            self.emit_region(tbb, stop_bb, loop_ctx, &mut se2, depth + 1, &mut eb);
+                            elseifs.push((c, eb));
+                        }
+                        out.push(OutStmt::If {
+                            cond: first_cond,
+                            then_body,
+                            elseifs,
+                            else_body: Vec::new(),
+                        });
+                    }
+                    return;
+                }
+                Terminator::Unreachable => return,
+            }
+        }
+    }
+
+    fn emit_branch_edge(
+        &mut self,
+        target: BlockId,
+        stop_bb: Option<BlockId>,
+        loop_ctx: Option<LoopCtx>,
+        emitted: &mut HashSet<BlockId>,
+        depth: usize,
+        out: &mut Vec<OutStmt>,
+    ) {
+        if Some(target) == stop_bb {
+            return;
+        }
+        if let Some(lctx) = loop_ctx {
+            if target == lctx.continue_bb {
+                out.push(OutStmt::Continue);
+                return;
+            }
+            if lctx.break_bb == Some(target) {
+                out.push(OutStmt::Break);
+                return;
+            }
+        }
+        self.emit_region(target, stop_bb, loop_ctx, emitted, depth, out);
+    }
+
+    fn is_valid_merge_cand(
+        &self,
+        cur: BlockId,
+        cand: BlockId,
+        stop_bb: Option<BlockId>,
+        loop_ctx: Option<LoopCtx>,
+    ) -> bool {
+        if cand == cur || cand >= self.func.blocks.len() || Some(cand) == stop_bb {
+            return false;
+        }
+        if self.visit_counts[cand] > 0 {
+            return false;
+        }
+        if self.dom.rpo_index[cand] <= self.dom.rpo_index[cur] {
+            return false;
+        }
+        if let Some(lctx) = loop_ctx {
+            if cand == lctx.continue_bb || lctx.break_bb == Some(cand) {
+                return false;
+            }
+            if !self.is_in_loop(cand, Some(lctx)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn forward_reachable(
+        &self,
+        start: BlockId,
+        cur_rpo: usize,
+        stop_bb: Option<BlockId>,
+        loop_ctx: Option<LoopCtx>,
+    ) -> HashSet<BlockId> {
+        let mut seen = HashSet::new();
+        if Some(start) == stop_bb || start >= self.func.blocks.len() {
+            return seen;
+        }
+        if let Some(lctx) = loop_ctx {
+            if start == lctx.continue_bb || lctx.break_bb == Some(start) || !self.is_in_loop(start, Some(lctx)) {
+                return seen;
+            }
+        }
+        let mut stack = vec![start];
+        seen.insert(start);
+        // Bounded BFS/DFS within the current forward region
+        while let Some(u) = stack.pop() {
+            if seen.len() >= 1024 {
+                break;
+            }
+            for &s in &self.dom.succs[u] {
+                if Some(s) == stop_bb || s >= self.func.blocks.len() {
+                    continue;
+                }
+                if self.dom.rpo_index[s] <= cur_rpo {
+                    continue;
+                }
+                if let Some(lctx) = loop_ctx {
+                    if s == lctx.continue_bb || lctx.break_bb == Some(s) || !self.is_in_loop(s, Some(lctx)) {
+                        continue;
+                    }
+                }
+                if seen.insert(s) {
+                    stack.push(s);
+                }
+            }
+        }
+        seen
+    }
+
+    fn choose_merge(
+        &self,
+        bb: BlockId,
+        then_bb: BlockId,
+        else_bb: BlockId,
+        stop_bb: Option<BlockId>,
+        loop_ctx: Option<LoopCtx>,
+    ) -> Option<BlockId> {
+        // 1. Immediate post-dominator (exact when neither arm has an early return/break)
+        if let Some(cand) = self.dom.ipdom.get(bb).copied().flatten() {
+            if self.is_valid_merge_cand(bb, cand, stop_bb, loop_ctx) {
+                return Some(cand);
+            }
+        }
+
+        // 2. Forward-reachability reconvergence fallback (handles early returns/breaks cleanly
+        //    so sequential guard `if` blocks merge linearly instead of duplicating 2^N times!)
+        let cur_rpo = self.dom.rpo_index[bb];
+        let r_then = self.forward_reachable(then_bb, cur_rpo, stop_bb, loop_ctx);
+        let r_else = self.forward_reachable(else_bb, cur_rpo, stop_bb, loop_ctx);
+
+        // Direct one-arm fallthrough: `if cond then ... end; <else_bb>`
+        if r_then.contains(&else_bb)
+            && !r_else.contains(&then_bb)
+            && self.is_valid_merge_cand(bb, else_bb, stop_bb, loop_ctx)
+        {
+            return Some(else_bb);
+        }
+        // Symmetric one-arm fallthrough: `if not cond then ... end; <then_bb>`
+        if r_else.contains(&then_bb)
+            && !r_then.contains(&else_bb)
+            && self.is_valid_merge_cand(bb, then_bb, stop_bb, loop_ctx)
+        {
+            return Some(then_bb);
+        }
+
+        // General reconvergence: pick earliest valid RPO block in `r_then ∩ r_else`,
+        // preferring non-leaf continuation blocks over shared immediate-return blocks.
+        let mut best_cont: Option<BlockId> = None;
+        let mut best_any: Option<BlockId> = None;
+        for &m in &r_then {
+            if !r_else.contains(&m) || !self.is_valid_merge_cand(bb, m, stop_bb, loop_ctx) {
+                continue;
+            }
+            if best_any.map_or(true, |b| self.dom.rpo_index[m] < self.dom.rpo_index[b]) {
+                best_any = Some(m);
+            }
+            if !self.is_trivial_tail(m)
+                && best_cont.map_or(true, |b| self.dom.rpo_index[m] < self.dom.rpo_index[b])
+            {
+                best_cont = Some(m);
+            }
+        }
+        best_cont.or(best_any)
+    }
+
+    fn emit_natural_loop(
+        &mut self,
+        lp: NaturalLoop,
+        outer_stop: Option<BlockId>,
+        depth: usize,
+        out: &mut Vec<OutStmt>,
+    ) -> Option<BlockId> {
+        let header = lp.header;
+        self.visit_counts[header] += 1;
+        self.total_visits += 1;
+        let primary_exit = lp
+            .exits
+            .iter()
+            .copied()
+            .find(|&e| Some(e) != outer_stop)
+            .or_else(|| lp.exits.first().copied());
+
+        let hdr_term = self.func.blocks[header].term.clone();
+        let hdr_stmts = &self.lowered[header].stmts;
+
+        // 1) Numeric `for` loop (`ForNumStep` at header)
+        if let Terminator::ForNumStep {
+            var_reg,
+            body_bb,
+            exit_bb,
+        } = hdr_term
+        {
+            let vname = self.lower.name_for_reg(var_reg);
+            let (start, limit, step) = self
+                .for_num_info
+                .get(&header)
+                .cloned()
+                .unwrap_or((OutExpr::Num(1.0), OutExpr::Num(1.0), OutExpr::Num(1.0)));
+            let mut body_stmts = Vec::new();
+            let mut sub_emitted = HashSet::new();
+            let inner_ctx = LoopCtx {
+                loop_header: header,
+                continue_bb: header,
+                break_bb: Some(exit_bb),
+                for_body_bb: Some(body_bb),
+            };
+            self.emit_region(
+                body_bb,
+                Some(header),
+                Some(inner_ctx),
+                &mut sub_emitted,
+                depth + 1,
+                &mut body_stmts,
+            );
+            out.push(OutStmt::ForNum {
+                var: vname,
+                start,
+                limit,
+                step,
+                body: body_stmts,
+            });
+            return Some(exit_bb);
+        }
+
+        // 2) Generic `for` loop (`ForGenStep` at header)
+        if let Terminator::ForGenStep {
+            base_reg,
+            var_regs,
+            body_bb,
+            exit_bb,
+        } = hdr_term
+        {
+            let vars: Vec<String> = var_regs
+                .iter()
+                .map(|&r| self.lower.name_for_reg(r))
+                .collect();
+            let iters = self.for_gen_info.get(&header).cloned().unwrap_or_else(|| {
+                vec![
+                    OutExpr::Var(self.lower.name_for_reg(base_reg)),
+                    OutExpr::Var(self.lower.name_for_reg(base_reg + 1)),
+                    OutExpr::Var(self.lower.name_for_reg(base_reg + 2)),
+                ]
+            });
+            let mut body_stmts = Vec::new();
+            let mut sub_emitted = HashSet::new();
+            let inner_ctx = LoopCtx {
+                loop_header: header,
+                continue_bb: header,
+                break_bb: Some(exit_bb),
+                for_body_bb: Some(body_bb),
+            };
+            self.emit_region(
+                body_bb,
+                Some(header),
+                Some(inner_ctx),
+                &mut sub_emitted,
+                depth + 1,
+                &mut body_stmts,
+            );
+            out.push(OutStmt::ForGen {
+                vars,
+                iters,
+                body: body_stmts,
+            });
+            return Some(exit_bb);
+        }
+
+        // 3) Clean `while cond do ... end` (header has no side-effecting ops and exits via CondJump!)
+        if hdr_stmts.is_empty() {
+            if let Terminator::CondJump {
+                cond,
+                then_bb,
+                else_bb,
+            } = hdr_term.clone()
+            {
+                let then_in = lp.body.contains(&then_bb);
+                let else_in = lp.body.contains(&else_bb);
+                if then_in && !else_in {
+                    let cond_e = self.lowered[header]
+                        .term_cond
+                        .clone()
+                        .unwrap_or_else(|| self.lower.lower_cond_expr(&cond));
+                    let mut body_stmts = Vec::new();
+                    let mut sub_emitted = HashSet::new();
+                    let inner_ctx = LoopCtx {
+                        loop_header: header,
+                        continue_bb: header,
+                        break_bb: Some(else_bb),
+                        for_body_bb: None,
+                    };
+                    self.emit_region(
+                        then_bb,
+                        Some(header),
+                        Some(inner_ctx),
+                        &mut sub_emitted,
+                        depth + 1,
+                        &mut body_stmts,
+                    );
+                    out.push(OutStmt::While {
+                        cond: cond_e,
+                        body: body_stmts,
+                    });
+                    return Some(else_bb);
+                } else if else_in && !then_in {
+                    let cond_e = self.lowered[header]
+                        .term_cond
+                        .clone()
+                        .map(invert_out_expr)
+                        .unwrap_or_else(|| self.lower.lower_cond_expr(&cond.invert()));
+                    let mut body_stmts = Vec::new();
+                    let mut sub_emitted = HashSet::new();
+                    let inner_ctx = LoopCtx {
+                        loop_header: header,
+                        continue_bb: header,
+                        break_bb: Some(then_bb),
+                        for_body_bb: None,
+                    };
+                    self.emit_region(
+                        else_bb,
+                        Some(header),
+                        Some(inner_ctx),
+                        &mut sub_emitted,
+                        depth + 1,
+                        &mut body_stmts,
+                    );
+                    out.push(OutStmt::While {
+                        cond: cond_e,
+                        body: body_stmts,
+                    });
+                    return Some(then_bb);
+                }
+            }
+        }
+
+        // 4) Single-block `repeat ... until cond` loop (`header` jumps back to `header` on one arm!)
+        if lp.body.len() == 1 {
+            if let Terminator::CondJump {
+                cond,
+                then_bb,
+                else_bb,
+            } = hdr_term.clone()
+            {
+                if then_bb == header && else_bb != header {
+                    let until_e = self.lowered[header]
+                        .term_cond
+                        .clone()
+                        .map(invert_out_expr)
+                        .unwrap_or_else(|| self.lower.lower_cond_expr(&cond.invert()));
+                    out.push(OutStmt::Repeat {
+                        body: hdr_stmts.clone(),
+                        cond: until_e,
+                    });
+                    return Some(else_bb);
+                } else if else_bb == header && then_bb != header {
+                    let until_e = self.lowered[header]
+                        .term_cond
+                        .clone()
+                        .unwrap_or_else(|| self.lower.lower_cond_expr(&cond));
+                    out.push(OutStmt::Repeat {
+                        body: hdr_stmts.clone(),
+                        cond: until_e,
+                    });
+                    return Some(then_bb);
+                }
+            }
+        }
+
+        // 5) General loop: `while true do <header + body> end` with explicit `break` / `continue`!
+        let mut body_stmts = Vec::new();
+        let mut sub_emitted = HashSet::new();
+        let inner_ctx = LoopCtx {
+            loop_header: header,
+            continue_bb: header,
+            break_bb: primary_exit,
+            for_body_bb: None,
+        };
+        // Emit header body + branch inside `while true`
+        sub_emitted.insert(header);
+        body_stmts.extend(hdr_stmts.iter().cloned());
+        match hdr_term {
+            Terminator::Jump(tgt) => {
+                if tgt != header {
+                    self.emit_region(
+                        tgt,
+                        Some(header),
+                        Some(inner_ctx),
+                        &mut sub_emitted,
+                        depth + 1,
+                        &mut body_stmts,
+                    );
+                }
+            }
+            Terminator::CondJump {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let cond_e = self.lowered[header]
+                    .term_cond
+                    .clone()
+                    .unwrap_or_else(|| self.lower.lower_cond_expr(&cond));
+                let then_in = lp.body.contains(&then_bb);
+                let else_in = lp.body.contains(&else_bb);
+                if then_in && !else_in {
+                    // `if not cond then break end; <then_body>`
+                    let inv = invert_out_expr(cond_e);
+                    body_stmts.push(OutStmt::If {
+                        cond: inv,
+                        then_body: vec![OutStmt::Break],
+                        elseifs: Vec::new(),
+                        else_body: Vec::new(),
+                    });
+                    if then_bb != header {
+                        self.emit_region(
+                            then_bb,
+                            Some(header),
+                            Some(inner_ctx),
+                            &mut sub_emitted,
+                            depth + 1,
+                            &mut body_stmts,
+                        );
+                    }
+                    out.push(OutStmt::While {
+                        cond: OutExpr::Bool(true),
+                        body: body_stmts,
+                    });
+                    return Some(else_bb);
+                } else if else_in && !then_in {
+                    body_stmts.push(OutStmt::If {
+                        cond: cond_e,
+                        then_body: vec![OutStmt::Break],
+                        elseifs: Vec::new(),
+                        else_body: Vec::new(),
+                    });
+                    if else_bb != header {
+                        self.emit_region(
+                            else_bb,
+                            Some(header),
+                            Some(inner_ctx),
+                            &mut sub_emitted,
+                            depth + 1,
+                            &mut body_stmts,
+                        );
+                    }
+                    out.push(OutStmt::While {
+                        cond: OutExpr::Bool(true),
+                        body: body_stmts,
+                    });
+                    return Some(then_bb);
+                } else {
+                    // Both arms stay in loop: emit regular `if/else` inside `while true`
+                    let merge = self.choose_merge(header, then_bb, else_bb, Some(header), Some(inner_ctx));
+                    let mut ts = Vec::new();
+                    let mut es = Vec::new();
+                    let mut te = sub_emitted.clone();
+                    self.emit_branch_edge(then_bb, merge.or(Some(header)), Some(inner_ctx), &mut te, depth + 1, &mut ts);
+                    let mut ee = sub_emitted.clone();
+                    self.emit_branch_edge(else_bb, merge.or(Some(header)), Some(inner_ctx), &mut ee, depth + 1, &mut es);
+                    push_clean_if(cond_e, ts, es, &mut body_stmts);
+                    if let Some(m) = merge {
+                        if lp.body.contains(&m) {
+                            self.emit_region(m, Some(header), Some(inner_ctx), &mut sub_emitted, depth + 1, &mut body_stmts);
+                        }
+                    }
+                }
+            }
+            Terminator::Return(rv) => {
+                let vals = self.lowered[header]
+                    .term_return
+                    .clone()
+                    .unwrap_or_else(|| self.lower.lower_return_exprs(&rv));
+                body_stmts.push(OutStmt::Return(vals));
+            }
+            Terminator::TailCall { func, args } => {
+                let call = self.lowered[header]
+                    .term_tailcall
+                    .clone()
+                    .unwrap_or_else(|| self.lower.lower_tailcall_expr(&func, &args));
+                body_stmts.push(OutStmt::Return(vec![call]));
+            }
+            _ => {
+                body_stmts.push(OutStmt::Break);
+            }
+        }
+
+        out.push(OutStmt::While {
+            cond: OutExpr::Bool(true),
+            body: body_stmts,
+        });
+        primary_exit
+    }
+
+    /// Localized state-machine dispatch ONLY for genuinely irreducible multi-entry SCCs.
+    fn emit_irreducible_scc(
+        &mut self,
+        scc_idx: usize,
+        entry_bb: BlockId,
+        outer_stop: Option<BlockId>,
+        _loop_ctx: Option<LoopCtx>,
+        out: &mut Vec<OutStmt>,
+    ) -> Option<BlockId> {
+        let scc = self.dom.irreducible_sccs[scc_idx].clone();
+        let state_var = format!("_state_{}", scc_idx);
+        let primary_exit = scc
+            .exits
+            .iter()
+            .copied()
+            .find(|&e| Some(e) != outer_stop)
+            .or_else(|| scc.exits.first().copied());
+
+        let mut sorted_nodes: Vec<BlockId> = scc.nodes.iter().copied().collect();
+        sorted_nodes.sort_unstable();
+
+        let mut cases: Vec<(usize, Vec<OutStmt>)> = Vec::with_capacity(sorted_nodes.len());
+        for b in sorted_nodes {
+            let mut stmts = self.lowered[b].stmts.clone();
+            let term = self.func.blocks[b].term.clone();
+            let emit_transition = |tgt: BlockId, s_var: &str, nodes: &HashSet<BlockId>| -> OutStmt {
+                if nodes.contains(&tgt) {
+                    OutStmt::Assign {
+                        targets: vec![OutLhs::Var(s_var.to_string())],
+                        values: vec![OutExpr::Num(tgt as f64)],
+                    }
+                } else {
+                    OutStmt::Break
+                }
+            };
+            match term {
+                Terminator::Jump(t) => {
+                    stmts.push(emit_transition(t, &state_var, &scc.nodes));
+                }
+                Terminator::CondJump {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let ce = self.lowered[b]
+                        .term_cond
+                        .clone()
+                        .unwrap_or_else(|| self.lower.lower_cond_expr(&cond));
+                    let ts = vec![emit_transition(then_bb, &state_var, &scc.nodes)];
+                    let es = vec![emit_transition(else_bb, &state_var, &scc.nodes)];
+                    push_clean_if(ce, ts, es, &mut stmts);
+                }
+                Terminator::ForNumStep { body_bb, exit_bb, .. }
+                | Terminator::ForGenStep { body_bb, exit_bb, .. } => {
+                    stmts.push(emit_transition(body_bb, &state_var, &scc.nodes));
+                    let _ = exit_bb;
+                }
+                Terminator::Return(rv) => {
+                    let vals = self.lowered[b]
+                        .term_return
+                        .clone()
+                        .unwrap_or_else(|| self.lower.lower_return_exprs(&rv));
+                    stmts.push(OutStmt::Return(vals));
+                }
+                Terminator::TailCall { func, args } => {
+                    let call = self.lowered[b]
+                        .term_tailcall
+                        .clone()
+                        .unwrap_or_else(|| self.lower.lower_tailcall_expr(&func, &args));
+                    stmts.push(OutStmt::Return(vec![call]));
+                }
+                Terminator::IndirectJump { reg, targets } => {
+                    if targets.is_empty() {
+                        stmts.push(OutStmt::Break);
+                    } else {
+                        let rname = self.lower.name_for_reg(reg);
+                        let mut it = targets.into_iter();
+                        if let Some((k0, t0)) = it.next() {
+                            let c0 = OutExpr::BinOp {
+                                op: crate::ir::IrBinOp::Eq,
+                                lhs: Box::new(OutExpr::Var(rname.clone())),
+                                rhs: Box::new(OutExpr::Num(k0 as f64)),
+                            };
+                            let tb = vec![emit_transition(t0, &state_var, &scc.nodes)];
+                            let elseifs: Vec<_> = it
+                                .map(|(k, t)| {
+                                    (
+                                        OutExpr::BinOp {
+                                            op: crate::ir::IrBinOp::Eq,
+                                            lhs: Box::new(OutExpr::Var(rname.clone())),
+                                            rhs: Box::new(OutExpr::Num(k as f64)),
+                                        },
+                                        vec![emit_transition(t, &state_var, &scc.nodes)],
+                                    )
+                                })
+                                .collect();
+                            stmts.push(OutStmt::If {
+                                cond: c0,
+                                then_body: tb,
+                                elseifs,
+                                else_body: vec![OutStmt::Break],
+                            });
+                        }
+                    }
+                }
+                Terminator::Unreachable => {
+                    stmts.push(OutStmt::Break);
+                }
+            }
+            cases.push((b, stmts));
+        }
+
+        out.push(OutStmt::Irreducible {
+            state_var,
+            init_state: entry_bb,
+            cases,
+        });
+        primary_exit
+    }
+}
+
+fn push_clean_if(
+    cond: OutExpr,
+    then_body: Vec<OutStmt>,
+    else_body: Vec<OutStmt>,
+    out: &mut Vec<OutStmt>,
+) {
+    if then_body.is_empty() && else_body.is_empty() {
+        return;
+    }
+    // Invert if `then` is empty and `else` is non-empty
+    if then_body.is_empty() && !else_body.is_empty() {
+        let inv = invert_out_expr(cond);
+        out.push(OutStmt::If {
+            cond: inv,
+            then_body: else_body,
+            elseifs: Vec::new(),
+            else_body: Vec::new(),
+        });
+        return;
+    }
+    // Flatten `else { if ... end }` into clean `elseif` chain!
+    if else_body.len() == 1 && matches!(else_body[0], OutStmt::If { .. }) {
+        let OutStmt::If {
+            cond: ec,
+            then_body: et,
+            elseifs: mut ee,
+            else_body: eb,
+        } = else_body.into_iter().next().unwrap()
+        else {
+            unreachable!();
+        };
+        let mut chain = Vec::with_capacity(1 + ee.len());
+        chain.push((ec, et));
+        chain.append(&mut ee);
+        out.push(OutStmt::If {
+            cond,
+            then_body,
+            elseifs: chain,
+            else_body: eb,
+        });
+        return;
+    }
+    out.push(OutStmt::If {
+        cond,
+        then_body,
+        elseifs: Vec::new(),
+        else_body,
+    });
+}
+
+fn invert_out_expr(e: OutExpr) -> OutExpr {
+    match e {
+        OutExpr::UnOp {
+            op: crate::ir::IrUnOp::Not,
+            val,
+        } => *val,
+        OutExpr::BinOp { op, lhs, rhs } => {
+            if let Some(inv) = op.invert_cmp() {
+                OutExpr::BinOp { op: inv, lhs, rhs }
+            } else {
+                OutExpr::UnOp {
+                    op: crate::ir::IrUnOp::Not,
+                    val: Box::new(OutExpr::BinOp { op, lhs, rhs }),
+                }
+            }
+        }
+        other => OutExpr::UnOp {
+            op: crate::ir::IrUnOp::Not,
+            val: Box::new(other),
+        },
+    }
+}
+
+fn collect_stmt_locals(
+    stmts: &[OutStmt],
+    params: &HashSet<&str>,
+    locals: &mut HashSet<String>,
+    upvals: &mut HashSet<u32>,
+    uses_rt: &mut bool,
+    uses_chunk: &mut bool,
+    uses_regs: &mut bool,
+) {
+    for s in stmts {
+        match s {
+            OutStmt::Assign { targets, values } => {
+                for t in targets {
+                    match t {
+                        OutLhs::Var(n) => {
+                            if !params.contains(n.as_str()) {
+                                locals.insert(n.clone());
+                            }
+                        }
+                        OutLhs::Upval(u) => {
+                            upvals.insert(*u);
+                        }
+                        OutLhs::Index(b, k) => {
+                            collect_expr_locals(b, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                            collect_expr_locals(k, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                        }
+                        OutLhs::Global(_) => {}
+                    }
+                }
+                for v in values {
+                    collect_expr_locals(v, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                }
+            }
+            OutStmt::ExprCall(e) => {
+                collect_expr_locals(e, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+            OutStmt::Return(vs) => {
+                for v in vs {
+                    collect_expr_locals(v, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                }
+            }
+            OutStmt::If {
+                cond,
+                then_body,
+                elseifs,
+                else_body,
+            } => {
+                collect_expr_locals(cond, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                collect_stmt_locals(then_body, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                for (ec, eb) in elseifs {
+                    collect_expr_locals(ec, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                    collect_stmt_locals(eb, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                }
+                collect_stmt_locals(else_body, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+            OutStmt::While { cond, body } | OutStmt::Repeat { body, cond } => {
+                collect_expr_locals(cond, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                collect_stmt_locals(body, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+            OutStmt::ForNum {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                collect_expr_locals(start, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                collect_expr_locals(limit, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                collect_expr_locals(step, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                collect_stmt_locals(body, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+            OutStmt::ForGen { iters, body, .. } => {
+                for i in iters {
+                    collect_expr_locals(i, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                }
+                collect_stmt_locals(body, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+            OutStmt::Irreducible { cases, .. } => {
+                for (_, cbody) in cases {
+                    collect_stmt_locals(cbody, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                }
+            }
+            OutStmt::LocalAssign { values, .. } => {
+                for v in values {
+                    collect_expr_locals(v, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                }
+            }
+            OutStmt::LocalDecl(_) | OutStmt::Break | OutStmt::Continue | OutStmt::Comment(_) => {}
+        }
+    }
+}
+
+fn collect_expr_locals(
+    e: &OutExpr,
+    params: &HashSet<&str>,
+    locals: &mut HashSet<String>,
+    upvals: &mut HashSet<u32>,
+    uses_rt: &mut bool,
+    uses_chunk: &mut bool,
+    uses_regs: &mut bool,
+) {
+    match e {
+        OutExpr::Var(n) => {
+            if n == "_LPH_RT" {
+                *uses_rt = true;
+            } else if n == "_LPH_CHUNK" {
+                *uses_chunk = true;
+            } else if n == "_regs" {
+                *uses_regs = true;
+            } else if !params.contains(n.as_str()) {
+                locals.insert(n.clone());
+            }
+        }
+        OutExpr::Upval(u) => {
+            upvals.insert(*u);
+        }
+        OutExpr::BinOp { lhs, rhs, .. } => {
+            collect_expr_locals(lhs, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            collect_expr_locals(rhs, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+        }
+        OutExpr::UnOp { val, .. }
+        | OutExpr::UnpackPack(val)
+        | OutExpr::UnpackSlice(val, _) => {
+            collect_expr_locals(val, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+        }
+        OutExpr::Index { base, key } => {
+            collect_expr_locals(base, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            collect_expr_locals(key, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+        }
+        OutExpr::Call { func, args } => {
+            collect_expr_locals(func, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            for a in args {
+                collect_expr_locals(a, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+        }
+        OutExpr::MethodCall { obj, args, .. } => {
+            collect_expr_locals(obj, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            for a in args {
+                collect_expr_locals(a, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+        }
+        OutExpr::Table(fs) => {
+            for (k, v) in fs {
+                if let Some(ke) = k {
+                    collect_expr_locals(ke, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+                }
+                collect_expr_locals(v, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Tag non-root VM prototypes that directly introspect VM internals (`Chunk` / `VmInternal`)
+/// as internal Stage-2.5 bootstrap helpers.
+pub fn is_vm_bootstrap_func(func: &IrFunc, root_proto_id: ProtoId) -> bool {
+    if func.proto_id == root_proto_id {
+        return false;
+    }
+    if func.is_bootstrap {
+        return true;
+    }
+    for bb in &func.blocks {
+        for (_, op) in &bb.ops {
+            if let crate::ir::IrOp::Move { src, .. } = op {
+                if matches!(src, IrVal::Chunk | IrVal::VmInternal(_)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

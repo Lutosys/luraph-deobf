@@ -1,0 +1,111 @@
+# luraph_deobf
+
+Pure-Rust static deobfuscator and devirtualizer for **Luraph Obfuscator v15.2** (Luau / Roblox). Built on Rust edition 2021 with zero external crate dependencies.
+
+## Features
+
+- **Stage 1 (`src/stage1/`)**: Strict Luau lexer/parser and custom LZMA unpacker for Stage-1 compressed payloads, standalone VM detection, and uncompressed Stage-2 scripts.
+- **Stage 2 (`src/deser/`)**: Sandboxed pure-data Luau deserializer extracting VM proto tables, constant pools, upvalue wiring, and `LPH_JIT` native functions.
+- **Stage 2.5 (`src/vm_exec/`)**: Stackless Chunk-1 bootstrap unpacker with a deterministic Roblox/Luau environment (`Path2D`, `Instance`, `Enum`, `Vector3`, `CFrame`, `UDim2`, `Random`, `utf8.nfcnormalize`/`nfdnormalize`, `coroutine`, `pcall`/`xpcall`). Halts strictly before executing any Chunk-2 user instruction (`EvalError::UserEntryReached`) and detects remote key-gated loaders without making network requests.
+- **Stage 3 (`src/vm/`)**: AST-to-IR VM dispatcher and opcode handler lifter (`XorshiftBlockDecrypt`, `DynamicOpUnpack`, `LazyBufferXor`, control-flow & arithmetic/table/call templates).
+- **Stage 4–5 (`src/cfg/`, `src/cff/`)**: Key-aware multi-dispatcher CFG builder, static SMC decryption, interprocedural key-weaving summaries, fallback `JumpReg` / dynamic-key hint recovery, and native `LPH_JIT` control-flow unflattening.
+- **Stage 6 (`src/opt/`, `src/structurer/`, `src/codegen/`)**: SSA dataflow & copy/expression propagation, Roblox API semantic typing (`roblox_api.rs`, `roblox_enums.rs`), dominator/post-dominator region structuring (`for`/`while`/`repeat`/`if-elseif-else`, guard-clause flattening, scoped `local` placement), precedence-aware Luau emission, and built-in Luau re-parse validation.
+
+## Requirements
+
+- Rust toolchain (`rustc` / `cargo`, stable or nightly, edition 2021). Zero external crates are fetched during build.
+
+## Build
+
+```bash
+cargo build --release
+```
+
+The compiled binary is written to:
+- Linux / macOS: `target/release/luraph_deobf`
+- Windows: `target\release\luraph_deobf.exe`
+
+### Cross-compiling a static Linux x86_64 binary (optional)
+
+Because `luraph_deobf` depends only on `std`, it can be cross-compiled with `rust-lld`:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C target-feature=+crt-static" \
+  cargo build --release --target x86_64-unknown-linux-musl --bin luraph_deobf
+```
+
+## Usage
+
+```text
+luraph_deobf <input.lua|dir> [-o <out_file|out_dir>] [options]
+```
+
+### Single File
+
+Print deobfuscated Luau to stdout:
+
+```bash
+./target/release/luraph_deobf script.luau
+```
+
+Write output to a file with summary statistics on stderr:
+
+```bash
+./target/release/luraph_deobf script.luau -o script_deobf.luau --stats
+```
+
+### Batch Directory Mode
+
+Deobfuscate an entire directory of `.lua` / `.luau` scripts in parallel:
+
+```bash
+./target/release/luraph_deobf ./samples -o ./output --stats --jobs 4
+```
+
+### CLI Options
+
+| Flag | Description |
+|---|---|
+| `-o, --output <path>` | Output file path (single-file mode) or output directory (directory mode). Defaults to stdout for single files. |
+| `--stats` | Print per-file and aggregate metrics (Chunk-2 unpack status, proto/block/op lift coverage, SMC counts, Luau re-parse check, timing) to stderr. |
+| `-j, --jobs <N>` | Number of worker threads in directory mode (default: available CPU parallelism). |
+| `--keep-bootstrap` | Keep Chunk-1 bootstrap/anti-tamper protos alongside unpacked Chunk-2 user protos. |
+| `--no-unpack` | Skip Stage-2.5 Chunk-2 unpacking and lift Chunk #1 directly. |
+| `--dump-stage2` | Dump the Stage-1 LZMA-unpacked Stage-2 Luau VM wrapper. |
+| `--dump-disasm` | Dump lifted IR basic blocks and instructions instead of emitting Luau source. |
+| `--dump-ir` | Dump IR output. |
+| `-h, --help` | Print CLI usage. |
+
+### Optional Environment Variable
+
+- `LURAPH_MAX_VM_STEPS`: Override the default `5_000_000` Stage-2.5 bootstrap VM step cap (for example, `LURAPH_MAX_VM_STEPS=10000000`).
+
+## Output Notes
+
+Each deobfuscated `.luau` file begins with a header reporting:
+- `Stage-2.5: Unpacked Chunk #2 (...)` when a self-contained two-layer script's real user chunk was unpacked.
+- `Stage-2.5: Fallback Chunk #1 (remote key-gated loader ...)` when the script is a cloud/key-gated loader whose final payload is fetched from a remote endpoint (blocked offline; the endpoint URL is reported in the header).
+- `Protos`, `Blocks`, `Ops lifted`, and resolved `SMC` counts.
+
+## Project Layout
+
+```text
+Cargo.toml
+src/
+├── main.rs            # CLI driver & parallel directory runner
+├── lib.rs             # Crate module exports
+├── luau/              # Luau lexer, AST, recursive-descent parser
+├── stage1/            # Stage-1 classifier & LZMA unpacker
+├── deser/             # Sandboxed pure-data Stage-2 deserializer
+├── vm/                # VM factory role analyzer, dispatcher & IR lifter
+├── vm_exec/           # Stage-2.5 Chunk-1 stackless VM & Roblox environment
+├── cfg/               # Key-aware CFG builder, SMC resolver, Unicode NFC/NFD
+├── cff/               # Native LPH_JIT control-flow unflattener
+├── ir/                # IR definitions & disassembly formatter
+├── opt/               # SSA optimization, dead-store elimination & Roblox typing
+├── structurer/        # Dominators, natural loops, region structurer & cleanup
+├── codegen/           # Precedence-aware Luau emitter & static ISA reports
+├── roblox_api.rs      # Roblox class/member/event metadata tables
+└── roblox_enums.rs    # Roblox Enum item lookup tables
+```
