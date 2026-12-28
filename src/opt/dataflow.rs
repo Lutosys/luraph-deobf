@@ -22,20 +22,45 @@ use crate::roblox_api;
 ///    - Flow-sensitive backward liveness dead-store elimination + dead call-return trimming + dead local-table elimination.
 /// 4. Disjoint live-range web splitting via Reaching Definitions + Union-Find so reused VM registers split into clean distinct variables.
 /// Compute the set of upvalue indices mutated (`SetUpval`) by each proto (transitively through
-/// `ParentUpval` captures). Any `OpenReg(r)` captured ONLY by protos that never write to that slot
-/// is read-only from child closures, allowing `UDim2.new`, `task.spawn`, `fn_K`, etc. to propagate
-/// cleanly across calls!
+/// `ParentUpval` captures), normalized to 1-based slot indices (`1..=upvals.len()`, matching
+/// Luraph's 1-based Lua upvalue table indexing). Any `OpenReg(r)` captured ONLY by protos that
+/// never write to that slot is read-only from child closures, allowing `UDim2.new`, `task.spawn`,
+/// `fn_K`, etc. to propagate cleanly across calls without falsely tainting adjacent slots.
 pub fn collect_mutated_upvals(module: &IrModule) -> HashMap<ProtoId, HashSet<u32>> {
     let mut mutated: HashMap<ProtoId, HashSet<u32>> = HashMap::new();
     let mut child_links: Vec<(ProtoId, ProtoId, Vec<UpvalCaptureSpec>)> = Vec::new();
+    let mut zero_based_protos: HashSet<ProtoId> = HashSet::new();
+
+    // Detect if any synthetic IR proto uses 0-based upvalue indexing (real Luraph protos are 1-based).
+    for f in &module.funcs {
+        let mut uses_zero = false;
+        for bb in &f.blocks {
+            for (_, op) in &bb.ops {
+                match op {
+                    IrOp::GetUpval { idx: 0, .. }
+                    | IrOp::SetUpval { idx: 0, .. }
+                    | IrOp::GetUpvalTable { idx: 0, .. }
+                    | IrOp::SetUpvalTable { idx: 0, .. } => {
+                        uses_zero = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if uses_zero {
+            zero_based_protos.insert(f.proto_id);
+        }
+    }
 
     for f in &module.funcs {
+        let zbase = zero_based_protos.contains(&f.proto_id);
         let entry = mutated.entry(f.proto_id).or_default();
         for bb in &f.blocks {
             for (_, op) in &bb.ops {
                 match op {
                     IrOp::SetUpval { idx, .. } => {
-                        entry.insert(*idx);
+                        let norm_idx = if zbase { idx.saturating_add(1) } else { *idx };
+                        entry.insert(norm_idx);
                     }
                     IrOp::NewClosure {
                         proto_id, upvals, ..
@@ -48,7 +73,7 @@ pub fn collect_mutated_upvals(module: &IrModule) -> HashMap<ProtoId, HashSet<u32
         }
     }
 
-    // Transitively propagate mutations up through `ParentUpval` chains
+    // Transitively propagate mutations up through `ParentUpval` chains (strictly 1-based slots).
     for _ in 0..8 {
         let mut changed = false;
         for (parent_pid, child_pid, upvals) in &child_links {
@@ -59,13 +84,18 @@ pub fn collect_mutated_upvals(module: &IrModule) -> HashMap<ProtoId, HashSet<u32
             if child_mut.is_empty() {
                 continue;
             }
+            let parent_zbase = zero_based_protos.contains(parent_pid);
             let p_entry = mutated.entry(*parent_pid).or_default();
             for (slot_idx, spec) in upvals.iter().enumerate() {
                 if let UpvalCaptureSpec::ParentUpval(p_idx) = spec {
-                    let s0 = slot_idx as u32;
-                    let s1 = s0 + 1;
-                    if child_mut.contains(&s1) || child_mut.contains(&s0) {
-                        if p_entry.insert(*p_idx) {
+                    let s1 = (slot_idx as u32) + 1;
+                    if child_mut.contains(&s1) {
+                        let norm_p = if parent_zbase {
+                            p_idx.saturating_add(1)
+                        } else {
+                            *p_idx
+                        };
+                        if p_entry.insert(norm_p) {
                             changed = true;
                         }
                     }
@@ -109,6 +139,9 @@ pub fn optimize_func_with(
             )
         });
     }
+
+    // Pass 1b: Normalize duplicate For*Step back-edges BEFORE simplify_cfg can merge prep + header!
+    crate::structurer::normalize_duplicate_for_steps_in_place(func);
 
     // Pass 2: Normalize range args/rets/returns/SetList and drop self-moves
     normalize_ir(func);
@@ -159,8 +192,8 @@ fn collect_captured_open_regs(
                             None if mutated_upvals.is_none() => true,
                             None => false,
                             Some(set) => {
-                                let s0 = slot_idx as u32;
-                                set.contains(&(s0 + 1)) || set.contains(&s0)
+                                let s1 = (slot_idx as u32) + 1;
+                                set.contains(&s1)
                             }
                         };
                         if is_mutated {
@@ -359,7 +392,17 @@ pub fn simplify_cfg(func: &mut IrFunc) -> bool {
         let mut merged_any = false;
         for i in 0..cur_n {
             if let Terminator::Jump(t) = func.blocks[i].term {
-                if t < cur_n && t != i && t != func.entry && pred_cnt[t] == 1 {
+                let target_is_for_step = t < cur_n
+                    && matches!(
+                        func.blocks[t].term,
+                        Terminator::ForNumStep { .. } | Terminator::ForGenStep { .. }
+                    );
+                if t < cur_n
+                    && t != i
+                    && t != func.entry
+                    && pred_cnt[t] == 1
+                    && !(target_is_for_step && !func.blocks[i].ops.is_empty())
+                {
                     let t_ops = std::mem::take(&mut func.blocks[t].ops);
                     let t_term = std::mem::replace(&mut func.blocks[t].term, Terminator::Unreachable);
                     func.blocks[i].ops.extend(t_ops);
@@ -1036,10 +1079,19 @@ fn transfer_op(
                 invalidate_captured_open(env, captured_open);
             }
         }
-        IrOp::NewClosure { dst, proto_id, .. } => {
+        IrOp::NewClosure {
+            dst,
+            proto_id,
+            upvals,
+        } => {
             let d = *dst;
             invalidate_reg(env, d);
-            env.insert(d, KnownVal::Const(ConstVal::ProtoRef(*proto_id)));
+            // Only zero-upvalue closures can safely propagate as a bare hoisted `ProtoRef`;
+            // closures capturing upvalues must stay at their `NewClosure` site so codegen
+            // binds their lexical captures!
+            if upvals.is_empty() {
+                env.insert(d, KnownVal::Const(ConstVal::ProtoRef(*proto_id)));
+            }
         }
         IrOp::Call { .. } | IrOp::MethodCall { .. } => {
             for w in op_written_regs(op) {

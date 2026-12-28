@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use crate::deser::ProtoId;
 use crate::ir::{BlockId, IrFunc, IrVal, Terminator};
 use crate::opt::{
-    count_global_reg_uses, FuncLowerState, FuncSemInfo, LoweredBlock, OutExpr, OutLhs, OutStmt,
+    count_global_reg_uses, FuncLowerState, FuncSemInfo, LoweredBlock, OutCapture, OutExpr, OutLhs,
+    OutStmt,
 };
 
 pub use dom::{CfgAnalysis, IrreducibleScc, NaturalLoop};
@@ -19,6 +20,7 @@ struct LoopCtx {
     for_body_bb: Option<BlockId>,
 }
 
+#[derive(Clone)]
 pub struct StructuredFunc {
     pub proto_id: ProtoId,
     pub name: String,
@@ -35,60 +37,200 @@ pub struct StructuredFunc {
 }
 
 /// Rewrite Luraph's duplicate bottom-of-loop `ForNumStep` / `ForGenStep` back-edge blocks
-/// (identical `(body_bb, exit_bb)` to the canonical `For*Prep -> Jump(hdr)` header block)
-/// into plain `Terminator::Jump(hdr)` before dominator/loop analysis so every `for` loop
-/// has a single header with zero fake inner `while` or nested empty `for` loops.
-fn normalize_duplicate_for_steps(func: &IrFunc) -> Option<IrFunc> {
-    let mut for_headers: HashMap<(BlockId, BlockId), BlockId> = HashMap::new();
-    for bb in &func.blocks {
-        let is_prep = bb.ops.iter().any(|(_, op)| {
+/// (sharing `(is_gen, body_bb, exit_bb)` with the loop's canonical entry header) into plain
+/// `Terminator::Jump(hdr)`.
+///
+/// Handles:
+/// - Direct `For*Prep -> Jump(hdr)` headers
+/// - Intermediate forwarding/scaffolding blocks separating `For*Prep` from `For*Step`
+/// - Merged `For*Prep + For*Step` blocks (split into a clean pre-header + empty header so back-edges
+///   never re-run prep ops and `for_gen_info`/`for_num_info` can fuse `pairs()`/`ipairs()`)
+/// - Loops with no `For*Prep` op (identifies the entry header as the `For*Step` reachable from
+///   `func.entry` without passing through `body_bb`)
+pub fn normalize_duplicate_for_steps_in_place(func: &mut IrFunc) -> bool {
+    use crate::ir::BasicBlock;
+
+    let n = func.blocks.len();
+    if n == 0 {
+        return false;
+    }
+
+    let is_scaffolding_only = |bb: &BasicBlock| -> bool {
+        bb.ops.iter().all(|(_, op)| {
             matches!(
                 op,
-                crate::ir::IrOp::ForNumPrep { .. } | crate::ir::IrOp::ForGenPrep { .. }
+                crate::ir::IrOp::Nop
+                    | crate::ir::IrOp::SetKey { .. }
+                    | crate::ir::IrOp::CloseUpvals { .. }
+                    | crate::ir::IrOp::ForPop
+                    | crate::ir::IrOp::ClearRegs { .. }
             )
-        });
-        if is_prep {
-            if let Terminator::Jump(hdr) = bb.term {
-                if let Some(hbb) = func.blocks.get(hdr) {
-                    match hbb.term {
-                        Terminator::ForNumStep {
-                            body_bb, exit_bb, ..
-                        }
-                        | Terminator::ForGenStep {
-                            body_bb, exit_bb, ..
-                        } => {
-                            for_headers.insert((body_bb, exit_bb), hdr);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    if for_headers.is_empty() {
-        return None;
-    }
-    let mut changed = false;
-    let mut cloned = func.clone();
-    for bb in &mut cloned.blocks {
+        })
+    };
+
+    // 1. Group every ForNumStep / ForGenStep block by `(is_gen, body_bb, exit_bb)`.
+    let mut groups: HashMap<(bool, BlockId, BlockId), Vec<BlockId>> = HashMap::new();
+    for bb in &func.blocks {
         match bb.term {
             Terminator::ForNumStep {
                 body_bb, exit_bb, ..
+            } => {
+                groups.entry((false, body_bb, exit_bb)).or_default().push(bb.id);
             }
-            | Terminator::ForGenStep {
+            Terminator::ForGenStep {
                 body_bb, exit_bb, ..
             } => {
-                if let Some(&hdr) = for_headers.get(&(body_bb, exit_bb)) {
-                    if bb.id != hdr {
-                        bb.term = Terminator::Jump(hdr);
-                        changed = true;
-                    }
-                }
+                groups.entry((true, body_bb, exit_bb)).or_default().push(bb.id);
             }
             _ => {}
         }
     }
-    if changed {
+    if groups.is_empty() {
+        return false;
+    }
+
+    // 2. Map `(is_gen, body_bb, exit_bb)` -> canonical header reachable from a `For*Prep` block
+    //    (either in the same block or through <= 8 forwarding/scaffolding Jump hops).
+    let mut prep_headers: HashMap<(bool, BlockId, BlockId), BlockId> = HashMap::new();
+    for bb in &func.blocks {
+        let mut has_num_prep = false;
+        let mut has_gen_prep = false;
+        for (_, op) in &bb.ops {
+            match op {
+                crate::ir::IrOp::ForNumPrep { .. } => has_num_prep = true,
+                crate::ir::IrOp::ForGenPrep { .. } => has_gen_prep = true,
+                _ => {}
+            }
+        }
+        if !has_num_prep && !has_gen_prep {
+            continue;
+        }
+        let mut cur = bb.id;
+        for hop in 0..=8 {
+            let Some(cbb) = func.blocks.get(cur) else {
+                break;
+            };
+            match cbb.term {
+                Terminator::ForNumStep {
+                    body_bb, exit_bb, ..
+                } if has_num_prep => {
+                    prep_headers.entry((false, body_bb, exit_bb)).or_insert(cur);
+                    break;
+                }
+                Terminator::ForGenStep {
+                    body_bb, exit_bb, ..
+                } if has_gen_prep => {
+                    prep_headers.entry((true, body_bb, exit_bb)).or_insert(cur);
+                    break;
+                }
+                Terminator::Jump(next) if hop == 0 || is_scaffolding_only(cbb) => {
+                    if next == cur || next >= n {
+                        break;
+                    }
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    // 3. Sort keys deterministically and normalize each loop group.
+    let mut keys: Vec<(bool, BlockId, BlockId)> = groups.keys().copied().collect();
+    keys.sort_unstable();
+
+    let mut changed = false;
+    for key in keys {
+        let (is_gen, body_bb, _exit_bb) = key;
+        let step_blocks = &groups[&key];
+        let mut hdr_opt = prep_headers.get(&key).copied();
+
+        // Fallback when no `For*Prep` linked this group: if multiple `For*Step` blocks exist,
+        // find one reachable from `func.entry` without entering `body_bb`.
+        if hdr_opt.is_none() && step_blocks.len() >= 2 && func.entry < func.blocks.len() {
+            let cur_len = func.blocks.len();
+            let mut visited = vec![false; cur_len];
+            let mut stack = Vec::new();
+            if func.entry != body_bb {
+                visited[func.entry] = true;
+                stack.push(func.entry);
+            }
+            while let Some(u) = stack.pop() {
+                for s in func.blocks[u].term.successors() {
+                    if s < cur_len && s != body_bb && !visited[s] {
+                        visited[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            let outside: Vec<BlockId> = step_blocks
+                .iter()
+                .copied()
+                .filter(|&b| b < visited.len() && visited[b])
+                .collect();
+            if !outside.is_empty() {
+                hdr_opt = outside
+                    .iter()
+                    .copied()
+                    .find(|&b| func.blocks[b].ops.is_empty())
+                    .or_else(|| outside.first().copied());
+            }
+        }
+
+        let Some(orig_hdr) = hdr_opt else {
+            continue;
+        };
+
+        let needs_dedup = step_blocks.len() >= 2;
+        let hdr_has_prep_or_ops = !func.blocks[orig_hdr].ops.is_empty();
+        let hdr_has_prep = func.blocks[orig_hdr].ops.iter().any(|(_, op)| {
+            if is_gen {
+                matches!(op, crate::ir::IrOp::ForGenPrep { .. })
+            } else {
+                matches!(op, crate::ir::IrOp::ForNumPrep { .. })
+            }
+        });
+
+        // Nothing to do if single empty header block
+        if !needs_dedup && !hdr_has_prep {
+            continue;
+        }
+
+        // If the canonical header has ops (e.g., merged `pairs(t) + ForGenPrep + ForGenStep`),
+        // split off a clean empty header block so back-edges never re-run setup ops and
+        // `for_gen_info`/`for_num_info` sees `prep_bb -> Jump(canon_hdr)`.
+        let canon_hdr = if hdr_has_prep_or_ops {
+            let new_id = func.blocks.len();
+            let start_pc = func.blocks[orig_hdr].start_pc;
+            let disp_id = func.blocks[orig_hdr].disp_id;
+            let step_term =
+                std::mem::replace(&mut func.blocks[orig_hdr].term, Terminator::Jump(new_id));
+            func.blocks.push(BasicBlock {
+                id: new_id,
+                start_pc,
+                disp_id,
+                ops: Vec::new(),
+                term: step_term,
+            });
+            changed = true;
+            new_id
+        } else {
+            orig_hdr
+        };
+
+        for &b in step_blocks {
+            if b != orig_hdr && b != canon_hdr {
+                func.blocks[b].term = Terminator::Jump(canon_hdr);
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
+fn normalize_duplicate_for_steps(func: &IrFunc) -> Option<IrFunc> {
+    let mut cloned = func.clone();
+    if normalize_duplicate_for_steps_in_place(&mut cloned) {
         Some(cloned)
     } else {
         None
@@ -126,18 +268,38 @@ pub fn structure_func(
         }
     }
 
-    // Build map from `ForNumStep` / `ForGenStep` header block -> prep info from its entry predecessor,
-    // and fuse `v1, v2, v3 = pairs(t)` immediately preceding `ForGenPrep` straight into `for ... in pairs(t)`!
+    // Build map from `ForNumStep` / `ForGenStep` header block -> prep info from its entry predecessor
+    // (following up to 4 empty forwarding Jump blocks), and fuse `v1, v2, v3 = pairs(t)` immediately
+    // preceding `ForGenPrep` straight into `for ... in pairs(t)`!
+    let resolve_for_hdr =
+        |start_bb: BlockId, expect_gen: bool, lowered: &[LoweredBlock]| -> Option<BlockId> {
+            let Terminator::Jump(mut cur) = func.blocks.get(start_bb)?.term else {
+                return None;
+            };
+            for _ in 0..5 {
+                let b = func.blocks.get(cur)?;
+                match b.term {
+                    Terminator::ForGenStep { .. } if expect_gen => return Some(cur),
+                    Terminator::ForNumStep { .. } if !expect_gen => return Some(cur),
+                    Terminator::Jump(next) if lowered[cur].stmts.is_empty() && next != cur => {
+                        cur = next;
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        };
+
     let mut for_num_info: HashMap<BlockId, (OutExpr, OutExpr, OutExpr)> = HashMap::new();
     let mut for_gen_info: HashMap<BlockId, Vec<OutExpr>> = HashMap::new();
     for bb in &func.blocks {
         if let Some((_, ref s, ref l, ref st)) = lowered_blocks[bb.id].for_num_prep {
-            if let Terminator::Jump(tgt) = bb.term {
+            if let Some(tgt) = resolve_for_hdr(bb.id, false, &lowered_blocks) {
                 for_num_info.insert(tgt, (s.clone(), l.clone(), st.clone()));
             }
         }
         if let Some((base_reg, ref iters)) = lowered_blocks[bb.id].for_gen_prep.clone() {
-            if let Terminator::Jump(tgt) = bb.term {
+            if let Some(tgt) = resolve_for_hdr(bb.id, true, &lowered_blocks) {
                 let n0 = lower.name_for_reg(base_reg);
                 let n1 = lower.name_for_reg(base_reg + 1);
                 let n2 = lower.name_for_reg(base_reg + 2);
@@ -1258,26 +1420,7 @@ fn push_clean_if(
 }
 
 fn invert_out_expr(e: OutExpr) -> OutExpr {
-    match e {
-        OutExpr::UnOp {
-            op: crate::ir::IrUnOp::Not,
-            val,
-        } => *val,
-        OutExpr::BinOp { op, lhs, rhs } => {
-            if let Some(inv) = op.invert_cmp() {
-                OutExpr::BinOp { op: inv, lhs, rhs }
-            } else {
-                OutExpr::UnOp {
-                    op: crate::ir::IrUnOp::Not,
-                    val: Box::new(OutExpr::BinOp { op, lhs, rhs }),
-                }
-            }
-        }
-        other => OutExpr::UnOp {
-            op: crate::ir::IrUnOp::Not,
-            val: Box::new(other),
-        },
-    }
+    cleanup::invert_cond_expr(e)
 }
 
 fn collect_stmt_locals(
@@ -1427,6 +1570,33 @@ fn collect_expr_locals(
                     collect_expr_locals(ke, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
                 }
                 collect_expr_locals(v, params, locals, upvals, uses_rt, uses_chunk, uses_regs);
+            }
+        }
+        OutExpr::Closure { captures, .. } => {
+            for cap in captures {
+                match cap {
+                    OutCapture::Var(n) => {
+                        if n == "_LPH_RT" {
+                            *uses_rt = true;
+                        } else if n == "_LPH_CHUNK" {
+                            *uses_chunk = true;
+                        } else if n == "_regs" {
+                            *uses_regs = true;
+                        } else if !params.contains(n.as_str()) {
+                            locals.insert(n.clone());
+                        }
+                    }
+                    OutCapture::ParentUpval(u) => {
+                        upvals.insert(*u);
+                    }
+                    OutCapture::VarargRegs(ns) => {
+                        for n in ns {
+                            if !params.contains(n.as_str()) {
+                                locals.insert(n.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
         _ => {}

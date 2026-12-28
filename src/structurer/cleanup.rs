@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::deser::BuiltinId;
 use crate::ir::{IrBinOp, IrUnOp};
-use crate::opt::{OutExpr, OutLhs, OutStmt};
+use crate::opt::{OutCapture, OutExpr, OutLhs, OutStmt};
 
 /// Run all post-structuring readability & cleanup passes on a structured function body:
 /// 1. Boolean condition simplification + guard-clause hoisting (flattens deeply nested if/else staircases).
@@ -67,7 +67,7 @@ pub fn simplify_cond_expr(e: OutExpr) -> OutExpr {
                         rhs,
                     },
                     IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
-                        if is_likely_numeric(&lhs) || is_likely_numeric(&rhs) =>
+                        if is_guaranteed_non_nan_num(&lhs) && is_guaranteed_non_nan_num(&rhs) =>
                     {
                         OutExpr::BinOp {
                             op: op.invert_cmp().unwrap(),
@@ -90,25 +90,56 @@ pub fn simplify_cond_expr(e: OutExpr) -> OutExpr {
     }
 }
 
-fn is_likely_numeric(e: &OutExpr) -> bool {
-    matches!(
-        e,
-        OutExpr::Num(_)
-            | OutExpr::BinOp {
-                op: IrBinOp::Add
-                    | IrBinOp::Sub
-                    | IrBinOp::Mul
-                    | IrBinOp::Div
-                    | IrBinOp::FloorDiv
-                    | IrBinOp::Mod
-                    | IrBinOp::Pow,
-                ..
-            }
-            | OutExpr::UnOp {
-                op: IrUnOp::Len | IrUnOp::Neg,
-                ..
-            }
-    )
+/// Returns `true` only when `e` is provably a non-NaN numeric value in Luau,
+/// so IEEE-754 trichotomy holds and `not (a < b)` is strictly equivalent to `a >= b`.
+fn is_guaranteed_non_nan_num(e: &OutExpr) -> bool {
+    match e {
+        OutExpr::Num(n) => !n.is_nan(),
+        OutExpr::UnOp { op: IrUnOp::Len, .. }
+        | OutExpr::UnOp {
+            op: IrUnOp::BitNot | IrUnOp::ToU32,
+            ..
+        } => true,
+        OutExpr::UnOp {
+            op: IrUnOp::Neg,
+            val,
+        } => is_guaranteed_non_nan_num(val),
+        OutExpr::BinOp {
+            op:
+                IrBinOp::BitXor
+                | IrBinOp::BitAnd
+                | IrBinOp::BitOr
+                | IrBinOp::BitLshift
+                | IrBinOp::BitRshift
+                | IrBinOp::BitArshift
+                | IrBinOp::BitLrotate
+                | IrBinOp::BitRrotate
+                | IrBinOp::Imul32,
+            ..
+        } => true,
+        OutExpr::Call { func, .. } => matches!(
+            func.as_ref(),
+            OutExpr::Builtin(
+                BuiltinId::Bit32Bxor
+                    | BuiltinId::Bit32Band
+                    | BuiltinId::Bit32Bor
+                    | BuiltinId::Bit32Bnot
+                    | BuiltinId::Bit32Lshift
+                    | BuiltinId::Bit32Rshift
+                    | BuiltinId::Bit32Arshift
+                    | BuiltinId::Bit32Lrotate
+                    | BuiltinId::Bit32Rrotate
+                    | BuiltinId::Bit32Extract
+                    | BuiltinId::Bit32Replace
+                    | BuiltinId::Bit32Countlz
+                    | BuiltinId::Bit32Countrz
+                    | BuiltinId::Bit32Byteswap
+                    | BuiltinId::StringLen
+                    | BuiltinId::BufferLen
+            )
+        ),
+        _ => false,
+    }
 }
 
 pub fn invert_cond_expr(e: OutExpr) -> OutExpr {
@@ -1052,6 +1083,7 @@ fn fuse_tables_in_list(stmts: &mut Vec<OutStmt>) {
                             if v == &tname
                                 && !expr_mentions_var(k, &tname)
                                 && !expr_mentions_var(&values[0], &tname)
+                                && !expr_contains_closure(&values[0])
                             {
                                 Some((k.clone(), values[0].clone()))
                             } else {
@@ -1238,6 +1270,19 @@ fn record_expr_scopes(
                     record_expr_scopes(ke, scope, params, bound, scopes, var_lca);
                 }
                 record_expr_scopes(v, scope, params, bound, scopes, var_lca);
+            }
+        }
+        OutExpr::Closure { captures, .. } => {
+            for cap in captures {
+                match cap {
+                    OutCapture::Var(n) => note_var(n, scope, params, bound, scopes, var_lca),
+                    OutCapture::VarargRegs(ns) => {
+                        for n in ns {
+                            note_var(n, scope, params, bound, scopes, var_lca);
+                        }
+                    }
+                    OutCapture::ParentUpval(_) => {}
+                }
             }
         }
         _ => {}
@@ -1523,9 +1568,39 @@ fn stmts_mention_var(stmts: &[OutStmt], var: &str) -> bool {
     set.contains(var)
 }
 
+fn expr_contains_closure(e: &OutExpr) -> bool {
+    match e {
+        OutExpr::Closure { .. } => true,
+        OutExpr::BinOp { lhs, rhs, .. } => {
+            expr_contains_closure(lhs) || expr_contains_closure(rhs)
+        }
+        OutExpr::UnOp { val, .. }
+        | OutExpr::UnpackPack(val)
+        | OutExpr::UnpackSlice(val, _) => expr_contains_closure(val),
+        OutExpr::Index { base, key } => {
+            expr_contains_closure(base) || expr_contains_closure(key)
+        }
+        OutExpr::Call { func, args } => {
+            expr_contains_closure(func) || args.iter().any(expr_contains_closure)
+        }
+        OutExpr::MethodCall { obj, args, .. } => {
+            expr_contains_closure(obj) || args.iter().any(expr_contains_closure)
+        }
+        OutExpr::Table(fs) => fs.iter().any(|(k, v)| {
+            k.as_ref().map_or(false, expr_contains_closure) || expr_contains_closure(v)
+        }),
+        _ => false,
+    }
+}
+
 fn expr_mentions_var(e: &OutExpr, var: &str) -> bool {
     match e {
         OutExpr::Var(n) => n == var,
+        OutExpr::Closure { captures, .. } => captures.iter().any(|c| match c {
+            OutCapture::Var(n) => n == var,
+            OutCapture::VarargRegs(ns) => ns.iter().any(|n| n == var),
+            OutCapture::ParentUpval(_) => false,
+        }),
         OutExpr::BinOp { lhs, rhs, .. } => {
             expr_mentions_var(lhs, var) || expr_mentions_var(rhs, var)
         }
@@ -1550,6 +1625,21 @@ fn collect_expr_vars(e: &OutExpr, out: &mut HashSet<String>) {
     match e {
         OutExpr::Var(n) => {
             out.insert(n.clone());
+        }
+        OutExpr::Closure { captures, .. } => {
+            for cap in captures {
+                match cap {
+                    OutCapture::Var(n) => {
+                        out.insert(n.clone());
+                    }
+                    OutCapture::VarargRegs(ns) => {
+                        for n in ns {
+                            out.insert(n.clone());
+                        }
+                    }
+                    OutCapture::ParentUpval(_) => {}
+                }
+            }
         }
         OutExpr::BinOp { lhs, rhs, .. } => {
             collect_expr_vars(lhs, out);

@@ -1472,9 +1472,16 @@ impl<'a> SymLifter<'a> {
             self.ops.push(op);
             return Ok(());
         }
-        // 3) NewClosure (Shape A & Shape B)
-        if let Some(op) = self.try_lift_new_closure(stmts) {
+        // 3) NewClosure (Shape A & Shape B — including fused superinstructions with trailing ops + `pc += k`)
+        if let Some((op, tail_start, dst_binding)) = self.try_lift_new_closure(stmts) {
             self.ops.push(op);
+            if tail_start < stmts.len() {
+                if let Some((ident, col)) = dst_binding {
+                    self.locals
+                        .insert(ident, SymSlot::Val(TmplVal::IntCol(col, 0)));
+                }
+                self.lift_stmts(&stmts[tail_start..])?;
+            }
             return Ok(());
         }
         // 4) ForNumPrep / ForNumStep / ForGenPrep / ForGenStep / ForPop
@@ -2377,6 +2384,26 @@ impl<'a> SymLifter<'a> {
                 }
             }
         }
+        if let Some(id) = expr.strip_parens().as_ident() {
+            if let Some(SymSlot::StagedOpenArgs {
+                base_reg,
+                fixed_count,
+                pack_reg,
+            }) = self.locals.get(id)
+            {
+                return Ok(TmplCallArgs::RangeOpen {
+                    base: Box::new(base_reg.clone()),
+                    fixed_count: Box::new(fixed_count.clone()),
+                    pack_reg: Box::new(pack_reg.clone()),
+                });
+            }
+            if let Some(SymSlot::Val(TmplVal::Reg(pack_reg))) = self.locals.get(id) {
+                return Ok(TmplCallArgs::RangeWithPack {
+                    fixed: Vec::new(),
+                    pack_reg: pack_reg.clone(),
+                });
+            }
+        }
         let v = self.eval_val(expr)?;
         Ok(TmplCallArgs::Fixed(vec![v]))
     }
@@ -2624,7 +2651,8 @@ impl<'a> SymLifter<'a> {
                 ))
             }
             Expr::UnOp { op, expr: inner } => {
-                // Handle `not (a <= b)` / `not (a < b)` directly as inverted comparison!
+                // Only invert `not (a == b)` <-> `a ~= b` (NaN-sound); relational `<, <=, >, >=`
+                // cannot be inverted when NaN or metamethods may be present.
                 if *op == UnOp::Not {
                     if let Expr::BinOp {
                         op: bop,
@@ -2632,7 +2660,11 @@ impl<'a> SymLifter<'a> {
                         right,
                     } = inner.strip_parens()
                     {
-                        if let Some(ir_bop) = IrBinOp::from_ast(*bop).and_then(|o| o.invert_cmp()) {
+                        if let Some(ir_bop) = match IrBinOp::from_ast(*bop) {
+                            Some(IrBinOp::Eq) => Some(IrBinOp::Ne),
+                            Some(IrBinOp::Ne) => Some(IrBinOp::Eq),
+                            _ => None,
+                        } {
                             let l = self.eval_val(left)?;
                             let r = self.eval_val(right)?;
                             return Ok(TmplVal::BinOp(ir_bop, Box::new(l), Box::new(r)));
@@ -2841,7 +2873,7 @@ impl<'a> SymLifter<'a> {
         })
     }
 
-    fn try_lift_new_closure(&self, stmts: &[Stmt]) -> Option<TmplOp> {
+    fn try_lift_new_closure(&self, stmts: &[Stmt]) -> Option<(TmplOp, usize, Option<(String, u8)>)> {
         // Signature: contains `#var / 3` inside a nested `if` and writes `R[dst] = proto(...)`
         let mut found_div3 = false;
         scan_for_div3(stmts, &mut found_div3);
@@ -2849,21 +2881,80 @@ impl<'a> SymLifter<'a> {
             return None;
         }
 
+        // Partition `stmts` into the NewClosure prefix `stmts[..tail_start]` and any fused
+        // trailing superinstruction statements `stmts[tail_start..]` (e.g. `n[i[B+1]] = {}; B += 1;`).
+        let mut seen_div3 = false;
+        let mut seen_reg_write = false;
+        let mut tail_start = stmts.len();
+        for (idx, s) in stmts.iter().enumerate() {
+            if !seen_div3 {
+                let mut has = false;
+                scan_for_div3(std::slice::from_ref(s), &mut has);
+                if has {
+                    seen_div3 = true;
+                }
+                continue;
+            }
+            if !seen_reg_write {
+                if let Stmt::Assign { targets, .. } = s {
+                    if targets.len() == 1 {
+                        if let Expr::Index { base, .. } = targets[0].strip_parens() {
+                            if base.as_ident().map_or(false, |b| self.is_reg_file(b)) {
+                                seen_reg_write = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // After `R[dst] = closure`: allow only trailing `open_uv, vararg_uv = ...` writebacks
+            // or `args_tbl[slot] = nil` cleanup; everything beyond that is a fused trailing op.
+            let is_nc_cleanup = match s {
+                Stmt::Assign { targets, values } => {
+                    let all_uv_roles = !targets.is_empty()
+                        && targets.iter().all(|t| {
+                            t.as_ident()
+                                .and_then(|n| self.role_of(n))
+                                .map_or(false, |r| {
+                                    matches!(r, VmRole::OpenUpvals | VmRole::VarargUpvals)
+                                })
+                        });
+                    let is_args_tbl_clear = targets.len() == 1
+                        && values.len() == 1
+                        && matches!(values[0].strip_parens(), Expr::Nil)
+                        && matches!(
+                            targets[0].strip_parens(),
+                            Expr::Index { base, .. }
+                                if !base.as_ident().map_or(false, |b| self.is_reg_file(b))
+                        );
+                    all_uv_roles || is_args_tbl_clear
+                }
+                _ => false,
+            };
+            if !is_nc_cleanup {
+                tail_start = idx;
+                break;
+            }
+        }
+        let nc_stmts = &stmts[..tail_start];
+
         // Extract `dst_col`, `proto_col`, `desc_col`, `is_args_table`, and exact `UpvalKindMap`!
         let mut dst_col = None;
+        let mut dst_ident: Option<String> = None;
         let mut proto_col = None;
         let mut desc_col = None;
         let mut is_args_table = false;
         let mut kinds = UpvalKindMap::default();
 
         // Check Shape B: `local dst, proto, desc, ... = int_col[pc], const_colA[pc], const_colB[pc], open_uv, vararg_uv`
-        for s in stmts {
+        for s in nc_stmts {
             match s {
-                Stmt::Local { values, .. } => {
-                    for v in values {
+                Stmt::Local { names, values } => {
+                    for (vi, v) in values.iter().enumerate() {
                         if let Some((c, 0)) = extract_int_col_at_pc(v, self.roles) {
                             if dst_col.is_none() {
                                 dst_col = Some(c);
+                                dst_ident = names.get(vi).cloned();
                             }
                         } else if let Some((c, 0)) = extract_const_col_at_pc(v, self.roles) {
                             if proto_col.is_none() {
@@ -2883,8 +2974,13 @@ impl<'a> SymLifter<'a> {
                 }
                 Stmt::Assign { targets, values } => {
                     // Also pick up `Q = const_col[pc]` and `Q[-1]`/`Q[-2]`/`Q[0]` when outer scratch is reused!
-                    for v in values {
-                        if let Some((c, 0)) = extract_const_col_at_pc(v, self.roles) {
+                    for (vi, v) in values.iter().enumerate() {
+                        if let Some((c, 0)) = extract_int_col_at_pc(v, self.roles) {
+                            if dst_col.is_none() {
+                                dst_col = Some(c);
+                                dst_ident = targets.get(vi).and_then(|t| t.as_ident()).map(str::to_string);
+                            }
+                        } else if let Some((c, 0)) = extract_const_col_at_pc(v, self.roles) {
                             if proto_col.is_none() {
                                 proto_col = Some(c);
                             } else if desc_col.is_none() {
@@ -2925,24 +3021,43 @@ impl<'a> SymLifter<'a> {
         }
 
         // Extract exact `UpvalKindMap` from the `for XP = 1, sP, 1 do ... end` loop!
-        extract_upval_kind_map(stmts, self.roles, &mut kinds);
+        extract_upval_kind_map(nc_stmts, self.roles, &mut kinds);
 
-        Some(TmplOp::NewClosure {
-            dst_col: dst_col?,
-            proto_col: proto_col?,
-            desc_col: desc_col?,
-            is_args_table,
-            kinds,
-            pc_off: 0,
-        })
+        let dcol = dst_col?;
+        let dst_binding = dst_ident.map(|id| (id, dcol));
+        Some((
+            TmplOp::NewClosure {
+                dst_col: dcol,
+                proto_col: proto_col?,
+                desc_col: desc_col?,
+                is_args_table,
+                kinds,
+                pc_off: 0,
+            },
+            tail_start,
+            dst_binding,
+        ))
     }
 
     fn try_lift_for_idiom(&mut self, stmts: &[Stmt]) -> Result<bool, String> {
-        // 1) ForPop: assigns `ForStack = ForStack[next]`
+        // 1) ForPop: assigns `ForStack = ForStack[next]` (either standalone `N = N[k]` or
+        //    combined multi-assign `A, q, y, d, N = N[6], N[9], N[8], N[5], N[7]`, optionally inside `if N then`).
+        let is_for_pop_assign = |s: &Stmt| -> bool {
+            if let Stmt::Assign { targets, values } = s {
+                targets.iter().zip(values.iter()).any(|(t, v)| {
+                    t.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::ForStack)
+                        && matches!(
+                            v.strip_parens(),
+                            Expr::Index { base, .. } if base.as_ident() == t.as_ident()
+                        )
+                })
+            } else {
+                false
+            }
+        };
         let has_for_pop = stmts.iter().any(|s| {
-            matches!(s, Stmt::Assign { targets, values } if targets.len() == 1 && values.len() == 1
-                && targets[0].as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::ForStack)
-                && matches!(values[0].strip_parens(), Expr::Index { base, .. } if base.as_ident() == targets[0].as_ident()))
+            is_for_pop_assign(s)
+                || matches!(s, Stmt::If { then_body, .. } if then_body.iter().any(is_for_pop_assign))
         });
         if has_for_pop {
             self.ops.push(TmplOp::ForPop);

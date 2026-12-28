@@ -277,6 +277,13 @@ pub fn collect_term_read_regs(term: &Terminator, out: &mut HashSet<u32>, has_dyn
 // ============================================================================
 
 #[derive(Debug, Clone)]
+pub enum OutCapture {
+    Var(String),
+    ParentUpval(u32),
+    VarargRegs(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
 pub enum OutExpr {
     Nil,
     Bool(bool),
@@ -291,6 +298,11 @@ pub enum OutExpr {
     Env,
     Vararg,
     FnRef(ProtoId, String),
+    Closure {
+        proto_id: ProtoId,
+        fallback_name: String,
+        captures: Vec<OutCapture>,
+    },
     BinOp {
         op: IrBinOp,
         lhs: Box<OutExpr>,
@@ -1351,13 +1363,52 @@ impl FuncLowerState {
                         values: vec![v],
                     });
                 }
-                IrOp::NewClosure { dst, proto_id, .. } => {
+                IrOp::NewClosure {
+                    dst,
+                    proto_id,
+                    upvals,
+                } => {
                     let fname = self
                         .proto_names
                         .get(proto_id)
                         .cloned()
                         .unwrap_or_else(|| format!("fn_{}", proto_id));
-                    let expr = OutExpr::FnRef(*proto_id, fname);
+                    let expr = if upvals.is_empty() {
+                        OutExpr::FnRef(*proto_id, fname)
+                    } else {
+                        // Materialize any pending expressions first so every captured parent local
+                        // is declared and assigned before the nested closure captures it!
+                        flush_all(&mut pending, &mut pending_packs, &mut stmts, self);
+                        let mut captures = Vec::with_capacity(upvals.len());
+                        for uv in upvals {
+                            match uv {
+                                UpvalCaptureSpec::OpenReg(r) | UpvalCaptureSpec::CopyReg(r) => {
+                                    let vname = self.name_for_reg(*r);
+                                    self.declared_regs.insert(*r);
+                                    captures.push(OutCapture::Var(vname));
+                                }
+                                UpvalCaptureSpec::ParentUpval(pu) => {
+                                    captures.push(OutCapture::ParentUpval(*pu));
+                                }
+                                UpvalCaptureSpec::VarargRange { reg, len } => {
+                                    let c = (*len).min(MAX_REG_RANGE);
+                                    let mut names = Vec::with_capacity(c as usize);
+                                    for k in 0..c {
+                                        let r = reg.saturating_add(k);
+                                        let vname = self.name_for_reg(r);
+                                        self.declared_regs.insert(r);
+                                        names.push(vname);
+                                    }
+                                    captures.push(OutCapture::VarargRegs(names));
+                                }
+                            }
+                        }
+                        OutExpr::Closure {
+                            proto_id: *proto_id,
+                            fallback_name: fname,
+                            captures,
+                        }
+                    };
                     if can_inline(*dst, &expr) {
                         flush_pending_using(*dst, &mut pending, &mut pending_packs, &mut stmts, self);
                         pending.insert(*dst, expr);
@@ -2025,6 +2076,11 @@ fn flush_all(
 fn out_expr_uses_var(e: &OutExpr, var: &str) -> bool {
     match e {
         OutExpr::Var(n) => n == var,
+        OutExpr::Closure { captures, .. } => captures.iter().any(|c| match c {
+            OutCapture::Var(n) => n == var,
+            OutCapture::VarargRegs(ns) => ns.iter().any(|n| n == var),
+            OutCapture::ParentUpval(_) => false,
+        }),
         OutExpr::BinOp { lhs, rhs, .. } => {
             out_expr_uses_var(lhs, var) || out_expr_uses_var(rhs, var)
         }
@@ -2050,6 +2106,9 @@ fn out_expr_uses_var(e: &OutExpr, var: &str) -> bool {
 fn out_expr_uses_upval(e: &OutExpr, uv: u32) -> bool {
     match e {
         OutExpr::Upval(u) => *u == uv,
+        OutExpr::Closure { captures, .. } => captures
+            .iter()
+            .any(|c| matches!(c, OutCapture::ParentUpval(pu) if *pu == uv)),
         OutExpr::BinOp { lhs, rhs, .. } => {
             out_expr_uses_upval(lhs, uv) || out_expr_uses_upval(rhs, uv)
         }

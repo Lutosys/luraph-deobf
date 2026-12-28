@@ -243,13 +243,63 @@ impl<'a> BootstrapVm<'a> {
     }
 
     #[inline]
-    fn cur_coro(&self) -> &LuaCoro {
-        self.coros.get(&self.active_coro).unwrap()
+    fn cur_coro(&self) -> Result<&LuaCoro, EvalError> {
+        self.coros
+            .get(&self.active_coro)
+            .ok_or_else(|| EvalError::Runtime("missing active coroutine".into()))
     }
 
     #[inline]
-    fn cur_coro_mut(&mut self) -> &mut LuaCoro {
-        self.coros.get_mut(&self.active_coro).unwrap()
+    fn cur_coro_mut(&mut self) -> Result<&mut LuaCoro, EvalError> {
+        self.coros
+            .get_mut(&self.active_coro)
+            .ok_or_else(|| EvalError::Runtime("missing active coroutine".into()))
+    }
+
+    #[inline]
+    fn coro_mut(&mut self, cid: u64) -> Result<&mut LuaCoro, EvalError> {
+        self.coros
+            .get_mut(&cid)
+            .ok_or_else(|| EvalError::Runtime(format!("missing coroutine #{}", cid)))
+    }
+
+    #[inline]
+    fn top_frame(&self) -> Result<&VmFrame, EvalError> {
+        self.cur_coro()?
+            .frames
+            .last()
+            .ok_or_else(|| EvalError::Runtime("empty VM frame stack".into()))
+    }
+
+    #[inline]
+    fn top_frame_mut(&mut self) -> Result<&mut VmFrame, EvalError> {
+        self.cur_coro_mut()?
+            .frames
+            .last_mut()
+            .ok_or_else(|| EvalError::Runtime("empty VM frame stack".into()))
+    }
+
+    #[inline]
+    fn pop_frame(&mut self) -> Result<VmFrame, EvalError> {
+        self.cur_coro_mut()?
+            .frames
+            .pop()
+            .ok_or_else(|| EvalError::Runtime("empty VM frame stack on pop".into()))
+    }
+
+    #[inline]
+    fn proto_rt(&self, pid: ProtoId) -> Result<Rc<RefCell<VmProtoRuntime>>, EvalError> {
+        self.proto_cache
+            .get(&pid)
+            .cloned()
+            .ok_or_else(|| EvalError::Runtime(format!("missing cached runtime for proto #{}", pid)))
+    }
+
+    #[inline]
+    fn factory(&self, key: &str) -> Result<&'a LiftedVmFactory, EvalError> {
+        self.lifted_factories
+            .get(key)
+            .ok_or_else(|| EvalError::Runtime(format!("missing lifted VM factory '{}'", key)))
     }
 
     fn chunk_id_of_proto(&self, ev: &Evaluator, pid: ProtoId) -> Option<u64> {
@@ -367,7 +417,9 @@ impl<'a> BootstrapVm<'a> {
         pid: ProtoId,
         rt: &VmProtoRuntime,
     ) -> (Val, [Option<u32>; 2]) {
-        let fac = &self.lifted_factories[&rt.factory_key];
+        let Some(fac) = self.lifted_factories.get(&rt.factory_key) else {
+            return (Val::Nil, rt.init_keys);
+        };
         let roles = &fac.roles;
         let mut keys = rt.init_keys;
         let mut upvals = Val::Nil;
@@ -472,7 +524,7 @@ impl<'a> BootstrapVm<'a> {
         // Exact Luau stack overflow check:
         // Entering a Luraph VM closure pushes 1 Lua frame AND immediately calls `table.create(stack_size)` (+1 C call)!
         {
-            let co = self.cur_coro();
+            let co = self.cur_coro()?;
             if co.call_depth + 2 >= co.max_calls {
                 return Err(EvalError::StackOverflow);
             }
@@ -496,7 +548,7 @@ impl<'a> BootstrapVm<'a> {
         let regs = Rc::new(RefCell::new(LuaTable::with_capacity(regs_id, stack_size, None)));
         let cval = Val::Closure(closure);
 
-        let co = self.cur_coro_mut();
+        let co = self.cur_coro_mut()?;
         co.call_depth += 1;
         co.debug_stack.push(cval.clone());
         co.frames.push(VmFrame {
@@ -524,30 +576,34 @@ impl<'a> BootstrapVm<'a> {
         loop {
             self.vm_steps += 1;
             if self.vm_steps > self.max_vm_steps {
-                let stack: Vec<String> = self
-                    .cur_coro()
-                    .frames
-                    .iter()
-                    .rev()
-                    .take(8)
-                    .map(|f| format!("p#{} d={} pc={}", f.proto_id, f.disp_id, f.pc))
-                    .collect();
-                self.last_diag = format!("stack(top->bot)=[{}] depth={}", stack.join(", "), self.cur_coro().frames.len());
+                let (stack, depth) = match self.cur_coro() {
+                    Ok(co) => (
+                        co.frames
+                            .iter()
+                            .rev()
+                            .take(8)
+                            .map(|f| format!("p#{} d={} pc={}", f.proto_id, f.disp_id, f.pc))
+                            .collect::<Vec<_>>(),
+                        co.frames.len(),
+                    ),
+                    Err(_) => (Vec::new(), 0),
+                };
+                self.last_diag = format!("stack(top->bot)=[{}] depth={}", stack.join(", "), depth);
                 return Err(EvalError::StepLimitExceeded);
             }
 
-            let cur_len = self.cur_coro().frames.len();
+            let cur_len = self.cur_coro()?.frames.len();
             if cur_len <= target_depth {
                 return Ok(Vec::new());
             }
 
             let (pid, fkey, disp_id, pc, mut keys) = {
-                let f = self.cur_coro().frames.last().unwrap();
+                let f = self.top_frame()?;
                 (f.proto_id, f.factory_key.clone(), f.disp_id, f.pc, f.keys)
             };
 
-            let rt = self.proto_cache.get(&pid).unwrap().clone();
-            let fac = &self.lifted_factories[&fkey];
+            let rt = self.proto_rt(pid)?;
+            let fac = self.factory(&fkey)?;
 
             // 1. Resolve DynamicOpUnpack in-place at `pc`
             let mut unpack_iters = 0usize;
@@ -604,7 +660,9 @@ impl<'a> BootstrapVm<'a> {
             }
 
             // 2. Fetch handler semantics for current opcode
-            let disp = &fac.dispatchers[&disp_id];
+            let disp = fac.dispatchers.get(&disp_id).ok_or_else(|| {
+                EvalError::Runtime(format!("proto#{}: unknown disp {}", pid, disp_id))
+            })?;
             let op_col = disp.op_col as usize;
             let opcode = rt.borrow().cols[op_col][pc] as u32;
             if self.recent_pcs.len() >= 32 {
@@ -620,7 +678,7 @@ impl<'a> BootstrapVm<'a> {
 
             match sem {
                 VmHandlerSemantics::Nop => {
-                    self.cur_coro_mut().frames.last_mut().unwrap().pc = pc + 1;
+                    self.top_frame_mut()?.pc = pc + 1;
                 }
                 VmHandlerSemantics::DispatchSwitch {
                     disp_col,
@@ -634,7 +692,7 @@ impl<'a> BootstrapVm<'a> {
                             as usize;
                         (d, p)
                     };
-                    let f = self.cur_coro_mut().frames.last_mut().unwrap();
+                    let f = self.top_frame_mut()?;
                     f.disp_id = nd;
                     f.pc = np;
                 }
@@ -664,7 +722,7 @@ impl<'a> BootstrapVm<'a> {
                         .map_err(EvalError::Runtime)?;
                         sync_cols_to_tables(&rtb.cols, &rtb.int_col_tables, s, e);
                     }
-                    self.cur_coro_mut().frames.last_mut().unwrap().pc = pc + 1;
+                    self.top_frame_mut()?.pc = pc + 1;
                 }
                 VmHandlerSemantics::LazyBufferXor {
                     const_id_col,
@@ -695,9 +753,14 @@ impl<'a> BootstrapVm<'a> {
                         .map_err(EvalError::Runtime)?;
                         sync_cols_to_tables(&rtb.cols, &rtb.int_col_tables, pc, pc + 1);
                     }
-                    self.cur_coro_mut().frames.last_mut().unwrap().pc = pc + 1;
+                    self.top_frame_mut()?.pc = pc + 1;
                 }
-                VmHandlerSemantics::DynamicOpUnpack { .. } => unreachable!(),
+                VmHandlerSemantics::DynamicOpUnpack { .. } => {
+                    return Err(EvalError::Runtime(format!(
+                        "proto#{} disp={} pc={}: unresolved DynamicOpUnpack",
+                        pid, disp_id, pc
+                    )));
+                }
                 VmHandlerSemantics::Unlifted(msg) => {
                     return Err(EvalError::Runtime(format!(
                         "proto#{} disp={} pc={}: {}",
@@ -735,7 +798,7 @@ impl<'a> BootstrapVm<'a> {
                                             _ => fallthrough_pc,
                                         };
                                         {
-                                            let f = self.cur_coro_mut().frames.last_mut().unwrap();
+                                            let f = self.top_frame_mut()?;
                                             f.pending_call = Some((rets.clone(), disp_id, next_pc));
                                         }
                                         self.push_vm_frame(
@@ -750,7 +813,7 @@ impl<'a> BootstrapVm<'a> {
                                     }
                                 }
                             }
-                            let caller_frame_idx = self.cur_coro().frames.len() - 1;
+                            let caller_frame_idx = self.cur_coro()?.frames.len().saturating_sub(1);
                             let res = match self.call_value_sync(ev, fval, avals) {
                                 Ok(v) => v,
                                 Err(EvalError::Yield(yvals)) => {
@@ -765,7 +828,7 @@ impl<'a> BootstrapVm<'a> {
                                         _ => fallthrough_pc,
                                     };
                                     if let Some(f) =
-                                        self.cur_coro_mut().frames.get_mut(caller_frame_idx)
+                                        self.cur_coro_mut()?.frames.get_mut(caller_frame_idx)
                                     {
                                         if f.pending_call.is_none() {
                                             f.pending_call =
@@ -784,7 +847,7 @@ impl<'a> BootstrapVm<'a> {
                             for a in args {
                                 avals.push(self.eval_tmpl_val(ev, &rt, pc, a)?);
                             }
-                            let caller_frame_idx = self.cur_coro().frames.len() - 1;
+                            let caller_frame_idx = self.cur_coro()?.frames.len().saturating_sub(1);
                             let res = match self.call_value_sync(ev, Val::Builtin(*builtin), avals)
                             {
                                 Ok(v) => v,
@@ -804,7 +867,7 @@ impl<'a> BootstrapVm<'a> {
                                         None => TmplCallRets::None,
                                     };
                                     if let Some(f) =
-                                        self.cur_coro_mut().frames.get_mut(caller_frame_idx)
+                                        self.cur_coro_mut()?.frames.get_mut(caller_frame_idx)
                                     {
                                         if f.pending_call.is_none() {
                                             f.pending_call =
@@ -818,10 +881,7 @@ impl<'a> BootstrapVm<'a> {
                             if let Some(d_tv) = dst {
                                 let d = self.eval_tmpl_i64(ev, &rt, pc, d_tv).unwrap_or(0);
                                 let v = res.into_iter().next().unwrap_or(Val::Nil);
-                                self.cur_coro()
-                                    .frames
-                                    .last()
-                                    .unwrap()
+                                self.top_frame()?
                                     .regs
                                     .borrow_mut()
                                     .raw_set(Val::Num(d as f64), v)
@@ -837,42 +897,33 @@ impl<'a> BootstrapVm<'a> {
                     }
 
                     // Refresh keys if SetKey ran
-                    keys = self.cur_coro().frames.last().unwrap().keys;
+                    keys = self.top_frame()?.keys;
                     let _ = keys;
 
                     // Execute terminator
                     match term {
                         TmplTerm::Fallthrough => {
-                            self.cur_coro_mut().frames.last_mut().unwrap().pc = fallthrough_pc;
+                            self.top_frame_mut()?.pc = fallthrough_pc;
                         }
                         TmplTerm::Jump(tgt) => {
                             let t = self.eval_tmpl_i64(ev, &rt, pc, tgt).unwrap_or(-1);
-                            self.cur_coro_mut().frames.last_mut().unwrap().pc =
-                                (t + 1).max(0) as usize;
+                            self.top_frame_mut()?.pc = (t + 1).max(0) as usize;
                         }
                         TmplTerm::JumpReg(r_tv) => {
                             let r = self.eval_tmpl_u32(ev, &rt, pc, r_tv);
-                            let v = self
-                                .cur_coro()
-                                .frames
-                                .last()
-                                .unwrap()
-                                .regs
-                                .borrow()
-                                .raw_get_int(r as i64);
+                            let v = self.top_frame()?.regs.borrow().raw_get_int(r as i64);
                             let tgt = v.as_i64().ok_or_else(|| {
                                 EvalError::Runtime(format!(
                                     "proto#{} pc={}: JumpReg r{} is non-int {:?}",
                                     pid, pc, r, v
                                 ))
                             })?;
-                            let cur_keys = self.cur_coro().frames.last().unwrap().keys;
+                            let cur_keys = self.top_frame()?.keys;
                             let jent = self.observed_jump_regs.entry((pid, disp_id, pc)).or_default();
                             if !jent.iter().any(|&(t, k)| t == tgt && k == cur_keys) && jent.len() < 512 {
                                 jent.push((tgt, cur_keys));
                             }
-                            self.cur_coro_mut().frames.last_mut().unwrap().pc =
-                                (tgt + 1).max(0) as usize;
+                            self.top_frame_mut()?.pc = (tgt + 1).max(0) as usize;
                         }
                         TmplTerm::CondJump {
                             cond,
@@ -888,7 +939,7 @@ impl<'a> BootstrapVm<'a> {
                                 }
                                 None => fallthrough_pc,
                             };
-                            self.cur_coro_mut().frames.last_mut().unwrap().pc = next_pc;
+                            self.top_frame_mut()?.pc = next_pc;
                         }
                         TmplTerm::ForNumStep {
                             var_reg,
@@ -897,7 +948,7 @@ impl<'a> BootstrapVm<'a> {
                         } => {
                             let vr = self.eval_tmpl_u32(ev, &rt, pc, var_reg);
                             let cont_val = {
-                                let f = self.cur_coro_mut().frames.last_mut().unwrap();
+                                let f = self.top_frame_mut()?;
                                 match f.for_stack.last_mut() {
                                     Some(ForFrameState::Num { idx, limit, step }) => {
                                         *idx += *step;
@@ -914,22 +965,19 @@ impl<'a> BootstrapVm<'a> {
                             };
                             if let Some(v) = cont_val {
                                 let _ = self
-                                    .cur_coro()
-                                    .frames
-                                    .last()
-                                    .unwrap()
+                                    .top_frame()?
                                     .regs
                                     .borrow_mut()
                                     .raw_set(Val::Num(vr as f64), Val::Num(v));
                                 let bt =
                                     (self.eval_tmpl_i64(ev, &rt, pc, body_target).unwrap_or(-1) + 1)
                                         .max(0) as usize;
-                                self.cur_coro_mut().frames.last_mut().unwrap().pc = bt;
+                                self.top_frame_mut()?.pc = bt;
                             } else {
                                 let et =
                                     (self.eval_tmpl_i64(ev, &rt, pc, exit_target).unwrap_or(-1) + 1)
                                         .max(0) as usize;
-                                self.cur_coro_mut().frames.last_mut().unwrap().pc = et;
+                                self.top_frame_mut()?.pc = et;
                             }
                         }
                         TmplTerm::ForGenStep {
@@ -940,7 +988,7 @@ impl<'a> BootstrapVm<'a> {
                         } => {
                             let br = self.eval_tmpl_u32(ev, &rt, pc, base_reg);
                             let step_info = {
-                                let f = self.cur_coro().frames.last().unwrap();
+                                let f = self.top_frame()?;
                                 match f.for_stack.last() {
                                     Some(ForFrameState::Gen { iter, state, ctrl }) => {
                                         Some((iter.clone(), state.clone(), ctrl.clone()))
@@ -957,21 +1005,15 @@ impl<'a> BootstrapVm<'a> {
                                         .unwrap_or(-1)
                                         + 1)
                                     .max(0) as usize;
-                                    self.cur_coro_mut().frames.last_mut().unwrap().pc = et;
+                                    self.top_frame_mut()?.pc = et;
                                 } else {
                                     if let Some(ForFrameState::Gen { ctrl: c, .. }) =
-                                        self.cur_coro_mut().frames.last_mut().unwrap().for_stack.last_mut()
+                                        self.top_frame_mut()?.for_stack.last_mut()
                                     {
                                         *c = first;
                                     }
                                     {
-                                        let mut regs = self
-                                            .cur_coro()
-                                            .frames
-                                            .last()
-                                            .unwrap()
-                                            .regs
-                                            .borrow_mut();
+                                        let mut regs = self.top_frame()?.regs.borrow_mut();
                                         for i in 0..*num_vars {
                                             let v = vals.get(i).cloned().unwrap_or(Val::Nil);
                                             let _ = regs.raw_set(
@@ -985,7 +1027,7 @@ impl<'a> BootstrapVm<'a> {
                                         .unwrap_or(-1)
                                         + 1)
                                     .max(0) as usize;
-                                    self.cur_coro_mut().frames.last_mut().unwrap().pc = bt;
+                                    self.top_frame_mut()?.pc = bt;
                                 }
                             } else {
                                 let et = (self
@@ -993,29 +1035,31 @@ impl<'a> BootstrapVm<'a> {
                                     .unwrap_or(-1)
                                     + 1)
                                 .max(0) as usize;
-                                self.cur_coro_mut().frames.last_mut().unwrap().pc = et;
+                                self.top_frame_mut()?.pc = et;
                             }
                         }
                         TmplTerm::Return(rv) => {
                             let ret_vals = self.eval_tmpl_return_vals(ev, &rt, pc, rv)?;
-                            let mut popped = self.cur_coro_mut().frames.pop().unwrap();
-                            self.cur_coro_mut().call_depth =
-                                self.cur_coro().call_depth.saturating_sub(1);
-                            self.cur_coro_mut().debug_stack.pop();
+                            let mut popped = self.pop_frame()?;
+                            {
+                                let co = self.cur_coro_mut()?;
+                                co.call_depth = co.call_depth.saturating_sub(1);
+                                co.debug_stack.pop();
+                            }
                             self.close_frame_upvals(&mut popped);
 
-                            if self.cur_coro().frames.len() <= target_depth {
+                            if self.cur_coro()?.frames.len() <= target_depth {
                                 return Ok(ret_vals);
                             }
                             // Deliver return values to caller frame!
                             let (caller_pid, caller_pc, pending) = {
-                                let cf = self.cur_coro_mut().frames.last_mut().unwrap();
+                                let cf = self.top_frame_mut()?;
                                 (cf.proto_id, cf.pc, cf.pending_call.take())
                             };
                             if let Some((rets_spec, next_disp, next_pc)) = pending {
-                                let caller_rt = self.proto_cache.get(&caller_pid).unwrap().clone();
+                                let caller_rt = self.proto_rt(caller_pid)?;
                                 self.store_call_rets(ev, &caller_rt, caller_pc, &rets_spec, ret_vals)?;
-                                let cf = self.cur_coro_mut().frames.last_mut().unwrap();
+                                let cf = self.top_frame_mut()?;
                                 cf.disp_id = next_disp;
                                 cf.pc = next_pc;
                             }
@@ -1028,10 +1072,12 @@ impl<'a> BootstrapVm<'a> {
                             if let Val::Closure(ref c) = fval {
                                 if let Some(ClosureTag::ProtoInstance(child_pid)) = c.tag {
                                     // Pop current frame first (keeping caller's pending_call!)
-                                    let mut popped = self.cur_coro_mut().frames.pop().unwrap();
-                                    self.cur_coro_mut().call_depth =
-                                        self.cur_coro().call_depth.saturating_sub(1);
-                                    self.cur_coro_mut().debug_stack.pop();
+                                    let mut popped = self.pop_frame()?;
+                                    {
+                                        let co = self.cur_coro_mut()?;
+                                        co.call_depth = co.call_depth.saturating_sub(1);
+                                        co.debug_stack.pop();
+                                    }
                                     self.close_frame_upvals(&mut popped);
                                     self.push_vm_frame(
                                         ev,
@@ -1045,23 +1091,25 @@ impl<'a> BootstrapVm<'a> {
                             }
                             // Non-VM tail call: execute and return its values!
                             let ret_vals = self.call_value_sync(ev, fval, avals)?;
-                            let mut popped = self.cur_coro_mut().frames.pop().unwrap();
-                            self.cur_coro_mut().call_depth =
-                                self.cur_coro().call_depth.saturating_sub(1);
-                            self.cur_coro_mut().debug_stack.pop();
+                            let mut popped = self.pop_frame()?;
+                            {
+                                let co = self.cur_coro_mut()?;
+                                co.call_depth = co.call_depth.saturating_sub(1);
+                                co.debug_stack.pop();
+                            }
                             self.close_frame_upvals(&mut popped);
 
-                            if self.cur_coro().frames.len() <= target_depth {
+                            if self.cur_coro()?.frames.len() <= target_depth {
                                 return Ok(ret_vals);
                             }
                             let (caller_pid, caller_pc, pending) = {
-                                let cf = self.cur_coro_mut().frames.last_mut().unwrap();
+                                let cf = self.top_frame_mut()?;
                                 (cf.proto_id, cf.pc, cf.pending_call.take())
                             };
                             if let Some((rets_spec, next_disp, next_pc)) = pending {
-                                let caller_rt = self.proto_cache.get(&caller_pid).unwrap().clone();
+                                let caller_rt = self.proto_rt(caller_pid)?;
                                 self.store_call_rets(ev, &caller_rt, caller_pc, &rets_spec, ret_vals)?;
-                                let cf = self.cur_coro_mut().frames.last_mut().unwrap();
+                                let cf = self.top_frame_mut()?;
                                 cf.disp_id = next_disp;
                                 cf.pc = next_pc;
                             }
@@ -1082,7 +1130,7 @@ impl<'a> BootstrapVm<'a> {
             Val::Closure(c) => match &c.tag {
                 Some(ClosureTag::ProtoInstance(pid)) => {
                     let pid = *pid;
-                    let base_depth = self.cur_coro().frames.len();
+                    let base_depth = self.cur_coro()?.frames.len();
                     self.push_vm_frame(ev, c, pid, args, base_depth)?;
                     self.run_vm_until(ev, base_depth)
                 }
@@ -1094,16 +1142,21 @@ impl<'a> BootstrapVm<'a> {
                 }
                 // Check call stack limit for C builtins too
                 {
-                    let co = self.cur_coro();
+                    let co = self.cur_coro()?;
                     if co.call_depth + 1 >= co.max_calls {
                         return Err(EvalError::StackOverflow);
                     }
                 }
-                self.cur_coro_mut().call_depth += 1;
-                self.cur_coro_mut().debug_stack.push(Val::Builtin(bid));
+                {
+                    let co = self.cur_coro_mut()?;
+                    co.call_depth += 1;
+                    co.debug_stack.push(Val::Builtin(bid));
+                }
                 let res = ev.call_val_hosted(Val::Builtin(bid), args, Some(self));
-                self.cur_coro_mut().debug_stack.pop();
-                self.cur_coro_mut().call_depth = self.cur_coro().call_depth.saturating_sub(1);
+                if let Ok(co) = self.cur_coro_mut() {
+                    co.debug_stack.pop();
+                    co.call_depth = co.call_depth.saturating_sub(1);
+                }
                 res
             }
             Val::HostFn(id, name) => self.handle_host_fn(ev, id, name, args),
@@ -1236,7 +1289,7 @@ impl<'a> BootstrapVm<'a> {
             ));
         }
         {
-            let co = self.cur_coro();
+            let co = self.cur_coro()?;
             if co.call_depth + 1 >= co.max_calls {
                 return Err(EvalError::StackOverflow);
             }
@@ -1246,26 +1299,38 @@ impl<'a> BootstrapVm<'a> {
         }
         let func = args[0].clone();
         let call_args = args[1..].to_vec();
-        let saved_frames = self.cur_coro().frames.len();
-        let saved_dbg = self.cur_coro().debug_stack.len();
-        let saved_depth = self.cur_coro().call_depth;
-        let saved_c_depth = self.cur_coro().c_call_depth;
+        let (saved_frames, saved_dbg, saved_depth, saved_c_depth) = {
+            let co = self.cur_coro()?;
+            (
+                co.frames.len(),
+                co.debug_stack.len(),
+                co.call_depth,
+                co.c_call_depth,
+            )
+        };
 
-        self.cur_coro_mut().call_depth += 1;
-        self.cur_coro_mut().c_call_depth += 1;
-        self.cur_coro_mut().debug_stack.push(Val::Builtin(BuiltinId::Pcall));
+        {
+            let co = self.cur_coro_mut()?;
+            co.call_depth += 1;
+            co.c_call_depth += 1;
+            co.debug_stack.push(Val::Builtin(BuiltinId::Pcall));
+        }
 
         let is_c_callee = matches!(func, Val::Builtin(_) | Val::HostFn(_, _));
         let res = self.call_value_sync(ev, func, call_args);
 
         // Unwind any leftover VM frames if an error occurred
-        while self.cur_coro().frames.len() > saved_frames {
-            let mut f = self.cur_coro_mut().frames.pop().unwrap();
-            self.close_frame_upvals(&mut f);
+        while self.cur_coro()?.frames.len() > saved_frames {
+            if let Some(mut f) = self.cur_coro_mut()?.frames.pop() {
+                self.close_frame_upvals(&mut f);
+            }
         }
-        self.cur_coro_mut().debug_stack.truncate(saved_dbg);
-        self.cur_coro_mut().call_depth = saved_depth;
-        self.cur_coro_mut().c_call_depth = saved_c_depth;
+        {
+            let co = self.cur_coro_mut()?;
+            co.debug_stack.truncate(saved_dbg);
+            co.call_depth = saved_depth;
+            co.c_call_depth = saved_c_depth;
+        }
 
         match res {
             Ok(mut vals) => {
@@ -1311,7 +1376,7 @@ impl<'a> BootstrapVm<'a> {
             ));
         }
         {
-            let co = self.cur_coro();
+            let co = self.cur_coro()?;
             if co.call_depth + 1 >= co.max_calls {
                 return Err(EvalError::StackOverflow);
             }
@@ -1322,23 +1387,34 @@ impl<'a> BootstrapVm<'a> {
         let func = args[0].clone();
         let handler = args[1].clone();
         let call_args = args[2..].to_vec();
-        let saved_frames = self.cur_coro().frames.len();
-        let saved_dbg = self.cur_coro().debug_stack.len();
-        let saved_depth = self.cur_coro().call_depth;
-        let saved_c_depth = self.cur_coro().c_call_depth;
+        let (saved_frames, saved_dbg, saved_depth, saved_c_depth) = {
+            let co = self.cur_coro()?;
+            (
+                co.frames.len(),
+                co.debug_stack.len(),
+                co.call_depth,
+                co.c_call_depth,
+            )
+        };
 
-        self.cur_coro_mut().call_depth += 1;
-        self.cur_coro_mut().c_call_depth += 1;
-        self.cur_coro_mut().debug_stack.push(Val::Builtin(BuiltinId::Xpcall));
+        {
+            let co = self.cur_coro_mut()?;
+            co.call_depth += 1;
+            co.c_call_depth += 1;
+            co.debug_stack.push(Val::Builtin(BuiltinId::Xpcall));
+        }
 
         let is_c_callee = matches!(func, Val::Builtin(_) | Val::HostFn(_, _));
         let res = self.call_value_sync(ev, func.clone(), call_args);
 
         match res {
             Ok(mut vals) => {
-                self.cur_coro_mut().debug_stack.truncate(saved_dbg);
-                self.cur_coro_mut().call_depth = saved_depth;
-                self.cur_coro_mut().c_call_depth = saved_c_depth;
+                {
+                    let co = self.cur_coro_mut()?;
+                    co.debug_stack.truncate(saved_dbg);
+                    co.call_depth = saved_depth;
+                    co.c_call_depth = saved_c_depth;
+                }
                 let mut out = Vec::with_capacity(vals.len() + 1);
                 out.push(Val::Bool(true));
                 out.append(&mut vals);
@@ -1372,28 +1448,36 @@ impl<'a> BootstrapVm<'a> {
                 };
                 // In Luau, `xpcall`'s error handler sees `[..., xpcall, failed_func]` on the debug stack
                 // AND gets +2500 extra call frames (`LUAI_ERRFUNC_EXTRA`) so `fn_18` can recurse 2,499 times!
-                let err_frames = self.cur_coro().frames.len();
                 let mut pushed_failed = false;
-                if self.cur_coro().debug_stack.last().map(|v| !v.raw_eq(&func)).unwrap_or(true) {
-                    self.cur_coro_mut().debug_stack.push(func);
+                if self
+                    .cur_coro()?
+                    .debug_stack
+                    .last()
+                    .map(|v| !v.raw_eq(&func))
+                    .unwrap_or(true)
+                {
+                    self.cur_coro_mut()?.debug_stack.push(func);
                     pushed_failed = true;
                 }
-                self.cur_coro_mut().max_calls += LUAI_ERRFUNC_EXTRA;
+                self.cur_coro_mut()?.max_calls += LUAI_ERRFUNC_EXTRA;
                 let hres = self.call_value_sync(ev, handler, vec![err_val]);
-                self.cur_coro_mut().max_calls -= LUAI_ERRFUNC_EXTRA;
+                self.cur_coro_mut()?.max_calls -= LUAI_ERRFUNC_EXTRA;
                 if pushed_failed {
-                    self.cur_coro_mut().debug_stack.pop();
+                    self.cur_coro_mut()?.debug_stack.pop();
                 }
 
                 // Unwind all frames back to `saved_frames`
-                while self.cur_coro().frames.len() > saved_frames {
-                    let mut f = self.cur_coro_mut().frames.pop().unwrap();
-                    self.close_frame_upvals(&mut f);
+                while self.cur_coro()?.frames.len() > saved_frames {
+                    if let Some(mut f) = self.cur_coro_mut()?.frames.pop() {
+                        self.close_frame_upvals(&mut f);
+                    }
                 }
-                let _ = err_frames;
-                self.cur_coro_mut().debug_stack.truncate(saved_dbg);
-                self.cur_coro_mut().call_depth = saved_depth;
-                self.cur_coro_mut().c_call_depth = saved_c_depth;
+                {
+                    let co = self.cur_coro_mut()?;
+                    co.debug_stack.truncate(saved_dbg);
+                    co.call_depth = saved_depth;
+                    co.c_call_depth = saved_c_depth;
+                }
 
                 match hres {
                     Ok(vals) => Ok(vec![
@@ -1431,25 +1515,31 @@ impl<'a> BootstrapVm<'a> {
         }
 
         let caller_cid = self.active_coro;
-        self.coros.get_mut(&caller_cid).unwrap().status = CoroStatus::Normal;
+        self.coro_mut(caller_cid)?.status = CoroStatus::Normal;
         self.coro_call_chain.push(caller_cid);
         self.active_coro = cid;
-        self.coros.get_mut(&cid).unwrap().status = CoroStatus::Running;
+        self.coro_mut(cid)?.status = CoroStatus::Running;
 
-        let started = self.cur_coro().started;
+        let started = self.cur_coro()?.started;
         let run_res = if !started {
-            self.cur_coro_mut().started = true;
-            let entry = self.cur_coro().entry_func.clone();
+            self.cur_coro_mut()?.started = true;
+            let entry = self.cur_coro()?.entry_func.clone();
             self.call_value_sync(ev, entry, args)
         } else {
             // Resuming after a yield inside a VM frame: deliver `args` into the yielding call's rets!
-            if let Some(cf) = self.cur_coro_mut().frames.last_mut() {
-                if let Some((rets_spec, next_disp, next_pc)) = cf.pending_call.take() {
-                    let pid = cf.proto_id;
-                    let cpc = cf.pc;
-                    let rt = self.proto_cache.get(&pid).unwrap().clone();
-                    let _ = self.store_call_rets(ev, &rt, cpc, &rets_spec, args);
-                    let cf = self.cur_coro_mut().frames.last_mut().unwrap();
+            let pending_opt = if let Some(cf) = self.cur_coro_mut()?.frames.last_mut() {
+                cf.pending_call
+                    .take()
+                    .map(|(rets_spec, next_disp, next_pc)| {
+                        (cf.proto_id, cf.pc, rets_spec, next_disp, next_pc)
+                    })
+            } else {
+                None
+            };
+            if let Some((pid, cpc, rets_spec, next_disp, next_pc)) = pending_opt {
+                let rt = self.proto_rt(pid)?;
+                let _ = self.store_call_rets(ev, &rt, cpc, &rets_spec, args);
+                if let Some(cf) = self.cur_coro_mut()?.frames.last_mut() {
                     cf.disp_id = next_disp;
                     cf.pc = next_pc;
                 }
@@ -1460,7 +1550,9 @@ impl<'a> BootstrapVm<'a> {
         // Restore caller coroutine
         self.coro_call_chain.pop();
         self.active_coro = caller_cid;
-        self.coros.get_mut(&caller_cid).unwrap().status = CoroStatus::Running;
+        if let Some(caller) = self.coros.get_mut(&caller_cid) {
+            caller.status = CoroStatus::Running;
+        }
 
         match run_res {
             Ok(vals) => {
@@ -1686,16 +1778,21 @@ impl<'a> BootstrapVm<'a> {
             }
             _ => {
                 {
-                    let co = self.cur_coro();
+                    let co = self.cur_coro()?;
                     if co.call_depth + 1 >= co.max_calls {
                         return Err(EvalError::StackOverflow);
                     }
                 }
-                self.cur_coro_mut().call_depth += 1;
-                self.cur_coro_mut().debug_stack.push(Val::HostFn(id, name));
+                {
+                    let co = self.cur_coro_mut()?;
+                    co.call_depth += 1;
+                    co.debug_stack.push(Val::HostFn(id, name));
+                }
                 let res = self.env.call_pure_host_fn(ev, kind, args);
-                self.cur_coro_mut().debug_stack.pop();
-                self.cur_coro_mut().call_depth = self.cur_coro().call_depth.saturating_sub(1);
+                if let Ok(co) = self.cur_coro_mut() {
+                    co.debug_stack.pop();
+                    co.call_depth = co.call_depth.saturating_sub(1);
+                }
                 res
             }
         }
@@ -1715,7 +1812,7 @@ impl<'a> BootstrapVm<'a> {
                         "[string \"luraph\"]:1: invalid argument #1 to 'debug.info' (level must be non-negative)".into(),
                     ));
                 }
-                let stk = &self.cur_coro().debug_stack;
+                let stk = &self.cur_coro()?.debug_stack;
                 if level == 0 {
                     // level 0 = debug.info itself
                     Val::HostFn(0, "info")
@@ -1874,17 +1971,17 @@ impl<'a> BootstrapVm<'a> {
         self.eval_tmpl_i64(ev, rt, pc, tv).unwrap_or(0).max(0) as u32
     }
 
-    fn read_upval_slot(&self, idx: u32, is_cell: bool) -> Val {
-        let f = self.cur_coro().frames.last().unwrap();
+    fn read_upval_slot(&self, idx: u32, is_cell: bool) -> Result<Val, EvalError> {
+        let f = self.top_frame()?;
         let Val::Table(ref uvt) = f.upvals else {
-            return Val::Nil;
+            return Ok(Val::Nil);
         };
         let entry = uvt.borrow().raw_get_int(idx as i64);
         if !is_cell {
-            return entry;
+            return Ok(entry);
         }
         let Val::Table(cell) = entry else {
-            return entry;
+            return Ok(entry);
         };
         let slots = self
             .lifted_factories
@@ -1895,14 +1992,14 @@ impl<'a> BootstrapVm<'a> {
         let storage = cb.raw_get_int(slots.storage_field);
         let key = cb.raw_get_int(slots.index_field);
         drop(cb);
-        match storage {
+        Ok(match storage {
             Val::Table(st) => st.borrow().raw_get(&key),
             _ => Val::Nil,
-        }
+        })
     }
 
     fn write_upval_slot(&self, idx: u32, is_cell: bool, val: Val) -> Result<(), EvalError> {
-        let f = self.cur_coro().frames.last().unwrap();
+        let f = self.top_frame()?;
         let Val::Table(ref uvt) = f.upvals else {
             return Ok(());
         };
@@ -1948,14 +2045,7 @@ impl<'a> BootstrapVm<'a> {
             TmplVal::ConstCol(c, off) => self.decode_raw_const(ev, rt, pc, *c, *off),
             TmplVal::Reg(inner) => {
                 let r = self.eval_tmpl_i64(ev, rt, pc, inner).unwrap_or(0);
-                Ok(self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(r))
+                Ok(self.top_frame()?.regs.borrow().raw_get_int(r))
             }
             TmplVal::Add(a, b) => {
                 let lv = self.eval_tmpl_val(ev, rt, pc, a)?;
@@ -1970,11 +2060,11 @@ impl<'a> BootstrapVm<'a> {
             TmplVal::Lit(c) => Ok(const_to_val(c)),
             TmplVal::UpvalCell(inner) => {
                 let idx = self.eval_tmpl_u32(ev, rt, pc, inner);
-                Ok(self.read_upval_slot(idx, true))
+                self.read_upval_slot(idx, true)
             }
             TmplVal::UpvalRaw(inner) => {
                 let idx = self.eval_tmpl_u32(ev, rt, pc, inner);
-                Ok(self.read_upval_slot(idx, false))
+                self.read_upval_slot(idx, false)
             }
             TmplVal::Env => Ok(Val::Table(self.env.env_table.clone())),
             TmplVal::Chunk => Ok(rt
@@ -1984,9 +2074,7 @@ impl<'a> BootstrapVm<'a> {
                 .map(Val::Table)
                 .unwrap_or(Val::Nil)),
             TmplVal::VmInternal(name) => match name.as_str() {
-                "REGFILE" => Ok(Val::Table(
-                    self.cur_coro().frames.last().unwrap().regs.clone(),
-                )),
+                "REGFILE" => Ok(Val::Table(self.top_frame()?.regs.clone())),
                 "INTCOL0" => Ok(rt.borrow().int_col_tables[0].clone().map(Val::Table).unwrap_or(Val::Nil)),
                 "INTCOL1" => Ok(rt.borrow().int_col_tables[1].clone().map(Val::Table).unwrap_or(Val::Nil)),
                 "INTCOL2" => Ok(rt.borrow().int_col_tables[2].clone().map(Val::Table).unwrap_or(Val::Nil)),
@@ -2000,14 +2088,17 @@ impl<'a> BootstrapVm<'a> {
                 Ok(v)
             }
             TmplVal::KeyReg(k) => {
-                let kv = self.cur_coro().frames.last().unwrap().keys[*k as usize].unwrap_or(0);
+                let kv = self
+                    .top_frame()?
+                    .keys
+                    .get(*k as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0);
                 Ok(Val::Num(kv as f64))
             }
             TmplVal::Vararg => Ok(self
-                .cur_coro()
-                .frames
-                .last()
-                .unwrap()
+                .top_frame()?
                 .varargs
                 .first()
                 .cloned()
@@ -2047,25 +2138,11 @@ impl<'a> BootstrapVm<'a> {
             }
             TmplVal::UnpackPack(r_tv) | TmplVal::UnpackPackFrom(r_tv, _) => {
                 let r = self.eval_tmpl_u32(ev, rt, pc, r_tv);
-                Ok(self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(r as i64))
+                Ok(self.top_frame()?.regs.borrow().raw_get_int(r as i64))
             }
             TmplVal::UnpackRegRange(a_tv, _) => {
                 let r = self.eval_tmpl_u32(ev, rt, pc, a_tv);
-                Ok(self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(r as i64))
+                Ok(self.top_frame()?.regs.borrow().raw_get_int(r as i64))
             }
         }
     }
@@ -2078,36 +2155,22 @@ impl<'a> BootstrapVm<'a> {
         tv: &TmplVal,
     ) -> Result<Vec<Val>, EvalError> {
         match tv {
-            TmplVal::Vararg => Ok(self.cur_coro().frames.last().unwrap().varargs.clone()),
+            TmplVal::Vararg => Ok(self.top_frame()?.varargs.clone()),
             TmplVal::UnpackPack(r_tv) => {
                 let r = self.eval_tmpl_u32(ev, rt, pc, r_tv);
-                let pack = self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(r as i64);
+                let pack = self.top_frame()?.regs.borrow().raw_get_int(r as i64);
                 Ok(unpack_pack_table(&pack, 1))
             }
             TmplVal::UnpackPackFrom(r_tv, s_tv) => {
                 let r = self.eval_tmpl_u32(ev, rt, pc, r_tv);
                 let s = self.eval_tmpl_i64(ev, rt, pc, s_tv).unwrap_or(1).max(1);
-                let pack = self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(r as i64);
+                let pack = self.top_frame()?.regs.borrow().raw_get_int(r as i64);
                 Ok(unpack_pack_table(&pack, s))
             }
             TmplVal::UnpackRegRange(a_tv, b_tv) => {
                 let a = self.eval_tmpl_i64(ev, rt, pc, a_tv).unwrap_or(0);
                 let b = self.eval_tmpl_i64(ev, rt, pc, b_tv).unwrap_or(-1);
-                let regs = self.cur_coro().frames.last().unwrap().regs.borrow();
+                let regs = self.top_frame()?.regs.borrow();
                 let mut out = Vec::new();
                 for i in a..=b {
                     out.push(regs.raw_get_int(i));
@@ -2136,21 +2199,21 @@ impl<'a> BootstrapVm<'a> {
     ) -> Result<Vec<Val>, EvalError> {
         match args {
             TmplCallArgs::Fixed(vs) => {
-                if vs.is_empty() {
+                let Some((last_tv, init)) = vs.split_last() else {
                     return Ok(Vec::new());
-                }
+                };
                 let mut out = Vec::with_capacity(vs.len());
-                for v in &vs[..vs.len() - 1] {
+                for v in init {
                     out.push(self.eval_tmpl_val(ev, rt, pc, v)?);
                 }
-                let last = self.eval_tmpl_val_multi(ev, rt, pc, vs.last().unwrap())?;
+                let last = self.eval_tmpl_val_multi(ev, rt, pc, last_tv)?;
                 out.extend(last);
                 Ok(out)
             }
             TmplCallArgs::Range { base, count } => {
                 let b = self.eval_tmpl_i64(ev, rt, pc, base).unwrap_or(0);
                 let c = self.eval_tmpl_i64(ev, rt, pc, count).unwrap_or(0).max(0) as usize;
-                let regs = self.cur_coro().frames.last().unwrap().regs.borrow();
+                let regs = self.top_frame()?.regs.borrow();
                 let mut out = Vec::with_capacity(c);
                 for i in 0..c {
                     out.push(regs.raw_get_int(b + i as i64));
@@ -2163,14 +2226,7 @@ impl<'a> BootstrapVm<'a> {
                     out.push(self.eval_tmpl_val(ev, rt, pc, v)?);
                 }
                 let pr = self.eval_tmpl_i64(ev, rt, pc, pack_reg).unwrap_or(0);
-                let pack = self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(pr);
+                let pack = self.top_frame()?.regs.borrow().raw_get_int(pr);
                 out.extend(unpack_pack_table(&pack, 1));
                 Ok(out)
             }
@@ -2183,7 +2239,7 @@ impl<'a> BootstrapVm<'a> {
                 let c = self.eval_tmpl_i64(ev, rt, pc, fixed_count).unwrap_or(0).max(0) as usize;
                 let pr = self.eval_tmpl_i64(ev, rt, pc, pack_reg).unwrap_or(0);
                 let (mut out, pack) = {
-                    let regs = self.cur_coro().frames.last().unwrap().regs.borrow();
+                    let regs = self.top_frame()?.regs.borrow();
                     let mut v = Vec::with_capacity(c + 4);
                     for i in 0..c {
                         v.push(regs.raw_get_int(b + i as i64));
@@ -2206,21 +2262,21 @@ impl<'a> BootstrapVm<'a> {
         match rv {
             TmplReturnVals::Empty => Ok(Vec::new()),
             TmplReturnVals::Fixed(vs) => {
-                if vs.is_empty() {
+                let Some((last_tv, init)) = vs.split_last() else {
                     return Ok(Vec::new());
-                }
+                };
                 let mut out = Vec::with_capacity(vs.len());
-                for v in &vs[..vs.len() - 1] {
+                for v in init {
                     out.push(self.eval_tmpl_val(ev, rt, pc, v)?);
                 }
-                let last = self.eval_tmpl_val_multi(ev, rt, pc, vs.last().unwrap())?;
+                let last = self.eval_tmpl_val_multi(ev, rt, pc, last_tv)?;
                 out.extend(last);
                 Ok(out)
             }
             TmplReturnVals::Range { base, end } => {
                 let b = self.eval_tmpl_i64(ev, rt, pc, base).unwrap_or(0);
                 let e = self.eval_tmpl_i64(ev, rt, pc, end).unwrap_or(-1);
-                let regs = self.cur_coro().frames.last().unwrap().regs.borrow();
+                let regs = self.top_frame()?.regs.borrow();
                 let mut out = Vec::new();
                 for i in b..=e {
                     out.push(regs.raw_get_int(i));
@@ -2229,14 +2285,7 @@ impl<'a> BootstrapVm<'a> {
             }
             TmplReturnVals::Pack(r_tv) => {
                 let r = self.eval_tmpl_i64(ev, rt, pc, r_tv).unwrap_or(0);
-                let pack = self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(r);
+                let pack = self.top_frame()?.regs.borrow().raw_get_int(r);
                 Ok(unpack_pack_table(&pack, 1))
             }
             TmplReturnVals::FixedPlusPack { fixed, pack_reg } => {
@@ -2245,14 +2294,7 @@ impl<'a> BootstrapVm<'a> {
                     out.push(self.eval_tmpl_val(ev, rt, pc, v)?);
                 }
                 let pr = self.eval_tmpl_i64(ev, rt, pc, pack_reg).unwrap_or(0);
-                let pack = self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(pr);
+                let pack = self.top_frame()?.regs.borrow().raw_get_int(pr);
                 out.extend(unpack_pack_table(&pack, 1));
                 Ok(out)
             }
@@ -2272,10 +2314,7 @@ impl<'a> BootstrapVm<'a> {
             TmplCallRets::Single(r_tv) => {
                 let r = self.eval_tmpl_i64(ev, rt, pc, r_tv).unwrap_or(0);
                 let v = vals.into_iter().next().unwrap_or(Val::Nil);
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(r as f64), v)
@@ -2286,7 +2325,7 @@ impl<'a> BootstrapVm<'a> {
                 for r_tv in rs {
                     idxs.push(self.eval_tmpl_i64(ev, rt, pc, r_tv).unwrap_or(0));
                 }
-                let mut regs = self.cur_coro().frames.last().unwrap().regs.borrow_mut();
+                let mut regs = self.top_frame()?.regs.borrow_mut();
                 for (i, r) in idxs.into_iter().enumerate() {
                     let v = vals.get(i).cloned().unwrap_or(Val::Nil);
                     regs.raw_set(Val::Num(r as f64), v)
@@ -2297,7 +2336,7 @@ impl<'a> BootstrapVm<'a> {
             TmplCallRets::Range { base, count } => {
                 let b = self.eval_tmpl_i64(ev, rt, pc, base).unwrap_or(0);
                 let c = self.eval_tmpl_i64(ev, rt, pc, count).unwrap_or(0).max(0) as usize;
-                let mut regs = self.cur_coro().frames.last().unwrap().regs.borrow_mut();
+                let mut regs = self.top_frame()?.regs.borrow_mut();
                 for i in 0..c {
                     let v = vals.get(i).cloned().unwrap_or(Val::Nil);
                     regs.raw_set(Val::Num((b + i as i64) as f64), v)
@@ -2308,10 +2347,7 @@ impl<'a> BootstrapVm<'a> {
             TmplCallRets::Pack(r_tv) => {
                 let r = self.eval_tmpl_i64(ev, rt, pc, r_tv).unwrap_or(0);
                 let pt = pack_vals_table(ev, vals);
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(r as f64), pt)
@@ -2483,10 +2519,7 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::Move { dst, src } => {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
                 let v = self.eval_tmpl_val(ev, rt, pc, src)?;
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), v)
@@ -2500,10 +2533,7 @@ impl<'a> BootstrapVm<'a> {
                 let b = self.eval_tmpl_i64(ev, rt, pc, dst_base).unwrap_or(0);
                 let o = self.eval_tmpl_i64(ev, rt, pc, dst_off).unwrap_or(0);
                 let v = self.eval_tmpl_val(ev, rt, pc, src)?;
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num((b + o) as f64), v)
@@ -2525,10 +2555,7 @@ impl<'a> BootstrapVm<'a> {
                         ));
                     }
                 }
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), v)
@@ -2562,10 +2589,7 @@ impl<'a> BootstrapVm<'a> {
                         self.recent_nil_lookups.push(format!("{}.{}@pc={}", t_name, ks, pc));
                     }
                 }
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), v)
@@ -2580,10 +2604,7 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::NewTable { dst } => {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
                 let t = ev.new_table_val();
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), t)
@@ -2605,7 +2626,7 @@ impl<'a> BootstrapVm<'a> {
                     .map(|r| self.eval_tmpl_i64(ev, rt, pc, r).unwrap_or(0));
 
                 let (tbl_val, fixed_vals, pack_vals) = {
-                    let regs = self.cur_coro().frames.last().unwrap().regs.borrow();
+                    let regs = self.top_frame()?.regs.borrow();
                     let tv = regs.raw_get_int(tr);
                     let mut fv = Vec::with_capacity(c);
                     for i in 0..c {
@@ -2635,10 +2656,7 @@ impl<'a> BootstrapVm<'a> {
                 let lv = self.eval_tmpl_val(ev, rt, pc, lhs)?;
                 let rv = self.eval_tmpl_val(ev, rt, pc, rhs)?;
                 let res = self.eval_ir_binop(ev, *op, lv, rv)?;
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), res)
@@ -2648,10 +2666,7 @@ impl<'a> BootstrapVm<'a> {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
                 let v = self.eval_tmpl_val(ev, rt, pc, val)?;
                 let res = self.eval_ir_unop(*op, v)?;
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), res)
@@ -2666,10 +2681,7 @@ impl<'a> BootstrapVm<'a> {
                 if let Some(d_tv) = dst {
                     let d = self.eval_tmpl_i64(ev, rt, pc, d_tv).unwrap_or(0);
                     let v = res.into_iter().next().unwrap_or(Val::Nil);
-                    self.cur_coro()
-                        .frames
-                        .last()
-                        .unwrap()
+                    self.top_frame()?
                         .regs
                         .borrow_mut()
                         .raw_set(Val::Num(d as f64), v)
@@ -2686,7 +2698,7 @@ impl<'a> BootstrapVm<'a> {
                 let o = self.eval_tmpl_val(ev, rt, pc, obj)?;
                 let m = self.eval_tmpl_val(ev, rt, pc, method)?;
                 let f = ev.index_get_hosted(o.clone(), m, Some(self))?;
-                let mut regs = self.cur_coro().frames.last().unwrap().regs.borrow_mut();
+                let mut regs = self.top_frame()?.regs.borrow_mut();
                 regs.raw_set(Val::Num((d + 1) as f64), o)
                     .map_err(EvalError::Runtime)?;
                 regs.raw_set(Val::Num(d as f64), f)
@@ -2707,7 +2719,7 @@ impl<'a> BootstrapVm<'a> {
                 let s = self.eval_tmpl_i64(ev, rt, pc, start_reg).unwrap_or(0);
                 let e = self.eval_tmpl_i64(ev, rt, pc, end_reg).unwrap_or(-1);
                 let vals = {
-                    let regs = self.cur_coro().frames.last().unwrap().regs.borrow();
+                    let regs = self.top_frame()?.regs.borrow();
                     let mut v = Vec::new();
                     for i in s..=e {
                         v.push(regs.raw_get_int(i));
@@ -2715,10 +2727,7 @@ impl<'a> BootstrapVm<'a> {
                     v
                 };
                 let pt = pack_vals_table(ev, vals);
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), pt)
@@ -2732,20 +2741,10 @@ impl<'a> BootstrapVm<'a> {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
                 let sr = self.eval_tmpl_i64(ev, rt, pc, src_pack_reg).unwrap_or(0);
                 let si = self.eval_tmpl_i64(ev, rt, pc, start_idx).unwrap_or(1).max(1);
-                let pack = self
-                    .cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
-                    .regs
-                    .borrow()
-                    .raw_get_int(sr);
+                let pack = self.top_frame()?.regs.borrow().raw_get_int(sr);
                 let sliced = unpack_pack_table(&pack, si);
                 let pt = pack_vals_table(ev, sliced);
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), pt)
@@ -2758,7 +2757,7 @@ impl<'a> BootstrapVm<'a> {
             } => {
                 let b = self.eval_tmpl_i64(ev, rt, pc, base_reg).unwrap_or(0);
                 let c = self.eval_tmpl_i64(ev, rt, pc, count).unwrap_or(0).max(0) as usize;
-                let varargs = self.cur_coro().frames.last().unwrap().varargs.clone();
+                let varargs = self.top_frame()?.varargs.clone();
                 let pack_opt = if *pack_rest {
                     let rest = if varargs.len() > c {
                         varargs[c..].to_vec()
@@ -2769,7 +2768,7 @@ impl<'a> BootstrapVm<'a> {
                 } else {
                     None
                 };
-                let mut regs = self.cur_coro().frames.last().unwrap().regs.borrow_mut();
+                let mut regs = self.top_frame()?.regs.borrow_mut();
                 for i in 0..c {
                     let v = varargs.get(i).cloned().unwrap_or(Val::Nil);
                     regs.raw_set(Val::Num((b + i as i64) as f64), v)
@@ -2784,11 +2783,8 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::GetUpval { dst, idx, is_cell } => {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
                 let i = self.eval_tmpl_u32(ev, rt, pc, idx);
-                let v = self.read_upval_slot(i, *is_cell);
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                let v = self.read_upval_slot(i, *is_cell)?;
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), v)
@@ -2807,13 +2803,10 @@ impl<'a> BootstrapVm<'a> {
             } => {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
                 let i = self.eval_tmpl_u32(ev, rt, pc, idx);
-                let tbl = self.read_upval_slot(i, *is_cell);
+                let tbl = self.read_upval_slot(i, *is_cell)?;
                 let k = self.eval_tmpl_val(ev, rt, pc, key)?;
                 let v = ev.index_get_hosted(tbl, k, Some(self))?;
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), v)
@@ -2826,7 +2819,7 @@ impl<'a> BootstrapVm<'a> {
                 val,
             } => {
                 let i = self.eval_tmpl_u32(ev, rt, pc, idx);
-                let tbl = self.read_upval_slot(i, *is_cell);
+                let tbl = self.read_upval_slot(i, *is_cell)?;
                 let k = self.eval_tmpl_val(ev, rt, pc, key)?;
                 let v = self.eval_tmpl_val(ev, rt, pc, val)?;
                 ev.index_set_hosted(tbl, k, v, Some(self))
@@ -2849,10 +2842,7 @@ impl<'a> BootstrapVm<'a> {
                     *is_args_table,
                     *kinds,
                 )?;
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(dst as f64), inst_val)
@@ -2863,13 +2853,13 @@ impl<'a> BootstrapVm<'a> {
                 for r in regs {
                     rs.push(self.eval_tmpl_u32(ev, rt, pc, r));
                 }
-                let fkey = self.cur_coro().frames.last().unwrap().factory_key.clone();
+                let fkey = self.top_frame()?.factory_key.clone();
                 let slots = self
                     .lifted_factories
                     .get(&fkey)
                     .map(|fac| fac.roles.upval_cell_slots)
                     .unwrap_or_default();
-                let f = self.cur_coro_mut().frames.last_mut().unwrap();
+                let f = self.top_frame_mut()?;
                 let regs_ref = f.regs.borrow();
                 for r in rs {
                     if let Some(cell) = f.open_upvals.remove(&r) {
@@ -2891,16 +2881,21 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::SetKey { key_idx, val } => {
                 let v = self.eval_tmpl_val(ev, rt, pc, val)?;
                 let kv = v.as_num().map(to_u32).unwrap_or(0);
-                self.cur_coro_mut().frames.last_mut().unwrap().keys[*key_idx as usize] = Some(kv);
+                if let Some(slot) = self.top_frame_mut()?.keys.get_mut(*key_idx as usize) {
+                    *slot = Some(kv);
+                }
                 Ok(())
             }
             TmplOp::GetKey { dst, key_idx } => {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
-                let kv = self.cur_coro().frames.last().unwrap().keys[*key_idx as usize].unwrap_or(0);
-                self.cur_coro()
-                    .frames
-                    .last()
-                    .unwrap()
+                let kv = self
+                    .top_frame()?
+                    .keys
+                    .get(*key_idx as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0);
+                self.top_frame()?
                     .regs
                     .borrow_mut()
                     .raw_set(Val::Num(d as f64), Val::Num(kv as f64))
@@ -2909,7 +2904,7 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::ForNumPrep { base_reg } => {
                 let b = self.eval_tmpl_i64(ev, rt, pc, base_reg).unwrap_or(0);
                 let (s, l, st) = {
-                    let regs = self.cur_coro().frames.last().unwrap().regs.borrow();
+                    let regs = self.top_frame()?.regs.borrow();
                     let s = regs
                         .raw_get_int(b)
                         .as_num()
@@ -2924,22 +2919,17 @@ impl<'a> BootstrapVm<'a> {
                         .ok_or_else(|| EvalError::Runtime("for step must be number".into()))?;
                     (s, l, st)
                 };
-                self.cur_coro_mut()
-                    .frames
-                    .last_mut()
-                    .unwrap()
-                    .for_stack
-                    .push(ForFrameState::Num {
-                        idx: s - st,
-                        limit: l,
-                        step: st,
-                    });
+                self.top_frame_mut()?.for_stack.push(ForFrameState::Num {
+                    idx: s - st,
+                    limit: l,
+                    step: st,
+                });
                 Ok(())
             }
             TmplOp::ForGenPrep { base_reg, .. } => {
                 let b = self.eval_tmpl_i64(ev, rt, pc, base_reg).unwrap_or(0);
                 let (iter, state, ctrl) = {
-                    let regs = self.cur_coro().frames.last().unwrap().regs.borrow();
+                    let regs = self.top_frame()?.regs.borrow();
                     let a = regs.raw_get_int(b);
                     let st = regs.raw_get_int(b + 1);
                     let ct = regs.raw_get_int(b + 2);
@@ -2950,22 +2940,19 @@ impl<'a> BootstrapVm<'a> {
                         (a, st, ct)
                     }
                 };
-                self.cur_coro_mut()
-                    .frames
-                    .last_mut()
-                    .unwrap()
+                self.top_frame_mut()?
                     .for_stack
                     .push(ForFrameState::Gen { iter, state, ctrl });
                 Ok(())
             }
             TmplOp::ForPop => {
-                self.cur_coro_mut().frames.last_mut().unwrap().for_stack.pop();
+                self.top_frame_mut()?.for_stack.pop();
                 Ok(())
             }
             TmplOp::ClearRegs { start, end } => {
                 let s = self.eval_tmpl_i64(ev, rt, pc, start).unwrap_or(0);
                 let e = self.eval_tmpl_i64(ev, rt, pc, end).unwrap_or(-1);
-                let mut regs = self.cur_coro().frames.last().unwrap().regs.borrow_mut();
+                let mut regs = self.top_frame()?.regs.borrow_mut();
                 for r in s..=e {
                     let _ = regs.raw_set(Val::Num(r as f64), Val::Nil);
                 }
@@ -3040,7 +3027,7 @@ impl<'a> BootstrapVm<'a> {
         let mut upvals_tbl = LuaTable::new(upvals_tbl_id);
         if let Val::Table(desc_t) = uv_desc_val {
             let slots = {
-                let f = self.cur_coro().frames.last().unwrap();
+                let f = self.top_frame()?;
                 self.lifted_factories
                     .get(&f.factory_key)
                     .map(|fac| fac.roles.upval_cell_slots)
@@ -3061,34 +3048,24 @@ impl<'a> BootstrapVm<'a> {
                     .unwrap_or(-1);
                 let uv_entry = if kind == kinds.kind_open {
                     // Reuse existing open upval cell for `slot` in current frame or allocate a live cell!
-                    let existing = self
-                        .cur_coro()
-                        .frames
-                        .last()
-                        .unwrap()
-                        .open_upvals
-                        .get(&slot)
-                        .cloned();
+                    let existing = self.top_frame()?.open_upvals.get(&slot).cloned();
                     let cell = if let Some(c) = existing {
                         c
                     } else {
                         let cid = ev.next_id();
-                        let regs_rc = self.cur_coro().frames.last().unwrap().regs.clone();
+                        let regs_rc = self.top_frame()?.regs.clone();
                         let mut ct = LuaTable::new(cid);
                         let _ = ct.raw_set(Val::Num(slots.storage_field as f64), Val::Table(regs_rc));
                         let _ = ct.raw_set(Val::Num(slots.index_field as f64), Val::Num(slot as f64));
                         let cell_rc = Rc::new(RefCell::new(ct));
-                        self.cur_coro_mut()
-                            .frames
-                            .last_mut()
-                            .unwrap()
+                        self.top_frame_mut()?
                             .open_upvals
                             .insert(slot, cell_rc.clone());
                         cell_rc
                     };
                     Val::Table(cell)
                 } else if kind == kinds.kind_parent {
-                    let parent_uv = &self.cur_coro().frames.last().unwrap().upvals;
+                    let parent_uv = &self.top_frame()?.upvals;
                     if let Val::Table(pt) = parent_uv {
                         pt.borrow().raw_get_int(slot as i64)
                     } else {
@@ -3096,36 +3073,20 @@ impl<'a> BootstrapVm<'a> {
                     }
                 } else if kind == kinds.kind_copy {
                     // CopyReg: `K[i] = R[slot]` (direct value copy, NOT an upval cell!)
-                    self.cur_coro()
-                        .frames
-                        .last()
-                        .unwrap()
-                        .regs
-                        .borrow()
-                        .raw_get_int(slot as i64)
+                    self.top_frame()?.regs.borrow().raw_get_int(slot as i64)
                 } else {
                     // Vararg / fallback: open cell
-                    let existing = self
-                        .cur_coro()
-                        .frames
-                        .last()
-                        .unwrap()
-                        .open_upvals
-                        .get(&slot)
-                        .cloned();
+                    let existing = self.top_frame()?.open_upvals.get(&slot).cloned();
                     let cell = if let Some(c) = existing {
                         c
                     } else {
                         let cid = ev.next_id();
-                        let regs_rc = self.cur_coro().frames.last().unwrap().regs.clone();
+                        let regs_rc = self.top_frame()?.regs.clone();
                         let mut ct = LuaTable::new(cid);
                         let _ = ct.raw_set(Val::Num(slots.storage_field as f64), Val::Table(regs_rc));
                         let _ = ct.raw_set(Val::Num(slots.index_field as f64), Val::Num(slot as f64));
                         let cell_rc = Rc::new(RefCell::new(ct));
-                        self.cur_coro_mut()
-                            .frames
-                            .last_mut()
-                            .unwrap()
+                        self.top_frame_mut()?
                             .open_upvals
                             .insert(slot, cell_rc.clone());
                         cell_rc
@@ -3259,7 +3220,7 @@ impl<'a> BootstrapVm<'a> {
         let saved_active = self.active_coro;
         let saved_chain_len = self.coro_call_chain.len();
         let (saved_frames, saved_dbg, saved_cdepth, saved_ccdepth) = {
-            let co = self.cur_coro();
+            let co = self.cur_coro()?;
             (
                 co.frames.len(),
                 co.debug_stack.len(),
@@ -3299,7 +3260,7 @@ impl<'a> EvalHost for BootstrapVm<'a> {
         pid: ProtoId,
         args: Vec<Val>,
     ) -> Result<Vec<Val>, EvalError> {
-        let base_depth = self.cur_coro().frames.len();
+        let base_depth = self.cur_coro()?.frames.len();
         self.push_vm_frame(ev, closure, pid, args, base_depth)?;
         self.run_vm_until(ev, base_depth)
     }
@@ -3385,34 +3346,39 @@ impl<'a> EvalHost for BootstrapVm<'a> {
 
     fn push_native_frame(&mut self, callee: Val) -> Result<(), EvalError> {
         {
-            let co = self.cur_coro();
+            let co = self.cur_coro()?;
             if co.call_depth + 1 >= co.max_calls {
                 return Err(EvalError::StackOverflow);
             }
         }
-        self.cur_coro_mut().call_depth += 1;
-        self.cur_coro_mut().debug_stack.push(callee);
+        let co = self.cur_coro_mut()?;
+        co.call_depth += 1;
+        co.debug_stack.push(callee);
         Ok(())
     }
 
     fn pop_native_frame(&mut self) {
-        self.cur_coro_mut().debug_stack.pop();
-        self.cur_coro_mut().call_depth = self.cur_coro().call_depth.saturating_sub(1);
+        if let Ok(co) = self.cur_coro_mut() {
+            co.debug_stack.pop();
+            co.call_depth = co.call_depth.saturating_sub(1);
+        }
     }
 
     fn enter_c_call(&mut self) -> Result<(), EvalError> {
         {
-            let co = self.cur_coro();
+            let co = self.cur_coro()?;
             if co.c_call_depth + 1 >= LUAI_MAXCCALLS {
                 return Err(EvalError::Runtime("C stack overflow".into()));
             }
         }
-        self.cur_coro_mut().c_call_depth += 1;
+        self.cur_coro_mut()?.c_call_depth += 1;
         Ok(())
     }
 
     fn leave_c_call(&mut self) {
-        self.cur_coro_mut().c_call_depth = self.cur_coro().c_call_depth.saturating_sub(1);
+        if let Ok(co) = self.cur_coro_mut() {
+            co.c_call_depth = co.c_call_depth.saturating_sub(1);
+        }
     }
 }
 
@@ -3562,12 +3528,15 @@ pub fn unpack_user_chunk_detailed<'a>(
             }
             let stack: Vec<String> = vm
                 .cur_coro()
-                .frames
-                .iter()
-                .rev()
-                .take(8)
-                .map(|f| format!("p#{} d={} pc={}", f.proto_id, f.disp_id, f.pc))
-                .collect();
+                .map(|co| {
+                    co.frames
+                        .iter()
+                        .rev()
+                        .take(8)
+                        .map(|f| format!("p#{} d={} pc={}", f.proto_id, f.disp_id, f.pc))
+                        .collect()
+                })
+                .unwrap_or_default();
             let recent: Vec<String> = vm
                 .recent_pcs
                 .iter()

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::cfg::CfgBuildStats;
@@ -7,7 +7,7 @@ use crate::deser::ProtoId;
 use crate::ir::{IrBinOp, IrModule, IrUnOp};
 use crate::opt::{
     collect_mutated_upvals, infer_module_semantics, is_valid_luau_ident_bytes, optimize_func_with,
-    OutExpr, OutLhs, OutStmt,
+    OutCapture, OutExpr, OutLhs, OutStmt,
 };
 use crate::structurer::{is_vm_bootstrap_func, structure_func, StructuredFunc};
 use crate::vm::LiftedVmFactory;
@@ -63,6 +63,118 @@ pub fn emit_module_luau(
     }
     structured.sort_by_key(|f| f.proto_id);
 
+    // 3b. Partition non-root protos into:
+    //     - lexically nested closures emitted inline at their `OutExpr::Closure` creation sites (binding real parent upvalues),
+    //     - hoisted top-level helpers (zero-upvalue functions, bare `FnRef` targets, cyclic closures, or unreachable protos).
+    let mut sf_by_pid: HashMap<ProtoId, StructuredFunc> = HashMap::new();
+    for sf in structured {
+        sf_by_pid.insert(sf.proto_id, sf);
+    }
+
+    let mut closure_edges: HashMap<ProtoId, HashSet<ProtoId>> = HashMap::new();
+    let mut inline_targets: HashSet<ProtoId> = HashSet::new();
+    let mut bare_refs: HashSet<ProtoId> = HashSet::new();
+    if let Some(ref root) = root_func {
+        scan_stmt_list_closure_refs(
+            &root.body,
+            root.proto_id,
+            &sf_by_pid,
+            &mut closure_edges,
+            &mut inline_targets,
+            &mut bare_refs,
+        );
+    }
+    for (&pid, sf) in &sf_by_pid {
+        scan_stmt_list_closure_refs(
+            &sf.body,
+            pid,
+            &sf_by_pid,
+            &mut closure_edges,
+            &mut inline_targets,
+            &mut bare_refs,
+        );
+    }
+
+    // Detect any proto participating in a mutual inline-closure cycle so it remains hoisted as a safe fallback.
+    let mut cyclic_pids: HashSet<ProtoId> = HashSet::new();
+    for &start in &inline_targets {
+        let mut seen = HashSet::new();
+        let mut stack: Vec<ProtoId> = closure_edges
+            .get(&start)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        while let Some(u) = stack.pop() {
+            if u == start {
+                cyclic_pids.insert(start);
+                break;
+            }
+            if seen.insert(u) {
+                if let Some(nexts) = closure_edges.get(&u) {
+                    stack.extend(nexts.iter().copied());
+                }
+            }
+        }
+    }
+
+    let mut hoisted_set: HashSet<ProtoId> = HashSet::new();
+    for &pid in sf_by_pid.keys() {
+        if !inline_targets.contains(&pid)
+            || bare_refs.contains(&pid)
+            || cyclic_pids.contains(&pid)
+        {
+            hoisted_set.insert(pid);
+        }
+    }
+    // Ensure every non-root proto is either hoisted or reachable via inline closure nesting from root / a hoisted proto.
+    let mut reachable_from_emitted: HashSet<ProtoId> = HashSet::new();
+    let mut work: Vec<ProtoId> = Vec::new();
+    if let Some(ref root) = root_func {
+        work.push(root.proto_id);
+    }
+    for &pid in &hoisted_set {
+        if reachable_from_emitted.insert(pid) {
+            work.push(pid);
+        }
+    }
+    loop {
+        while let Some(u) = work.pop() {
+            if let Some(nexts) = closure_edges.get(&u) {
+                for &v in nexts {
+                    if reachable_from_emitted.insert(v) {
+                        work.push(v);
+                    }
+                }
+            }
+        }
+        let mut missing: Vec<ProtoId> = sf_by_pid
+            .keys()
+            .copied()
+            .filter(|pid| !reachable_from_emitted.contains(pid))
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        missing.sort_unstable();
+        let pick = missing[0];
+        hoisted_set.insert(pick);
+        if reachable_from_emitted.insert(pick) {
+            work.push(pick);
+        }
+    }
+
+    let mut hoisted_pids: Vec<ProtoId> = hoisted_set.into_iter().collect();
+    hoisted_pids.sort_unstable();
+    let hoisted_names: HashSet<String> = hoisted_pids
+        .iter()
+        .filter_map(|pid| sf_by_pid.get(pid).map(|sf| sf.name.clone()))
+        .collect();
+
+    let mut ctx = EmitCtx {
+        sf_by_pid: &sf_by_pid,
+        hoisted_names: &hoisted_names,
+        active_stack: Vec::new(),
+    };
+
     // 4. Emit header & pretty Luau source
     let mut out = String::with_capacity(16 * 1024);
     let lift_pct = if stats.total_instrs + stats.unlifted_instrs > 0 {
@@ -96,28 +208,176 @@ pub fn emit_module_luau(
     );
     let _ = writeln!(out);
 
-    // Forward-declare all non-root helper functions so mutual/out-of-order references always resolve
-    if !structured.is_empty() {
-        let names: Vec<&str> = structured.iter().map(|f| f.name.as_str()).collect();
+    // Forward-declare hoisted helper functions so mutual/out-of-order references always resolve
+    if !hoisted_pids.is_empty() {
+        let names: Vec<&str> = hoisted_pids
+            .iter()
+            .filter_map(|pid| sf_by_pid.get(pid).map(|f| f.name.as_str()))
+            .collect();
         for chunk in names.chunks(20) {
             let _ = writeln!(out, "local {}", chunk.join(", "));
         }
         let _ = writeln!(out);
     }
 
-    // Emit each helper function
-    for sf in &structured {
-        emit_helper_function(&mut out, sf);
-        let _ = writeln!(out);
+    // Emit each hoisted helper function
+    let empty_env: HashMap<u32, String> = HashMap::new();
+    for pid in &hoisted_pids {
+        if let Some(sf) = sf_by_pid.get(pid) {
+            ctx.active_stack.push(*pid);
+            emit_helper_function(&mut out, sf, &empty_env, &mut ctx);
+            ctx.active_stack.pop();
+            let _ = writeln!(out);
+        }
     }
 
     // Emit main entry body at top level
     if let Some(root) = root_func {
-        emit_top_level_decls(&mut out, &root, 0);
-        emit_stmt_list(&mut out, &root.body, 0);
+        ctx.active_stack.push(root.proto_id);
+        emit_top_level_decls(&mut out, &root, 0, &empty_env, &[]);
+        emit_stmt_list(&mut out, &root.body, 0, &empty_env, &mut ctx);
+        ctx.active_stack.pop();
     }
 
     out
+}
+
+struct EmitCtx<'a> {
+    sf_by_pid: &'a HashMap<ProtoId, StructuredFunc>,
+    hoisted_names: &'a HashSet<String>,
+    active_stack: Vec<ProtoId>,
+}
+
+fn scan_stmt_list_closure_refs(
+    stmts: &[OutStmt],
+    parent_pid: ProtoId,
+    sf_by_pid: &HashMap<ProtoId, StructuredFunc>,
+    closure_edges: &mut HashMap<ProtoId, HashSet<ProtoId>>,
+    inline_targets: &mut HashSet<ProtoId>,
+    bare_refs: &mut HashSet<ProtoId>,
+) {
+    for s in stmts {
+        match s {
+            OutStmt::Assign { targets, values } => {
+                for t in targets {
+                    if let OutLhs::Index(b, k) = t {
+                        scan_expr_closure_refs(b, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                        scan_expr_closure_refs(k, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                    }
+                }
+                for v in values {
+                    scan_expr_closure_refs(v, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                }
+            }
+            OutStmt::LocalAssign { values, .. } | OutStmt::Return(values) => {
+                for v in values {
+                    scan_expr_closure_refs(v, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                }
+            }
+            OutStmt::ExprCall(e) => {
+                scan_expr_closure_refs(e, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            }
+            OutStmt::If {
+                cond,
+                then_body,
+                elseifs,
+                else_body,
+            } => {
+                scan_expr_closure_refs(cond, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                scan_stmt_list_closure_refs(then_body, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                for (ec, eb) in elseifs {
+                    scan_expr_closure_refs(ec, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                    scan_stmt_list_closure_refs(eb, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                }
+                scan_stmt_list_closure_refs(else_body, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            }
+            OutStmt::While { cond, body } | OutStmt::Repeat { body, cond } => {
+                scan_expr_closure_refs(cond, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                scan_stmt_list_closure_refs(body, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            }
+            OutStmt::ForNum {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                scan_expr_closure_refs(start, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                scan_expr_closure_refs(limit, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                scan_expr_closure_refs(step, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                scan_stmt_list_closure_refs(body, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            }
+            OutStmt::ForGen { iters, body, .. } => {
+                for it in iters {
+                    scan_expr_closure_refs(it, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                }
+                scan_stmt_list_closure_refs(body, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            }
+            OutStmt::Irreducible { cases, .. } => {
+                for (_, cb) in cases {
+                    scan_stmt_list_closure_refs(cb, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                }
+            }
+            OutStmt::LocalDecl(_) | OutStmt::Break | OutStmt::Continue | OutStmt::Comment(_) => {}
+        }
+    }
+}
+
+fn scan_expr_closure_refs(
+    e: &OutExpr,
+    parent_pid: ProtoId,
+    sf_by_pid: &HashMap<ProtoId, StructuredFunc>,
+    closure_edges: &mut HashMap<ProtoId, HashSet<ProtoId>>,
+    inline_targets: &mut HashSet<ProtoId>,
+    bare_refs: &mut HashSet<ProtoId>,
+) {
+    match e {
+        OutExpr::Closure { proto_id, .. } => {
+            if sf_by_pid.contains_key(proto_id) {
+                inline_targets.insert(*proto_id);
+                closure_edges.entry(parent_pid).or_default().insert(*proto_id);
+            }
+        }
+        OutExpr::FnRef(pid, _) => {
+            if sf_by_pid.contains_key(pid) {
+                bare_refs.insert(*pid);
+            }
+        }
+        OutExpr::BinOp { lhs, rhs, .. } => {
+            scan_expr_closure_refs(lhs, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            scan_expr_closure_refs(rhs, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+        }
+        OutExpr::UnOp { val, .. }
+        | OutExpr::UnpackPack(val)
+        | OutExpr::UnpackSlice(val, _) => {
+            scan_expr_closure_refs(val, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+        }
+        OutExpr::Index { base, key } => {
+            scan_expr_closure_refs(base, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            scan_expr_closure_refs(key, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+        }
+        OutExpr::Call { func, args } => {
+            scan_expr_closure_refs(func, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            for a in args {
+                scan_expr_closure_refs(a, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            }
+        }
+        OutExpr::MethodCall { obj, args, .. } => {
+            scan_expr_closure_refs(obj, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            for a in args {
+                scan_expr_closure_refs(a, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            }
+        }
+        OutExpr::Table(fs) => {
+            for (k, v) in fs {
+                if let Some(ke) = k {
+                    scan_expr_closure_refs(ke, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+                }
+                scan_expr_closure_refs(v, parent_pid, sf_by_pid, closure_edges, inline_targets, bare_refs);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Format a clean Luau-comment VM ISA & handler report for standalone Stage-2 VMs
@@ -177,7 +437,12 @@ pub fn format_vm_isa_report(
     out
 }
 
-fn emit_helper_function(out: &mut String, sf: &StructuredFunc) {
+fn emit_helper_function(
+    out: &mut String,
+    sf: &StructuredFunc,
+    upval_env: &HashMap<u32, String>,
+    ctx: &mut EmitCtx<'_>,
+) {
     let mut sig_parts = sf.params.clone();
     if sf.is_vararg {
         sig_parts.push("...".to_string());
@@ -187,18 +452,20 @@ fn emit_helper_function(out: &mut String, sf: &StructuredFunc) {
     } else {
         "VM proto"
     };
-    let _ = writeln!(
-        out,
-        "-- {} #{}",
-        kind_tag, sf.proto_id
-    );
+    let _ = writeln!(out, "-- {} #{}", kind_tag, sf.proto_id);
     let _ = writeln!(out, "{} = function({})", sf.name, sig_parts.join(", "));
-    emit_top_level_decls(out, sf, 1);
-    emit_stmt_list(out, &sf.body, 1);
+    emit_top_level_decls(out, sf, 1, upval_env, &[]);
+    emit_stmt_list(out, &sf.body, 1, upval_env, ctx);
     let _ = writeln!(out, "end");
 }
 
-fn emit_top_level_decls(out: &mut String, sf: &StructuredFunc, indent: usize) {
+fn emit_top_level_decls(
+    out: &mut String,
+    sf: &StructuredFunc,
+    indent: usize,
+    upval_env: &HashMap<u32, String>,
+    vararg_decls: &[(String, Vec<String>)],
+) {
     let mut decls: Vec<String> = Vec::new();
     if sf.uses_rt {
         decls.push("_LPH_RT".to_string());
@@ -210,7 +477,9 @@ fn emit_top_level_decls(out: &mut String, sf: &StructuredFunc, indent: usize) {
         decls.push("_regs".to_string());
     }
     for &u in &sf.upvals_used {
-        decls.push(format!("uv{}", u));
+        if !upval_env.contains_key(&u) {
+            decls.push(format!("uv{}", u));
+        }
     }
     for l in &sf.locals {
         if !decls.contains(l) {
@@ -221,6 +490,14 @@ fn emit_top_level_decls(out: &mut String, sf: &StructuredFunc, indent: usize) {
         write_indent(out, indent);
         let _ = writeln!(out, "local {}", chunk.join(", "));
     }
+    for (vname, elems) in vararg_decls {
+        write_indent(out, indent);
+        if elems.is_empty() {
+            let _ = writeln!(out, "local {} = {{}}", vname);
+        } else {
+            let _ = writeln!(out, "local {} = {{ {} }}", vname, elems.join(", "));
+        }
+    }
 }
 
 fn write_indent(out: &mut String, indent: usize) {
@@ -229,13 +506,19 @@ fn write_indent(out: &mut String, indent: usize) {
     }
 }
 
-fn emit_stmt_list(out: &mut String, stmts: &[OutStmt], indent: usize) {
+fn emit_stmt_list(
+    out: &mut String,
+    stmts: &[OutStmt],
+    indent: usize,
+    upval_env: &HashMap<u32, String>,
+    ctx: &mut EmitCtx<'_>,
+) {
     for stmt in stmts {
         let is_terminal = matches!(
             stmt,
             OutStmt::Return(_) | OutStmt::Break | OutStmt::Continue
         );
-        emit_stmt(out, stmt, indent);
+        emit_stmt(out, stmt, indent, upval_env, ctx);
         if is_terminal {
             // Luau strictly forbids any statement after `return`/`break`/`continue` in the same block!
             break;
@@ -243,7 +526,13 @@ fn emit_stmt_list(out: &mut String, stmts: &[OutStmt], indent: usize) {
     }
 }
 
-fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
+fn emit_stmt(
+    out: &mut String,
+    stmt: &OutStmt,
+    indent: usize,
+    upval_env: &HashMap<u32, String>,
+    ctx: &mut EmitCtx<'_>,
+) {
     match stmt {
         OutStmt::LocalDecl(names) => {
             if names.is_empty() {
@@ -269,7 +558,7 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    emit_expr(out, v, 0);
+                    emit_expr(out, v, 0, indent, upval_env, ctx);
                 }
             }
             out.push('\n');
@@ -289,7 +578,7 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                emit_lhs(out, t);
+                emit_lhs(out, t, indent, upval_env, ctx);
             }
             out.push_str(" = ");
             if values.is_empty() {
@@ -299,7 +588,7 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    emit_expr(out, v, 0);
+                    emit_expr(out, v, 0, indent, upval_env, ctx);
                 }
             }
             out.push('\n');
@@ -312,17 +601,17 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
                     if !is_natural_prefix_expr(func) {
                         out.push(';');
                     }
-                    emit_expr(out, e, 0);
+                    emit_expr(out, e, 0, indent, upval_env, ctx);
                 }
                 OutExpr::MethodCall { obj, .. } => {
                     if !is_natural_prefix_expr(obj) {
                         out.push(';');
                     }
-                    emit_expr(out, e, 0);
+                    emit_expr(out, e, 0, indent, upval_env, ctx);
                 }
                 other => {
                     out.push_str("local _ = ");
-                    emit_expr(out, other, 0);
+                    emit_expr(out, other, 0, indent, upval_env, ctx);
                 }
             }
             out.push('\n');
@@ -337,7 +626,7 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    emit_expr(out, v, 0);
+                    emit_expr(out, v, 0, indent, upval_env, ctx);
                 }
                 out.push('\n');
             }
@@ -363,20 +652,20 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
         } => {
             write_indent(out, indent);
             out.push_str("if ");
-            emit_expr(out, cond, 0);
+            emit_expr(out, cond, 0, indent, upval_env, ctx);
             out.push_str(" then\n");
-            emit_stmt_list(out, then_body, indent + 1);
+            emit_stmt_list(out, then_body, indent + 1, upval_env, ctx);
             for (ec, eb) in elseifs {
                 write_indent(out, indent);
                 out.push_str("elseif ");
-                emit_expr(out, ec, 0);
+                emit_expr(out, ec, 0, indent, upval_env, ctx);
                 out.push_str(" then\n");
-                emit_stmt_list(out, eb, indent + 1);
+                emit_stmt_list(out, eb, indent + 1, upval_env, ctx);
             }
             if !else_body.is_empty() {
                 write_indent(out, indent);
                 out.push_str("else\n");
-                emit_stmt_list(out, else_body, indent + 1);
+                emit_stmt_list(out, else_body, indent + 1, upval_env, ctx);
             }
             write_indent(out, indent);
             out.push_str("end\n");
@@ -384,19 +673,19 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
         OutStmt::While { cond, body } => {
             write_indent(out, indent);
             out.push_str("while ");
-            emit_expr(out, cond, 0);
+            emit_expr(out, cond, 0, indent, upval_env, ctx);
             out.push_str(" do\n");
-            emit_stmt_list(out, body, indent + 1);
+            emit_stmt_list(out, body, indent + 1, upval_env, ctx);
             write_indent(out, indent);
             out.push_str("end\n");
         }
         OutStmt::Repeat { body, cond } => {
             write_indent(out, indent);
             out.push_str("repeat\n");
-            emit_stmt_list(out, body, indent + 1);
+            emit_stmt_list(out, body, indent + 1, upval_env, ctx);
             write_indent(out, indent);
             out.push_str("until ");
-            emit_expr(out, cond, 0);
+            emit_expr(out, cond, 0, indent, upval_env, ctx);
             out.push('\n');
         }
         OutStmt::ForNum {
@@ -408,15 +697,15 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
         } => {
             write_indent(out, indent);
             let _ = write!(out, "for {} = ", var);
-            emit_expr(out, start, 0);
+            emit_expr(out, start, 0, indent, upval_env, ctx);
             out.push_str(", ");
-            emit_expr(out, limit, 0);
+            emit_expr(out, limit, 0, indent, upval_env, ctx);
             if !matches!(step, OutExpr::Num(n) if *n == 1.0) {
                 out.push_str(", ");
-                emit_expr(out, step, 0);
+                emit_expr(out, step, 0, indent, upval_env, ctx);
             }
             out.push_str(" do\n");
-            emit_stmt_list(out, body, indent + 1);
+            emit_stmt_list(out, body, indent + 1, upval_env, ctx);
             write_indent(out, indent);
             out.push_str("end\n");
         }
@@ -435,11 +724,11 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    emit_expr(out, it, 0);
+                    emit_expr(out, it, 0, indent, upval_env, ctx);
                 }
             }
             out.push_str(" do\n");
-            emit_stmt_list(out, body, indent + 1);
+            emit_stmt_list(out, body, indent + 1, upval_env, ctx);
             write_indent(out, indent);
             out.push_str("end\n");
         }
@@ -459,7 +748,7 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
                 } else {
                     let _ = writeln!(out, "elseif {} == {} then", state_var, st_id);
                 }
-                emit_stmt_list(out, cbody, indent + 2);
+                emit_stmt_list(out, cbody, indent + 2, upval_env, ctx);
             }
             if !cases.is_empty() {
                 write_indent(out, indent + 1);
@@ -478,15 +767,25 @@ fn emit_stmt(out: &mut String, stmt: &OutStmt, indent: usize) {
     }
 }
 
-fn emit_lhs(out: &mut String, lhs: &OutLhs) {
+fn emit_lhs(
+    out: &mut String,
+    lhs: &OutLhs,
+    indent: usize,
+    upval_env: &HashMap<u32, String>,
+    ctx: &mut EmitCtx<'_>,
+) {
     match lhs {
         OutLhs::Var(n) | OutLhs::Global(n) => out.push_str(n),
         OutLhs::Upval(u) => {
-            let _ = write!(out, "uv{}", u);
+            if let Some(bound) = upval_env.get(u) {
+                out.push_str(bound);
+            } else {
+                let _ = write!(out, "uv{}", u);
+            }
         }
         OutLhs::Index(base, key) => {
-            emit_prefix_expr(out, base);
-            emit_index_suffix(out, key);
+            emit_prefix_expr(out, base, indent, upval_env, ctx);
+            emit_index_suffix(out, key, indent, upval_env, ctx);
         }
     }
 }
@@ -507,17 +806,29 @@ fn is_natural_prefix_expr(e: &OutExpr) -> bool {
     )
 }
 
-fn emit_prefix_expr(out: &mut String, e: &OutExpr) {
+fn emit_prefix_expr(
+    out: &mut String,
+    e: &OutExpr,
+    indent: usize,
+    upval_env: &HashMap<u32, String>,
+    ctx: &mut EmitCtx<'_>,
+) {
     if is_natural_prefix_expr(e) {
-        emit_expr(out, e, 100);
+        emit_expr(out, e, 100, indent, upval_env, ctx);
     } else {
         out.push('(');
-        emit_expr(out, e, 0);
+        emit_expr(out, e, 0, indent, upval_env, ctx);
         out.push(')');
     }
 }
 
-fn emit_index_suffix(out: &mut String, key: &OutExpr) {
+fn emit_index_suffix(
+    out: &mut String,
+    key: &OutExpr,
+    indent: usize,
+    upval_env: &HashMap<u32, String>,
+    ctx: &mut EmitCtx<'_>,
+) {
     if let OutExpr::Str(bs) = key {
         if is_valid_luau_ident_bytes(bs) {
             out.push('.');
@@ -526,7 +837,7 @@ fn emit_index_suffix(out: &mut String, key: &OutExpr) {
         }
     }
     out.push('[');
-    emit_expr(out, key, 0);
+    emit_expr(out, key, 0, indent, upval_env, ctx);
     out.push(']');
 }
 
@@ -551,7 +862,14 @@ fn binop_prec(op: IrBinOp) -> Option<(u8, u8, &'static str)> {
     })
 }
 
-fn emit_expr(out: &mut String, expr: &OutExpr, min_prec: u8) {
+fn emit_expr(
+    out: &mut String,
+    expr: &OutExpr,
+    min_prec: u8,
+    indent: usize,
+    upval_env: &HashMap<u32, String>,
+    ctx: &mut EmitCtx<'_>,
+) {
     match expr {
         OutExpr::Nil => out.push_str("nil"),
         OutExpr::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -572,20 +890,37 @@ fn emit_expr(out: &mut String, expr: &OutExpr, min_prec: u8) {
         OutExpr::GlobalPath(parts) => out.push_str(&parts.join(".")),
         OutExpr::Var(n) | OutExpr::Global(n) => out.push_str(n),
         OutExpr::Upval(u) => {
-            let _ = write!(out, "uv{}", u);
+            if let Some(bound) = upval_env.get(u) {
+                out.push_str(bound);
+            } else {
+                let _ = write!(out, "uv{}", u);
+            }
         }
         OutExpr::Env => out.push_str("_ENV"),
         OutExpr::Vararg => out.push_str("..."),
         OutExpr::FnRef(_, name) => out.push_str(name),
+        OutExpr::Closure {
+            proto_id,
+            fallback_name,
+            captures,
+        } => {
+            if let Some(orig_sf) = ctx.sf_by_pid.get(proto_id) {
+                if !ctx.active_stack.contains(proto_id) {
+                    emit_inline_closure(out, orig_sf, captures, indent, upval_env, ctx);
+                    return;
+                }
+            }
+            out.push_str(fallback_name);
+        }
         OutExpr::BinOp { op, lhs, rhs } => {
             if let Some((prec, rhs_prec, sym)) = binop_prec(*op) {
                 let wrap = prec < min_prec;
                 if wrap {
                     out.push('(');
                 }
-                emit_expr(out, lhs, prec);
+                emit_expr(out, lhs, prec, indent, upval_env, ctx);
                 let _ = write!(out, " {} ", sym);
-                emit_expr(out, rhs, rhs_prec);
+                emit_expr(out, rhs, rhs_prec, indent, upval_env, ctx);
                 if wrap {
                     out.push(')');
                 }
@@ -593,65 +928,65 @@ fn emit_expr(out: &mut String, expr: &OutExpr, min_prec: u8) {
                 match op {
                     IrBinOp::BitXor => {
                         out.push_str("bit32.bxor(");
-                        emit_expr(out, lhs, 0);
+                        emit_expr(out, lhs, 0, indent, upval_env, ctx);
                         out.push_str(", ");
-                        emit_expr(out, rhs, 0);
+                        emit_expr(out, rhs, 0, indent, upval_env, ctx);
                         out.push(')');
                     }
                     IrBinOp::BitAnd => {
                         out.push_str("bit32.band(");
-                        emit_expr(out, lhs, 0);
+                        emit_expr(out, lhs, 0, indent, upval_env, ctx);
                         out.push_str(", ");
-                        emit_expr(out, rhs, 0);
+                        emit_expr(out, rhs, 0, indent, upval_env, ctx);
                         out.push(')');
                     }
                     IrBinOp::BitOr => {
                         out.push_str("bit32.bor(");
-                        emit_expr(out, lhs, 0);
+                        emit_expr(out, lhs, 0, indent, upval_env, ctx);
                         out.push_str(", ");
-                        emit_expr(out, rhs, 0);
+                        emit_expr(out, rhs, 0, indent, upval_env, ctx);
                         out.push(')');
                     }
                     IrBinOp::BitLshift => {
                         out.push_str("bit32.lshift(");
-                        emit_expr(out, lhs, 0);
+                        emit_expr(out, lhs, 0, indent, upval_env, ctx);
                         out.push_str(", ");
-                        emit_expr(out, rhs, 0);
+                        emit_expr(out, rhs, 0, indent, upval_env, ctx);
                         out.push(')');
                     }
                     IrBinOp::BitRshift => {
                         out.push_str("bit32.rshift(");
-                        emit_expr(out, lhs, 0);
+                        emit_expr(out, lhs, 0, indent, upval_env, ctx);
                         out.push_str(", ");
-                        emit_expr(out, rhs, 0);
+                        emit_expr(out, rhs, 0, indent, upval_env, ctx);
                         out.push(')');
                     }
                     IrBinOp::BitArshift => {
                         out.push_str("bit32.arshift(");
-                        emit_expr(out, lhs, 0);
+                        emit_expr(out, lhs, 0, indent, upval_env, ctx);
                         out.push_str(", ");
-                        emit_expr(out, rhs, 0);
+                        emit_expr(out, rhs, 0, indent, upval_env, ctx);
                         out.push(')');
                     }
                     IrBinOp::BitLrotate => {
                         out.push_str("bit32.lrotate(");
-                        emit_expr(out, lhs, 0);
+                        emit_expr(out, lhs, 0, indent, upval_env, ctx);
                         out.push_str(", ");
-                        emit_expr(out, rhs, 0);
+                        emit_expr(out, rhs, 0, indent, upval_env, ctx);
                         out.push(')');
                     }
                     IrBinOp::BitRrotate => {
                         out.push_str("bit32.rrotate(");
-                        emit_expr(out, lhs, 0);
+                        emit_expr(out, lhs, 0, indent, upval_env, ctx);
                         out.push_str(", ");
-                        emit_expr(out, rhs, 0);
+                        emit_expr(out, rhs, 0, indent, upval_env, ctx);
                         out.push(')');
                     }
                     IrBinOp::Imul32 => {
                         out.push_str("bit32.band(");
-                        emit_expr(out, lhs, 8);
+                        emit_expr(out, lhs, 8, indent, upval_env, ctx);
                         out.push_str(" * ");
-                        emit_expr(out, rhs, 9);
+                        emit_expr(out, rhs, 9, indent, upval_env, ctx);
                         out.push_str(", 4294967295)");
                     }
                     _ => unreachable!(),
@@ -670,10 +1005,10 @@ fn emit_expr(out: &mut String, expr: &OutExpr, min_prec: u8) {
                     || matches!(val.as_ref(), OutExpr::UnOp { op: IrUnOp::Neg, .. })
                 {
                     out.push('(');
-                    emit_expr(out, val, 0);
+                    emit_expr(out, val, 0, indent, upval_env, ctx);
                     out.push(')');
                 } else {
-                    emit_expr(out, val, 10);
+                    emit_expr(out, val, 10, indent, upval_env, ctx);
                 }
                 if wrap {
                     out.push(')');
@@ -685,7 +1020,7 @@ fn emit_expr(out: &mut String, expr: &OutExpr, min_prec: u8) {
                     out.push('(');
                 }
                 out.push_str("not ");
-                emit_expr(out, val, 10);
+                emit_expr(out, val, 10, indent, upval_env, ctx);
                 if wrap {
                     out.push(')');
                 }
@@ -696,45 +1031,45 @@ fn emit_expr(out: &mut String, expr: &OutExpr, min_prec: u8) {
                     out.push('(');
                 }
                 out.push('#');
-                emit_expr(out, val, 10);
+                emit_expr(out, val, 10, indent, upval_env, ctx);
                 if wrap {
                     out.push(')');
                 }
             }
             IrUnOp::BitNot => {
                 out.push_str("bit32.bnot(");
-                emit_expr(out, val, 0);
+                emit_expr(out, val, 0, indent, upval_env, ctx);
                 out.push(')');
             }
             IrUnOp::ToU32 => {
                 out.push_str("bit32.bor(");
-                emit_expr(out, val, 0);
+                emit_expr(out, val, 0, indent, upval_env, ctx);
                 out.push_str(", 0)");
             }
         },
         OutExpr::Index { base, key } => {
-            emit_prefix_expr(out, base);
-            emit_index_suffix(out, key);
+            emit_prefix_expr(out, base, indent, upval_env, ctx);
+            emit_index_suffix(out, key, indent, upval_env, ctx);
         }
         OutExpr::Call { func, args } => {
-            emit_prefix_expr(out, func);
+            emit_prefix_expr(out, func, indent, upval_env, ctx);
             out.push('(');
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                emit_expr(out, a, 0);
+                emit_expr(out, a, 0, indent, upval_env, ctx);
             }
             out.push(')');
         }
         OutExpr::MethodCall { obj, method, args } => {
-            emit_prefix_expr(out, obj);
+            emit_prefix_expr(out, obj, indent, upval_env, ctx);
             let _ = write!(out, ":{}(", method);
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                emit_expr(out, a, 0);
+                emit_expr(out, a, 0, indent, upval_env, ctx);
             }
             out.push(')');
         }
@@ -752,33 +1087,462 @@ fn emit_expr(out: &mut String, expr: &OutExpr, min_prec: u8) {
                             if is_valid_luau_ident_bytes(bs) {
                                 out.push_str(&String::from_utf8_lossy(bs));
                                 out.push_str(" = ");
-                                emit_expr(out, v, 0);
+                                emit_expr(out, v, 0, indent, upval_env, ctx);
                                 continue;
                             }
                         }
                         out.push('[');
-                        emit_expr(out, ke, 0);
+                        emit_expr(out, ke, 0, indent, upval_env, ctx);
                         out.push_str("] = ");
                     }
-                    emit_expr(out, v, 0);
+                    emit_expr(out, v, 0, indent, upval_env, ctx);
                 }
                 out.push_str(" }");
             }
         }
         OutExpr::UnpackPack(p) => {
             out.push_str("table.unpack(");
-            emit_expr(out, p, 0);
+            emit_expr(out, p, 0, indent, upval_env, ctx);
             out.push_str(", 1, ");
-            emit_prefix_expr(out, p);
+            emit_prefix_expr(out, p, indent, upval_env, ctx);
             out.push_str(".n)");
         }
         OutExpr::UnpackSlice(p, start) => {
             out.push_str("table.unpack(");
-            emit_expr(out, p, 0);
+            emit_expr(out, p, 0, indent, upval_env, ctx);
             let _ = write!(out, ", {}, ", start);
-            emit_prefix_expr(out, p);
+            emit_prefix_expr(out, p, indent, upval_env, ctx);
             out.push_str(".n)");
         }
+    }
+}
+
+/// Emit a child `StructuredFunc` lexically nested at its `NewClosure` creation site,
+/// binding its upvalues to real outer lexical variable names and alpha-renaming any colliding
+/// child parameters/locals so captured outer variables are never shadowed.
+fn emit_inline_closure(
+    out: &mut String,
+    orig_sf: &StructuredFunc,
+    captures: &[OutCapture],
+    indent: usize,
+    parent_upval_env: &HashMap<u32, String>,
+    ctx: &mut EmitCtx<'_>,
+) {
+    let child_zbase = orig_sf.upvals_used.contains(&0);
+    let mut child_upval_env: HashMap<u32, String> = HashMap::new();
+    let mut vararg_decls: Vec<(String, Vec<String>)> = Vec::new();
+
+    for (slot_idx, cap) in captures.iter().enumerate() {
+        let uv_idx = if child_zbase {
+            slot_idx as u32
+        } else {
+            (slot_idx as u32) + 1
+        };
+        match cap {
+            OutCapture::Var(vname) => {
+                child_upval_env.insert(uv_idx, vname.clone());
+            }
+            OutCapture::ParentUpval(pu) => {
+                if let Some(resolved) = parent_upval_env.get(pu) {
+                    child_upval_env.insert(uv_idx, resolved.clone());
+                } else {
+                    child_upval_env.insert(uv_idx, format!("uv{}", pu));
+                }
+            }
+            OutCapture::VarargRegs(names) => {
+                let vname = format!("_uv_vararg_{}", uv_idx);
+                vararg_decls.push((vname.clone(), names.clone()));
+                child_upval_env.insert(uv_idx, vname);
+            }
+        }
+    }
+
+    let forbidden: HashSet<String> = child_upval_env.values().cloned().collect();
+    let mut declared_in_child: HashSet<String> = HashSet::new();
+    let mut all_used_in_child: HashSet<String> = forbidden.clone();
+    all_used_in_child.extend(ctx.hoisted_names.iter().cloned());
+    for (vn, _) in &vararg_decls {
+        all_used_in_child.insert(vn.clone());
+    }
+    for p in &orig_sf.params {
+        declared_in_child.insert(p.clone());
+        all_used_in_child.insert(p.clone());
+    }
+    for l in &orig_sf.locals {
+        declared_in_child.insert(l.clone());
+        all_used_in_child.insert(l.clone());
+    }
+    collect_child_declared_and_used(&orig_sf.body, &mut declared_in_child, &mut all_used_in_child);
+
+    let mut collisions: Vec<String> = declared_in_child
+        .into_iter()
+        .filter(|n| forbidden.contains(n))
+        .collect();
+    collisions.sort();
+
+    let renamed_sf_owned;
+    let sf: &StructuredFunc = if collisions.is_empty() {
+        orig_sf
+    } else {
+        let mut rename_map: HashMap<String, String> = HashMap::new();
+        for old in collisions {
+            let mut k = 2usize;
+            let fresh = loop {
+                let cand = format!("{}_{}", old, k);
+                if all_used_in_child.insert(cand.clone()) {
+                    break cand;
+                }
+                k += 1;
+            };
+            rename_map.insert(old, fresh);
+        }
+        let mut cloned = orig_sf.clone();
+        for p in &mut cloned.params {
+            if let Some(nr) = rename_map.get(p) {
+                *p = nr.clone();
+            }
+        }
+        for l in &mut cloned.locals {
+            if let Some(nr) = rename_map.get(l) {
+                *l = nr.clone();
+            }
+        }
+        rename_stmt_list_vars(&mut cloned.body, &rename_map);
+        renamed_sf_owned = cloned;
+        &renamed_sf_owned
+    };
+
+    let mut sig_parts = sf.params.clone();
+    if sf.is_vararg {
+        sig_parts.push("...".to_string());
+    }
+    let _ = write!(out, "function({})\n", sig_parts.join(", "));
+    ctx.active_stack.push(sf.proto_id);
+    emit_top_level_decls(out, sf, indent + 1, &child_upval_env, &vararg_decls);
+    emit_stmt_list(out, &sf.body, indent + 1, &child_upval_env, ctx);
+    ctx.active_stack.pop();
+    write_indent(out, indent);
+    out.push_str("end");
+}
+
+fn collect_child_declared_and_used(
+    stmts: &[OutStmt],
+    declared: &mut HashSet<String>,
+    used: &mut HashSet<String>,
+) {
+    for s in stmts {
+        match s {
+            OutStmt::LocalDecl(names) => {
+                for n in names {
+                    declared.insert(n.clone());
+                    used.insert(n.clone());
+                }
+            }
+            OutStmt::LocalAssign { names, values } => {
+                for n in names {
+                    declared.insert(n.clone());
+                    used.insert(n.clone());
+                }
+                for v in values {
+                    collect_expr_names(v, used);
+                }
+            }
+            OutStmt::Assign { targets, values } => {
+                for t in targets {
+                    match t {
+                        OutLhs::Var(n) => {
+                            used.insert(n.clone());
+                        }
+                        OutLhs::Index(b, k) => {
+                            collect_expr_names(b, used);
+                            collect_expr_names(k, used);
+                        }
+                        OutLhs::Global(_) | OutLhs::Upval(_) => {}
+                    }
+                }
+                for v in values {
+                    collect_expr_names(v, used);
+                }
+            }
+            OutStmt::ExprCall(e) => collect_expr_names(e, used),
+            OutStmt::Return(vs) => {
+                for v in vs {
+                    collect_expr_names(v, used);
+                }
+            }
+            OutStmt::If {
+                cond,
+                then_body,
+                elseifs,
+                else_body,
+            } => {
+                collect_expr_names(cond, used);
+                collect_child_declared_and_used(then_body, declared, used);
+                for (ec, eb) in elseifs {
+                    collect_expr_names(ec, used);
+                    collect_child_declared_and_used(eb, declared, used);
+                }
+                collect_child_declared_and_used(else_body, declared, used);
+            }
+            OutStmt::While { cond, body } | OutStmt::Repeat { body, cond } => {
+                collect_expr_names(cond, used);
+                collect_child_declared_and_used(body, declared, used);
+            }
+            OutStmt::ForNum {
+                var,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                declared.insert(var.clone());
+                used.insert(var.clone());
+                collect_expr_names(start, used);
+                collect_expr_names(limit, used);
+                collect_expr_names(step, used);
+                collect_child_declared_and_used(body, declared, used);
+            }
+            OutStmt::ForGen { vars, iters, body } => {
+                for v in vars {
+                    declared.insert(v.clone());
+                    used.insert(v.clone());
+                }
+                for it in iters {
+                    collect_expr_names(it, used);
+                }
+                collect_child_declared_and_used(body, declared, used);
+            }
+            OutStmt::Irreducible {
+                state_var, cases, ..
+            } => {
+                declared.insert(state_var.clone());
+                used.insert(state_var.clone());
+                for (_, cb) in cases {
+                    collect_child_declared_and_used(cb, declared, used);
+                }
+            }
+            OutStmt::Break | OutStmt::Continue | OutStmt::Comment(_) => {}
+        }
+    }
+}
+
+fn collect_expr_names(e: &OutExpr, used: &mut HashSet<String>) {
+    match e {
+        OutExpr::Var(n) => {
+            used.insert(n.clone());
+        }
+        OutExpr::Closure { captures, .. } => {
+            for cap in captures {
+                match cap {
+                    OutCapture::Var(n) => {
+                        used.insert(n.clone());
+                    }
+                    OutCapture::VarargRegs(ns) => {
+                        for n in ns {
+                            used.insert(n.clone());
+                        }
+                    }
+                    OutCapture::ParentUpval(_) => {}
+                }
+            }
+        }
+        OutExpr::BinOp { lhs, rhs, .. } => {
+            collect_expr_names(lhs, used);
+            collect_expr_names(rhs, used);
+        }
+        OutExpr::UnOp { val, .. }
+        | OutExpr::UnpackPack(val)
+        | OutExpr::UnpackSlice(val, _) => collect_expr_names(val, used),
+        OutExpr::Index { base, key } => {
+            collect_expr_names(base, used);
+            collect_expr_names(key, used);
+        }
+        OutExpr::Call { func, args } => {
+            collect_expr_names(func, used);
+            for a in args {
+                collect_expr_names(a, used);
+            }
+        }
+        OutExpr::MethodCall { obj, args, .. } => {
+            collect_expr_names(obj, used);
+            for a in args {
+                collect_expr_names(a, used);
+            }
+        }
+        OutExpr::Table(fs) => {
+            for (k, v) in fs {
+                if let Some(ke) = k {
+                    collect_expr_names(ke, used);
+                }
+                collect_expr_names(v, used);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rename_stmt_list_vars(stmts: &mut [OutStmt], map: &HashMap<String, String>) {
+    for s in stmts {
+        match s {
+            OutStmt::LocalDecl(names) => {
+                for n in names {
+                    if let Some(nr) = map.get(n) {
+                        *n = nr.clone();
+                    }
+                }
+            }
+            OutStmt::LocalAssign { names, values } => {
+                for n in names {
+                    if let Some(nr) = map.get(n) {
+                        *n = nr.clone();
+                    }
+                }
+                for v in values {
+                    rename_expr_vars(v, map);
+                }
+            }
+            OutStmt::Assign { targets, values } => {
+                for t in targets {
+                    match t {
+                        OutLhs::Var(n) => {
+                            if let Some(nr) = map.get(n) {
+                                *n = nr.clone();
+                            }
+                        }
+                        OutLhs::Index(b, k) => {
+                            rename_expr_vars(b, map);
+                            rename_expr_vars(k, map);
+                        }
+                        OutLhs::Global(_) | OutLhs::Upval(_) => {}
+                    }
+                }
+                for v in values {
+                    rename_expr_vars(v, map);
+                }
+            }
+            OutStmt::ExprCall(e) => rename_expr_vars(e, map),
+            OutStmt::Return(vs) => {
+                for v in vs {
+                    rename_expr_vars(v, map);
+                }
+            }
+            OutStmt::If {
+                cond,
+                then_body,
+                elseifs,
+                else_body,
+            } => {
+                rename_expr_vars(cond, map);
+                rename_stmt_list_vars(then_body, map);
+                for (ec, eb) in elseifs {
+                    rename_expr_vars(ec, map);
+                    rename_stmt_list_vars(eb, map);
+                }
+                rename_stmt_list_vars(else_body, map);
+            }
+            OutStmt::While { cond, body } | OutStmt::Repeat { body, cond } => {
+                rename_expr_vars(cond, map);
+                rename_stmt_list_vars(body, map);
+            }
+            OutStmt::ForNum {
+                var,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                if let Some(nr) = map.get(var) {
+                    *var = nr.clone();
+                }
+                rename_expr_vars(start, map);
+                rename_expr_vars(limit, map);
+                rename_expr_vars(step, map);
+                rename_stmt_list_vars(body, map);
+            }
+            OutStmt::ForGen { vars, iters, body } => {
+                for v in vars {
+                    if let Some(nr) = map.get(v) {
+                        *v = nr.clone();
+                    }
+                }
+                for it in iters {
+                    rename_expr_vars(it, map);
+                }
+                rename_stmt_list_vars(body, map);
+            }
+            OutStmt::Irreducible {
+                state_var, cases, ..
+            } => {
+                if let Some(nr) = map.get(state_var) {
+                    *state_var = nr.clone();
+                }
+                for (_, cb) in cases {
+                    rename_stmt_list_vars(cb, map);
+                }
+            }
+            OutStmt::Break | OutStmt::Continue | OutStmt::Comment(_) => {}
+        }
+    }
+}
+
+fn rename_expr_vars(e: &mut OutExpr, map: &HashMap<String, String>) {
+    match e {
+        OutExpr::Var(n) => {
+            if let Some(nr) = map.get(n) {
+                *n = nr.clone();
+            }
+        }
+        OutExpr::Closure { captures, .. } => {
+            for cap in captures {
+                match cap {
+                    OutCapture::Var(n) => {
+                        if let Some(nr) = map.get(n) {
+                            *n = nr.clone();
+                        }
+                    }
+                    OutCapture::VarargRegs(ns) => {
+                        for n in ns {
+                            if let Some(nr) = map.get(n) {
+                                *n = nr.clone();
+                            }
+                        }
+                    }
+                    OutCapture::ParentUpval(_) => {}
+                }
+            }
+        }
+        OutExpr::BinOp { lhs, rhs, .. } => {
+            rename_expr_vars(lhs, map);
+            rename_expr_vars(rhs, map);
+        }
+        OutExpr::UnOp { val, .. }
+        | OutExpr::UnpackPack(val)
+        | OutExpr::UnpackSlice(val, _) => rename_expr_vars(val, map),
+        OutExpr::Index { base, key } => {
+            rename_expr_vars(base, map);
+            rename_expr_vars(key, map);
+        }
+        OutExpr::Call { func, args } => {
+            rename_expr_vars(func, map);
+            for a in args {
+                rename_expr_vars(a, map);
+            }
+        }
+        OutExpr::MethodCall { obj, args, .. } => {
+            rename_expr_vars(obj, map);
+            for a in args {
+                rename_expr_vars(a, map);
+            }
+        }
+        OutExpr::Table(fs) => {
+            for (k, v) in fs {
+                if let Some(ke) = k {
+                    rename_expr_vars(ke, map);
+                }
+                rename_expr_vars(v, map);
+            }
+        }
+        _ => {}
     }
 }
 

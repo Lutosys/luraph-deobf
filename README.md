@@ -72,9 +72,9 @@ Deobfuscate an entire directory of `.lua` / `.luau` scripts in parallel:
 | `-j, --jobs <N>` | Number of worker threads in directory mode (default: available CPU parallelism). |
 | `--keep-bootstrap` | Keep Chunk-1 bootstrap/anti-tamper protos alongside unpacked Chunk-2 user protos. |
 | `--no-unpack` | Skip Stage-2.5 Chunk-2 unpacking and lift Chunk #1 directly. |
-| `--dump-stage2` | Dump the Stage-1 LZMA-unpacked Stage-2 Luau VM wrapper. |
-| `--dump-disasm` | Dump lifted IR basic blocks and instructions instead of emitting Luau source. |
-| `--dump-ir` | Dump IR output. |
+| `--dump-stage2` | Print the Stage-1 LZMA-unpacked Stage-2 Luau VM wrapper to stdout and exit (single-file mode without `-o`), or write a `<stem>.stage2.luau` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |
+| `--dump-disasm` | Print lifted pre-optimization IR basic blocks and instructions to stdout and exit (single-file mode without `-o`), or write a `<stem>.disasm.txt` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |
+| `--dump-ir` | Print post-optimization IR to stdout and exit (single-file mode without `-o`), or write a `<stem>.ir.txt` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |
 | `-h, --help` | Print CLI usage. |
 
 ### Optional Environment Variable

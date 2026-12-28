@@ -203,8 +203,15 @@ fn build_module_cfg_inner<'a>(
     let mut proto_summaries: HashMap<ProtoId, ProtoReturnSummary> = HashMap::new();
     let mut proto_called_children: HashMap<ProtoId, HashSet<ProtoId>> = HashMap::new();
     let mut func_idx_by_pid: HashMap<ProtoId, usize> = HashMap::new();
+    // Upvalue constant & ProtoRef tracking for read-only captured keys/helpers:
+    let mut proto_upval_obs: HashMap<(ProtoId, u32), Option<UpvalKnown>> = HashMap::new();
+    let mut proto_upval_mutated: HashSet<(ProtoId, u32)> = HashSet::new();
+    let mut proto_parent_uv_links: Vec<(ProtoId, ProtoId, u32, u32)> = Vec::new(); // (parent, child, child_s1, parent_u1)
+    let mut proto_upval_known: HashMap<ProtoId, HashMap<u32, UpvalKnown>> = HashMap::new();
+    let mut prev_relift_summaries: HashMap<ProtoId, ProtoReturnSummary> = HashMap::new();
+    let mut prev_relift_upvals: HashMap<ProtoId, HashMap<u32, UpvalKnown>> = HashMap::new();
 
-    // Helper: run CFG construction for every queued VM proto using the current `proto_summaries`.
+    // Helper: run CFG construction for every queued VM proto using current summaries & known upvalues.
     let mut pass = 0usize;
     loop {
         while let Some(pid) = worklist.pop_front() {
@@ -226,6 +233,8 @@ fn build_module_cfg_inner<'a>(
                         ));
                         continue;
                     };
+                    let cur_uv_map = proto_upval_known.get(&pid);
+                    let mut observed_captures = CaptureObs::default();
                     let (mut func, discovered) = build_vm_proto_cfg(
                         pid,
                         root_pid,
@@ -236,6 +245,8 @@ fn build_module_cfg_inner<'a>(
                         init_keys_override.get(&pid).copied(),
                         fallback_hints,
                         &proto_summaries,
+                        cur_uv_map,
+                        &mut observed_captures,
                         &mut proto_l2_args,
                         &mut decrypted_consts,
                         &mut failed_consts,
@@ -245,7 +256,101 @@ fn build_module_cfg_inner<'a>(
                     if pid != root_pid && bootstrap_ids.contains(&pid) {
                         func.is_bootstrap = true;
                     }
-                    let summary = extract_proto_return_summary(&func);
+
+                    // Track SetUpval mutations & register write counts in `func` so only truly
+                    // read-only (or finalized-before-close) captured upvalue values propagate!
+                    let mut reg_writes: HashMap<u32, usize> = HashMap::new();
+                    let mut has_zero_uv = false;
+                    for bb in &func.blocks {
+                        for (_, op) in &bb.ops {
+                            for wr in crate::opt::op_written_regs(op) {
+                                *reg_writes.entry(wr).or_insert(0) += 1;
+                            }
+                            match op {
+                                IrOp::GetUpval { idx: 0, .. }
+                                | IrOp::SetUpval { idx: 0, .. }
+                                | IrOp::GetUpvalTable { idx: 0, .. }
+                                | IrOp::SetUpvalTable { idx: 0, .. } => has_zero_uv = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    for bb in &func.blocks {
+                        for (_, op) in &bb.ops {
+                            match op {
+                                IrOp::SetUpval { idx, .. } => {
+                                    let norm = if has_zero_uv { idx + 1 } else { *idx };
+                                    proto_upval_mutated.insert((pid, norm));
+                                }
+                                IrOp::NewClosure {
+                                    proto_id: cpid,
+                                    upvals,
+                                    ..
+                                } => {
+                                    for (s0, spec) in upvals.iter().enumerate() {
+                                        if let UpvalCaptureSpec::ParentUpval(pu) = spec {
+                                            let p_norm = if has_zero_uv { pu + 1 } else { *pu };
+                                            proto_parent_uv_links.push((
+                                                pid,
+                                                *cpid,
+                                                (s0 as u32) + 1,
+                                                p_norm,
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    for (cpid, s1, known_opt, open_info) in observed_captures.immediate {
+                        let safe_val = match open_info {
+                            None => known_opt,
+                            Some((r, pre_writes)) => {
+                                // 1. Explicit `CloseUpvals(r)` observed: exact Luau upvalue final value.
+                                if let Some(&closed_val) =
+                                    observed_captures.explicit_closed.get(&(cpid, s1))
+                                {
+                                    closed_val
+                                } else if let Some(&Some(ret_val)) =
+                                    observed_captures.return_closed.get(&(cpid, s1))
+                                {
+                                    // 2. Reached Return/TailCall with a single consistent constant.
+                                    Some(ret_val)
+                                } else if let Some(&(pr, post_cnt, Some(post_val))) =
+                                    observed_captures.post_writes.get(&(cpid, s1))
+                                {
+                                    // 3. Post-NewClosure key finalization (e.g. `r = r ^ k` right
+                                    //    after NewClosure) with all writes to `r` accounted for.
+                                    if pr == r
+                                        && reg_writes.get(&r).copied().unwrap_or(0)
+                                            <= pre_writes.saturating_add(post_cnt)
+                                    {
+                                        Some(post_val)
+                                    } else {
+                                        None
+                                    }
+                                } else if reg_writes.get(&r).copied().unwrap_or(0) <= 1 {
+                                    // 4. Single-write OpenReg never updated after NewClosure.
+                                    known_opt
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        match proto_upval_obs.get_mut(&(cpid, s1)) {
+                            None => {
+                                proto_upval_obs.insert((cpid, s1), safe_val);
+                            }
+                            Some(slot) => {
+                                if *slot != safe_val {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    }
+
+                    let summary = extract_proto_return_summary(&func, cur_uv_map);
                     if !summary.slots.is_empty() {
                         proto_summaries.insert(pid, summary);
                     }
@@ -298,22 +403,61 @@ fn build_module_cfg_inner<'a>(
             }
         }
 
-        // Interprocedural key-weaving refinement pass (at most 2 refinement passes):
-        // if any lifted proto references a child proto whose pure key-echo return summary was just
-        // learned, re-lift that caller so downstream KeyH/KeyL + SMC + opaque predicates unlock!
-        pass += 1;
-        if pass > 2 || proto_summaries.is_empty() {
-            break;
-        }
-        let mut to_relift: Vec<ProtoId> = Vec::new();
-        for (&caller_pid, children) in &proto_called_children {
-            if children.iter().any(|c| proto_summaries.contains_key(c)) {
-                to_relift.push(caller_pid);
+        // Propagate SetUpval mutations transitively up `ParentUpval` chains and rebuild
+        // the read-only `proto_upval_known` map.
+        for _ in 0..8 {
+            let mut m_changed = false;
+            for &(parent, child, cs1, pu1) in &proto_parent_uv_links {
+                if proto_upval_mutated.contains(&(child, cs1)) {
+                    if proto_upval_mutated.insert((parent, pu1)) {
+                        m_changed = true;
+                    }
+                }
+            }
+            if !m_changed {
+                break;
             }
         }
-        if to_relift.is_empty() {
+        proto_upval_known.clear();
+        for (&(cpid, s1), val_opt) in &proto_upval_obs {
+            if let Some(v) = val_opt {
+                if !proto_upval_mutated.contains(&(cpid, s1)) {
+                    proto_upval_known.entry(cpid).or_default().insert(s1, *v);
+                }
+            }
+        }
+
+        // Interprocedural key-weaving & upvalue-key refinement pass (at most 4 passes):
+        // re-lift any proto whose child gained a new return summary OR whose own read-only
+        // captured upvalues gained new constants/proto-refs!
+        pass += 1;
+        if pass > 4 {
             break;
         }
+        let mut to_relift_set: HashSet<ProtoId> = HashSet::new();
+        for (&caller_pid, children) in &proto_called_children {
+            let child_summary_changed = children.iter().any(|c| {
+                proto_summaries
+                    .get(c)
+                    .map_or(false, |cur| prev_relift_summaries.get(c) != Some(cur))
+            });
+            if child_summary_changed {
+                to_relift_set.insert(caller_pid);
+            }
+        }
+        for (&cpid, uv_map) in &proto_upval_known {
+            if prev_relift_upvals.get(&cpid) != Some(uv_map) && func_idx_by_pid.contains_key(&cpid)
+            {
+                to_relift_set.insert(cpid);
+            }
+        }
+        if to_relift_set.is_empty() {
+            break;
+        }
+        prev_relift_summaries = proto_summaries.clone();
+        prev_relift_upvals = proto_upval_known.clone();
+        failed_consts.clear();
+        let mut to_relift: Vec<ProtoId> = to_relift_set.into_iter().collect();
         to_relift.sort_unstable();
         for pid in to_relift {
             worklist.push_back(pid);
@@ -416,9 +560,55 @@ impl KeyRetExpr {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct ProtoReturnSummary {
     slots: HashMap<usize, KeyRetExpr>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UpvalKnown {
+    Int(i64),
+    Proto(ProtoId),
+}
+
+#[derive(Default)]
+struct CaptureObs {
+    /// Immediate captures at NewClosure: `(child_pid, slot_1based, known_now, open_reg_and_pre_writes)`
+    immediate: Vec<(ProtoId, u32, Option<UpvalKnown>, Option<(u32, usize)>)>,
+    /// Values observed at explicit `CloseUpvals(r)` for open-captured upvalues
+    explicit_closed: HashMap<(ProtoId, u32), Option<UpvalKnown>>,
+    /// Values observed at `Return` / `TailCall` for still-open captured upvalues
+    return_closed: HashMap<(ProtoId, u32), Option<UpvalKnown>>,
+    /// Post-NewClosure writes to captured `OpenReg(r)`: `(reg, write_count, last_known)`
+    post_writes: HashMap<(ProtoId, u32), (u32, usize, Option<UpvalKnown>)>,
+}
+
+impl CaptureObs {
+    fn record_explicit_closed(&mut self, cpid: ProtoId, s1: u32, known: Option<UpvalKnown>) {
+        match self.explicit_closed.get_mut(&(cpid, s1)) {
+            None => {
+                self.explicit_closed.insert((cpid, s1), known);
+            }
+            Some(prev) => {
+                if *prev != known {
+                    *prev = None;
+                }
+            }
+        }
+    }
+
+    fn record_return_closed(&mut self, cpid: ProtoId, s1: u32, known: Option<UpvalKnown>) {
+        match self.return_closed.get_mut(&(cpid, s1)) {
+            None => {
+                self.return_closed.insert((cpid, s1), known);
+            }
+            Some(prev) => {
+                if *prev != known {
+                    *prev = None;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -464,6 +654,7 @@ enum RegObj {
 enum TableElem {
     Int(i64),
     Obj(u32),
+    Proto(ProtoId),
 }
 
 #[derive(Clone, Default)]
@@ -478,9 +669,14 @@ struct RegState {
     proto_ref: HashMap<u32, ProtoId>,
     table_id: HashMap<u32, u32>,
     table_store: HashMap<u32, HashMap<i64, TableElem>>,
+    table_str_store: HashMap<u32, HashMap<Vec<u8>, TableElem>>,
     table_lens: HashMap<u32, usize>,
     obj_id: HashMap<u32, u32>,
     obj_store: HashMap<u32, RegObj>,
+    /// Registers currently open-captured by child closures along this path: `reg -> [(child_pid, s1)]`
+    captured_open: HashMap<u32, Vec<(ProtoId, u32)>>,
+    /// Count of writes to each register observed along this path (for post-capture finalization checks)
+    write_counts: HashMap<u32, usize>,
     next_tid: u32,
 }
 
@@ -609,6 +805,7 @@ struct WorkItem {
     forward_depth: u16,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_vm_proto_cfg<'b>(
     proto_id: ProtoId,
     root_pid: ProtoId,
@@ -619,6 +816,8 @@ fn build_vm_proto_cfg<'b>(
     init_keys_override: Option<[Option<u32>; 2]>,
     fallback_hints: Option<&FallbackHints>,
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
+    cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+    observed_captures: &mut CaptureObs,
     proto_l2_args: &mut HashMap<ProtoId, Vec<Val>>,
     decrypted_consts: &mut HashSet<(u64, i64)>,
     failed_consts: &mut HashSet<(u64, usize)>,
@@ -1225,7 +1424,14 @@ fn build_vm_proto_cfg<'b>(
                         // 1) If this site is a JumpReg and this path brings a NEW resolved target, add & explore it!
                         if let TmplTerm::JumpReg(ref r_tv) = tmpl_term {
                             for op in &out_ops {
-                                step_const_prop(op, &mut item.state, &mut item.keys, proto_summaries);
+                                step_const_prop(
+                                    op,
+                                    &mut item.state,
+                                    &mut item.keys,
+                                    proto_summaries,
+                                    cur_upvals,
+                                    observed_captures,
+                                );
                             }
                             let reg = {
                                 let mut dummy = Vec::new();
@@ -1334,7 +1540,14 @@ fn build_vm_proto_cfg<'b>(
                                 decoded.get(&(disp_id, pc)).map(|s| s.term.clone())
                             {
                                 for op in &out_ops {
-                                    step_const_prop(op, &mut item.state, &mut item.keys, proto_summaries);
+                                    step_const_prop(
+                                        op,
+                                        &mut item.state,
+                                        &mut item.keys,
+                                        proto_summaries,
+                                        cur_upvals,
+                                        observed_captures,
+                                    );
                                 }
                                 let new_choice = eval_const_cond(cond, &item.state, &item.keys);
                                 let other_target = match new_choice {
@@ -1385,7 +1598,14 @@ fn build_vm_proto_cfg<'b>(
 
                     // Update lightweight constant, truthiness & key tracking from emitted ops
                     for op in &out_ops {
-                        step_const_prop(op, &mut item.state, &mut item.keys, proto_summaries);
+                        step_const_prop(
+                            op,
+                            &mut item.state,
+                            &mut item.keys,
+                            proto_summaries,
+                            cur_upvals,
+                            observed_captures,
+                        );
                     }
 
                     // Handle JumpReg with non-empty ops OR unresolved target
@@ -1625,8 +1845,23 @@ fn build_vm_proto_cfg<'b>(
                             break;
                         }
                         RawEdgeTerm::Return(_)
-                        | RawEdgeTerm::TailCall { .. }
-                        | RawEdgeTerm::Unreachable => {
+                        | RawEdgeTerm::TailCall { .. } => {
+                            for (&r, targets) in &item.state.captured_open {
+                                let known = item
+                                    .state
+                                    .consts
+                                    .get(&r)
+                                    .map(|&v| UpvalKnown::Int(v))
+                                    .or_else(|| {
+                                        item.state.proto_ref.get(&r).map(|&p| UpvalKnown::Proto(p))
+                                    });
+                                for &(cpid, s1) in targets {
+                                    observed_captures.record_return_closed(cpid, s1, known);
+                                }
+                            }
+                            break;
+                        }
+                        RawEdgeTerm::Unreachable => {
                             break;
                         }
                     }
@@ -2673,8 +2908,21 @@ fn eval_binop_i64(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
         IrBinOp::Add => a.wrapping_add(b),
         IrBinOp::Sub => a.wrapping_sub(b),
         IrBinOp::Mul => a.wrapping_mul(b),
-        IrBinOp::FloorDiv if b != 0 => a.div_euclid(b),
-        IrBinOp::Mod if b != 0 => a.rem_euclid(b),
+        IrBinOp::FloorDiv if b != 0 => {
+            if b > 0 {
+                a.div_euclid(b)
+            } else {
+                ((a as f64) / (b as f64)).floor() as i64
+            }
+        }
+        IrBinOp::Mod if b != 0 => {
+            if b > 0 {
+                a.rem_euclid(b)
+            } else {
+                let q = ((a as f64) / (b as f64)).floor() as i64;
+                a.wrapping_sub(b.wrapping_mul(q))
+            }
+        }
         IrBinOp::BitXor => (au ^ bu) as i64,
         IrBinOp::BitAnd => (au & bu) as i64,
         IrBinOp::BitOr => (au | bu) as i64,
@@ -2881,7 +3129,10 @@ fn eval_lua_string_byte(bs: &[u8], i_opt: Option<i64>, j_opt: Option<i64>) -> Ve
     out
 }
 
-fn extract_proto_return_summary(func: &IrFunc) -> ProtoReturnSummary {
+fn extract_proto_return_summary(
+    func: &IrFunc,
+    cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+) -> ProtoReturnSummary {
     if func.blocks.is_empty() {
         return ProtoReturnSummary::default();
     }
@@ -2925,6 +3176,13 @@ fn extract_proto_return_summary(func: &IrFunc) -> ProtoReturnSummary {
                         st.remove(dst);
                     }
                 }
+                IrOp::GetUpval { dst, idx, .. } => {
+                    if let Some(UpvalKnown::Int(v)) = cur_upvals.and_then(|m| m.get(idx)) {
+                        st.insert(*dst, KeyRetExpr::Const(*v));
+                    } else {
+                        st.remove(dst);
+                    }
+                }
                 IrOp::BinOp { dst, op, lhs, rhs } if !op.is_cmp() => {
                     if let (Some(l), Some(r)) = (resolve_sym(lhs, &st), resolve_sym(rhs, &st)) {
                         st.insert(*dst, KeyRetExpr::BinOp(*op, Box::new(l), Box::new(r)));
@@ -2941,6 +3199,28 @@ fn extract_proto_return_summary(func: &IrFunc) -> ProtoReturnSummary {
                         st.remove(dst);
                     }
                 }
+                IrOp::BuiltinCall {
+                    dst: Some(dst),
+                    builtin,
+                    args,
+                } => {
+                    if let Some(bop) = IrBinOp::from_bit32(*builtin) {
+                        if args.len() == 2 {
+                            if let (Some(l), Some(r)) =
+                                (resolve_sym(&args[0], &st), resolve_sym(&args[1], &st))
+                            {
+                                st.insert(*dst, KeyRetExpr::BinOp(bop, Box::new(l), Box::new(r)));
+                                continue;
+                            }
+                        }
+                    } else if *builtin == BuiltinId::Bit32Bnot && args.len() == 1 {
+                        if let Some(v) = resolve_sym(&args[0], &st) {
+                            st.insert(*dst, KeyRetExpr::UnOp(IrUnOp::BitNot, Box::new(v)));
+                            continue;
+                        }
+                    }
+                    st.remove(dst);
+                }
                 IrOp::VarargLoad { .. } => {}
                 other => {
                     for w in crate::opt::op_written_regs(other) {
@@ -2952,7 +3232,8 @@ fn extract_proto_return_summary(func: &IrFunc) -> ProtoReturnSummary {
 
         let term = &func.blocks[bid].term;
         match term {
-            Terminator::Return(ReturnVals::Fixed(vs)) => {
+            Terminator::Return(ReturnVals::Fixed(vs))
+            | Terminator::Return(ReturnVals::FixedPlusPack { fixed: vs, .. }) => {
                 let mut rmap = HashMap::new();
                 for (slot, v) in vs.iter().enumerate() {
                     if let Some(e) = resolve_sym(v, &st) {
@@ -3013,6 +3294,42 @@ fn step_const_prop(
     state: &mut RegState,
     keys: &mut [Option<u32>; 2],
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
+    cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+    observed_captures: &mut CaptureObs,
+) {
+    apply_op_to_state_inner(op, state, keys, proto_summaries, cur_upvals, observed_captures);
+    let is_new_closure = matches!(op, IrOp::NewClosure { .. });
+    for wr in crate::opt::op_written_regs(op) {
+        *state.write_counts.entry(wr).or_insert(0) += 1;
+        if !is_new_closure {
+            if let Some(targets) = state.captured_open.get(&wr) {
+                let known = state
+                    .consts
+                    .get(&wr)
+                    .map(|&v| UpvalKnown::Int(v))
+                    .or_else(|| state.proto_ref.get(&wr).map(|&p| UpvalKnown::Proto(p)));
+                for &(cpid, s1) in targets {
+                    let ent = observed_captures
+                        .post_writes
+                        .entry((cpid, s1))
+                        .or_insert((wr, 0, known));
+                    if ent.0 == wr {
+                        ent.1 += 1;
+                        ent.2 = known;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_op_to_state_inner(
+    op: &IrOp,
+    state: &mut RegState,
+    keys: &mut [Option<u32>; 2],
+    proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
+    cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+    observed_captures: &mut CaptureObs,
 ) {
     match op {
         IrOp::Move { dst, src } => {
@@ -3127,8 +3444,14 @@ fn step_const_prop(
                         }
                         let elem = if let Some(v) = resolve_i64(val, &state.consts, keys) {
                             Some(TableElem::Int(v))
+                        } else if let IrVal::Const(ConstVal::ProtoRef(pid)) = val {
+                            Some(TableElem::Proto(*pid))
                         } else if let IrVal::Reg(vr) = val {
-                            state.obj_id.get(vr).copied().map(TableElem::Obj)
+                            if let Some(&pid) = state.proto_ref.get(vr) {
+                                Some(TableElem::Proto(pid))
+                            } else {
+                                state.obj_id.get(vr).copied().map(TableElem::Obj)
+                            }
                         } else {
                             None
                         };
@@ -3144,6 +3467,29 @@ fn step_const_prop(
                             }
                         } else if let Some(map) = state.table_store.get_mut(&tid) {
                             map.remove(&k);
+                        }
+                    } else if let IrVal::Const(ConstVal::Str(ks)) = key {
+                        state.table_lens.remove(&tid);
+                        if ks.len() <= 128 {
+                            let elem = if let Some(v) = resolve_i64(val, &state.consts, keys) {
+                                Some(TableElem::Int(v))
+                            } else if let IrVal::Const(ConstVal::ProtoRef(pid)) = val {
+                                Some(TableElem::Proto(*pid))
+                            } else if let IrVal::Reg(vr) = val {
+                                state.proto_ref.get(vr).copied().map(TableElem::Proto)
+                            } else {
+                                None
+                            };
+                            let smap = state.table_str_store.entry(tid).or_default();
+                            if let Some(el) = elem {
+                                if smap.contains_key(ks) {
+                                    smap.remove(ks);
+                                } else if smap.len() < 256 {
+                                    smap.insert(ks.clone(), el);
+                                }
+                            } else {
+                                smap.remove(ks);
+                            }
                         }
                     } else {
                         state.table_lens.remove(&tid);
@@ -3238,6 +3584,28 @@ fn step_const_prop(
                         if let Some(&el) = state.table_store.get(&tid).and_then(|m| m.get(&k)) {
                             match el {
                                 TableElem::Int(v) => state.set_const(*dst, v),
+                                TableElem::Obj(oid) => {
+                                    state.invalidate(*dst);
+                                    state.obj_id.insert(*dst, oid);
+                                    state.truthy.insert(*dst, true);
+                                }
+                                TableElem::Proto(pid) => {
+                                    state.invalidate(*dst);
+                                    state.proto_ref.insert(*dst, pid);
+                                    state.truthy.insert(*dst, true);
+                                }
+                            }
+                            return;
+                        }
+                    } else if let IrVal::Const(ConstVal::Str(ks)) = key {
+                        if let Some(&el) = state.table_str_store.get(&tid).and_then(|m| m.get(ks)) {
+                            match el {
+                                TableElem::Int(v) => state.set_const(*dst, v),
+                                TableElem::Proto(pid) => {
+                                    state.invalidate(*dst);
+                                    state.proto_ref.insert(*dst, pid);
+                                    state.truthy.insert(*dst, true);
+                                }
                                 TableElem::Obj(oid) => {
                                     state.invalidate(*dst);
                                     state.obj_id.insert(*dst, oid);
@@ -3813,7 +4181,19 @@ fn step_const_prop(
                             }
                         }
                         CallRets::Pack(r) => {
-                            state.invalidate(*r);
+                            if !resolved_rets.is_empty() {
+                                let tid = state.alloc_table(*r);
+                                if let Some(map) = state.table_store.get_mut(&tid) {
+                                    for (&slot, &v) in &resolved_rets {
+                                        map.insert((slot + 1) as i64, TableElem::Int(v));
+                                    }
+                                }
+                                let max_slot =
+                                    resolved_rets.keys().copied().max().map_or(0, |m| m + 1);
+                                state.table_lens.insert(tid, max_slot);
+                            } else {
+                                state.invalidate(*r);
+                            }
                         }
                     }
                     return;
@@ -3863,14 +4243,77 @@ fn step_const_prop(
                 state.table_lens.insert(tid, n);
             }
         }
-        IrOp::NewClosure { dst, proto_id, .. } => {
+        IrOp::NewClosure {
+            dst,
+            proto_id,
+            upvals,
+        } => {
+            for (slot_idx, uv) in upvals.iter().enumerate() {
+                let s1 = (slot_idx as u32) + 1;
+                match uv {
+                    UpvalCaptureSpec::CopyReg(r) => {
+                        let known = state
+                            .consts
+                            .get(r)
+                            .map(|&v| UpvalKnown::Int(v))
+                            .or_else(|| state.proto_ref.get(r).map(|&p| UpvalKnown::Proto(p)));
+                        observed_captures.immediate.push((*proto_id, s1, known, None));
+                    }
+                    UpvalCaptureSpec::OpenReg(r) => {
+                        let known = state
+                            .consts
+                            .get(r)
+                            .map(|&v| UpvalKnown::Int(v))
+                            .or_else(|| state.proto_ref.get(r).map(|&p| UpvalKnown::Proto(p)));
+                        let pre_w = state.write_counts.get(r).copied().unwrap_or(0);
+                        observed_captures
+                            .immediate
+                            .push((*proto_id, s1, known, Some((*r, pre_w))));
+                        let list = state.captured_open.entry(*r).or_default();
+                        if !list.contains(&(*proto_id, s1)) {
+                            list.push((*proto_id, s1));
+                        }
+                    }
+                    UpvalCaptureSpec::ParentUpval(pu) => {
+                        let known = cur_upvals.and_then(|m| m.get(pu).copied());
+                        observed_captures.immediate.push((*proto_id, s1, known, None));
+                    }
+                    UpvalCaptureSpec::VarargRange { .. } => {}
+                }
+            }
             state.invalidate(*dst);
             state.proto_ref.insert(*dst, *proto_id);
             state.truthy.insert(*dst, true);
         }
-        IrOp::PackSlice { dst, .. }
-        | IrOp::GetUpval { dst, .. }
-        | IrOp::GetUpvalTable { dst, .. } => {
+        IrOp::CloseUpvals { regs } => {
+            for r in regs {
+                if let Some(targets) = state.captured_open.remove(r) {
+                    let known = state
+                        .consts
+                        .get(r)
+                        .map(|&v| UpvalKnown::Int(v))
+                        .or_else(|| state.proto_ref.get(r).map(|&p| UpvalKnown::Proto(p)));
+                    for (cpid, s1) in targets {
+                        observed_captures.record_explicit_closed(cpid, s1, known);
+                    }
+                }
+            }
+        }
+        IrOp::GetUpval { dst, idx, .. } => {
+            if let Some(&known) = cur_upvals.and_then(|m| m.get(idx)) {
+                match known {
+                    UpvalKnown::Int(v) => state.set_const(*dst, v),
+                    UpvalKnown::Proto(pid) => {
+                        state.invalidate(*dst);
+                        state.proto_ref.insert(*dst, pid);
+                        state.truthy.insert(*dst, true);
+                    }
+                }
+            } else {
+                state.invalidate(*dst);
+            }
+        }
+        IrOp::PackSlice { dst, .. } | IrOp::GetUpvalTable { dst, .. } => {
             state.invalidate(*dst);
         }
         IrOp::VarargLoad { base_reg, count, pack_rest } => {
