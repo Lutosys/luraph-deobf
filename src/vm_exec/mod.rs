@@ -25,6 +25,36 @@ const LUAI_MAXCALLS: usize = 20_000;
 const LUAI_ERRFUNC_EXTRA: usize = 2_500;
 const LUAI_MAXCCALLS: usize = 200;
 const MAX_VM_STEPS: u64 = 5_000_000;
+const SELF_WIPE_THRESHOLD: u32 = 256;
+const SELF_WIPE_ERR_PREFIX: &str = "anti-dump self-destruct trap: ";
+
+fn is_sandbox_halt_err(err: &EvalError) -> bool {
+    match err {
+        EvalError::UserEntryReached(_) | EvalError::StepLimitExceeded => true,
+        EvalError::Runtime(msg) => {
+            (msg.starts_with("remote HTTP request blocked (") && !msg.contains("<unknown>"))
+                || msg.starts_with(SELF_WIPE_ERR_PREFIX)
+        }
+        _ => false,
+    }
+}
+
+fn is_buffer_write_builtin(bid: BuiltinId) -> bool {
+    matches!(
+        bid,
+        BuiltinId::BufferWritei8
+            | BuiltinId::BufferWriteu8
+            | BuiltinId::BufferWritei16
+            | BuiltinId::BufferWriteu16
+            | BuiltinId::BufferWritei32
+            | BuiltinId::BufferWriteu32
+            | BuiltinId::BufferWritef32
+            | BuiltinId::BufferWritef64
+            | BuiltinId::BufferWritestring
+            | BuiltinId::BufferFill
+            | BuiltinId::BufferWritebits
+    )
+}
 
 /// Runtime-observed `JumpReg` target PCs and decryption keys recorded during Stage-2.5 execution:
 /// `(proto_id, disp_id, pc) -> Vec<(raw_target_int, [key0, key1])>` where `next_pc = raw_target_int + 1`.
@@ -116,6 +146,7 @@ enum ForFrameState {
         idx: f64,
         limit: f64,
         step: f64,
+        first: bool,
     },
     Gen {
         iter: Val,
@@ -189,6 +220,10 @@ pub struct BootstrapVm<'a> {
     /// Runtime-resolved `JumpReg` targets & dynamic unpack keys observed during Chunk-1 execution
     pub observed_jump_regs: JumpRegHints,
     pub observed_dyn_keys: HashMap<(ProtoId, usize), [Option<u32>; 2]>,
+    /// Anti-dump self-destruct wiper tracking (VM int-column tables & Chunk-1 buffers)
+    int_col_table_ids: HashSet<u64>,
+    chunk1_buf_ids: HashSet<u64>,
+    self_wipe_writes: u32,
 }
 
 impl<'a> BootstrapVm<'a> {
@@ -239,7 +274,47 @@ impl<'a> BootstrapVm<'a> {
             recent_nil_lookups: Vec::with_capacity(16),
             observed_jump_regs: HashMap::new(),
             observed_dyn_keys: HashMap::new(),
+            int_col_table_ids: HashSet::new(),
+            chunk1_buf_ids: HashSet::new(),
+            self_wipe_writes: 0,
         }
+    }
+
+    fn record_self_wipe_write(&mut self) -> Result<(), EvalError> {
+        self.self_wipe_writes = self.self_wipe_writes.saturating_add(1);
+        if self.self_wipe_writes >= SELF_WIPE_THRESHOLD {
+            let key_globals: Vec<String> = self
+                .recent_nil_lookups
+                .iter()
+                .filter_map(|entry| {
+                    let name = entry.strip_prefix("G[")?.split(']').next()?;
+                    if matches!(
+                        name,
+                        "LUAW_DATA" | "ACTIVE_KEY" | "script_key" | "luaw_key" | "SCRIPT_KEY"
+                    ) {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let detail = if key_globals.is_empty() {
+                format!(
+                    "{}VM bytecode/buffer wiper triggered ({} destructive writes at {} steps)",
+                    SELF_WIPE_ERR_PREFIX, self.self_wipe_writes, self.vm_steps
+                )
+            } else {
+                format!(
+                    "{}key-gated VM bytecode/buffer wiper triggered (missing external globals [{}]; {} destructive writes at {} steps)",
+                    SELF_WIPE_ERR_PREFIX,
+                    key_globals.join(", "),
+                    self.self_wipe_writes,
+                    self.vm_steps
+                )
+            };
+            return Err(EvalError::Runtime(detail));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -390,6 +465,26 @@ impl<'a> BootstrapVm<'a> {
                 }
                 if let Some(v1) = kb.raw_get_int(2).as_i64() {
                     init_keys[1] = Some(v1 as u32);
+                }
+            }
+        }
+
+        for tbl_opt in &int_col_tables {
+            if let Some(ref tbl) = tbl_opt {
+                self.int_col_table_ids.insert(tbl.borrow().id);
+            }
+        }
+        if chunk_id == self.chunk1_id {
+            if let Some(ref ct) = chunk_tbl {
+                let ctb = ct.borrow();
+                for v in ctb
+                    .array
+                    .iter()
+                    .chain(ctb.entries.iter().map(|(_, _, v)| v))
+                {
+                    if let Val::Buf(bid, _) = v {
+                        self.chunk1_buf_ids.insert(*bid);
+                    }
                 }
             }
         }
@@ -950,8 +1045,17 @@ impl<'a> BootstrapVm<'a> {
                             let cont_val = {
                                 let f = self.top_frame_mut()?;
                                 match f.for_stack.last_mut() {
-                                    Some(ForFrameState::Num { idx, limit, step }) => {
-                                        *idx += *step;
+                                    Some(ForFrameState::Num {
+                                        idx,
+                                        limit,
+                                        step,
+                                        first,
+                                    }) => {
+                                        if *first {
+                                            *first = false;
+                                        } else {
+                                            *idx += *step;
+                                        }
                                         let ok = (*step > 0.0 && *idx <= *limit)
                                             || (*step <= 0.0 && *idx >= *limit);
                                         if ok {
@@ -1139,6 +1243,13 @@ impl<'a> BootstrapVm<'a> {
             Val::Builtin(bid) => {
                 if let Some(res) = self.handle_builtin_hook(ev, bid, args.clone()) {
                     return res;
+                }
+                if is_buffer_write_builtin(bid) {
+                    if let Some(Val::Buf(buf_id, _)) = args.first() {
+                        if self.chunk1_buf_ids.contains(buf_id) {
+                            self.record_self_wipe_write()?;
+                        }
+                    }
                 }
                 // Check call stack limit for C builtins too
                 {
@@ -1341,6 +1452,7 @@ impl<'a> BootstrapVm<'a> {
             }
             Err(EvalError::UserEntryReached(pid)) => Err(EvalError::UserEntryReached(pid)),
             Err(EvalError::StepLimitExceeded) => Err(EvalError::StepLimitExceeded),
+            Err(err) if is_sandbox_halt_err(&err) => Err(err),
             Err(EvalError::Yield(vs)) => Err(EvalError::Yield(vs)),
             Err(EvalError::StackOverflow) => Ok(vec![
                 Val::Bool(false),
@@ -1420,8 +1532,7 @@ impl<'a> BootstrapVm<'a> {
                 out.append(&mut vals);
                 Ok(out)
             }
-            Err(EvalError::UserEntryReached(pid)) => Err(EvalError::UserEntryReached(pid)),
-            Err(EvalError::StepLimitExceeded) => Err(EvalError::StepLimitExceeded),
+            Err(err) if is_sandbox_halt_err(&err) => Err(err),
             Err(EvalError::Yield(vs)) => Err(EvalError::Yield(vs)),
             Err(err) => {
                 let err_val = match err {
@@ -1484,8 +1595,7 @@ impl<'a> BootstrapVm<'a> {
                         Val::Bool(false),
                         vals.into_iter().next().unwrap_or(Val::Nil),
                     ]),
-                    Err(EvalError::UserEntryReached(pid)) => Err(EvalError::UserEntryReached(pid)),
-                    Err(EvalError::StepLimitExceeded) => Err(EvalError::StepLimitExceeded),
+                    Err(err) if is_sandbox_halt_err(&err) => Err(err),
                     Err(_) => Ok(vec![
                         Val::Bool(false),
                         Val::Str(b"error in error handling".to_vec()),
@@ -1575,8 +1685,7 @@ impl<'a> BootstrapVm<'a> {
                 out.extend(yvals);
                 Ok(out)
             }
-            Err(EvalError::UserEntryReached(pid)) => Err(EvalError::UserEntryReached(pid)),
-            Err(EvalError::StepLimitExceeded) => Err(EvalError::StepLimitExceeded),
+            Err(err) if is_sandbox_halt_err(&err) => Err(err),
             Err(err) => {
                 if let Some(co) = self.coros.get_mut(&cid) {
                     co.status = CoroStatus::Dead;
@@ -2115,7 +2224,7 @@ impl<'a> BootstrapVm<'a> {
             }
             TmplVal::UnOp(op, v) => {
                 let val = self.eval_tmpl_val(ev, rt, pc, v)?;
-                self.eval_ir_unop(*op, val)
+                self.eval_ir_unop(ev, *op, val)
             }
             TmplVal::BuiltinCall(bid, args) => {
                 let mut avals = Vec::with_capacity(args.len());
@@ -2469,11 +2578,18 @@ impl<'a> BootstrapVm<'a> {
         }
     }
 
-    fn eval_ir_unop(&self, op: IrUnOp, val: Val) -> Result<Val, EvalError> {
+    fn eval_ir_unop(&mut self, ev: &mut Evaluator, op: IrUnOp, val: Val) -> Result<Val, EvalError> {
         match op {
             IrUnOp::Not => Ok(Val::Bool(!val.is_truthy())),
             IrUnOp::Neg => match val {
                 Val::Num(n) => Ok(Val::Num(-n)),
+                Val::Str(_) => {
+                    if let Some(n) = val.as_num() {
+                        Ok(Val::Num(-n))
+                    } else {
+                        Err(EvalError::Runtime("attempt to negate non-number".into()))
+                    }
+                }
                 Val::Roblox(crate::deser::RobloxConst::Vector3(x, y, z)) => {
                     Ok(Val::Roblox(crate::deser::RobloxConst::Vector3(-x, -y, -z)))
                 }
@@ -2483,11 +2599,68 @@ impl<'a> BootstrapVm<'a> {
                 Val::Roblox(crate::deser::RobloxConst::Vector2(x, y)) => {
                     Ok(Val::Roblox(crate::deser::RobloxConst::Vector2(-x, -y)))
                 }
+                Val::Table(t) => {
+                    let mm = t
+                        .borrow()
+                        .metatable
+                        .as_ref()
+                        .map(|mt| mt.borrow().raw_get_str(b"__unm"))
+                        .filter(|v| !matches!(v, Val::Nil));
+                    if let Some(f) = mm {
+                        let v = Val::Table(t);
+                        let res = self.call_value_sync(ev, f, vec![v.clone(), v])?;
+                        Ok(res.into_iter().next().unwrap_or(Val::Nil))
+                    } else {
+                        Err(EvalError::Runtime("attempt to negate table".into()))
+                    }
+                }
+                Val::Userdata(id, ty, t) => {
+                    let mm = t
+                        .borrow()
+                        .metatable
+                        .as_ref()
+                        .map(|mt| mt.borrow().raw_get_str(b"__unm"))
+                        .filter(|v| !matches!(v, Val::Nil));
+                    if let Some(f) = mm {
+                        let v = Val::Userdata(id, ty, t);
+                        let res = self.call_value_sync(ev, f, vec![v.clone(), v])?;
+                        Ok(res.into_iter().next().unwrap_or(Val::Nil))
+                    } else {
+                        Err(EvalError::Runtime("attempt to negate userdata".into()))
+                    }
+                }
                 _ => Err(EvalError::Runtime("attempt to negate non-number".into())),
             },
             IrUnOp::Len => match val {
                 Val::Str(s) => Ok(Val::Num(s.len() as f64)),
-                Val::Table(t) => Ok(Val::Num(t.borrow().raw_len() as f64)),
+                Val::Table(t) => {
+                    let mm = t
+                        .borrow()
+                        .metatable
+                        .as_ref()
+                        .map(|mt| mt.borrow().raw_get_str(b"__len"))
+                        .filter(|v| !matches!(v, Val::Nil));
+                    if let Some(f) = mm {
+                        let res = self.call_value_sync(ev, f, vec![Val::Table(t)])?;
+                        Ok(res.into_iter().next().unwrap_or(Val::Nil))
+                    } else {
+                        Ok(Val::Num(t.borrow().raw_len() as f64))
+                    }
+                }
+                Val::Userdata(id, ty, t) => {
+                    let mm = t
+                        .borrow()
+                        .metatable
+                        .as_ref()
+                        .map(|mt| mt.borrow().raw_get_str(b"__len"))
+                        .filter(|v| !matches!(v, Val::Nil));
+                    if let Some(f) = mm {
+                        let res = self.call_value_sync(ev, f, vec![Val::Userdata(id, ty, t)])?;
+                        Ok(res.into_iter().next().unwrap_or(Val::Nil))
+                    } else {
+                        Err(EvalError::Runtime("attempt to get length of userdata".into()))
+                    }
+                }
                 Val::Num(n) => Err(EvalError::Runtime(format!(
                     "attempt to get length of number ({})",
                     n
@@ -2542,7 +2715,13 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::LoadGlobal { dst, key } => {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
                 let k = self.eval_tmpl_val(ev, rt, pc, key)?;
-                let v = self.env.env_table.borrow().raw_get(&k);
+                let has_mt = self.env.env_table.borrow().metatable.is_some();
+                let v = if has_mt {
+                    let env_rc = self.env.env_table.clone();
+                    ev.index_get_hosted(Val::Table(env_rc), k.clone(), Some(self))?
+                } else {
+                    self.env.env_table.borrow().raw_get(&k)
+                };
                 if matches!(v, Val::Nil) {
                     if let Val::Str(ref bs) = k {
                         if self.recent_nil_lookups.len() >= 12 {
@@ -2564,11 +2743,17 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::SetGlobal { key, val } => {
                 let k = self.eval_tmpl_val(ev, rt, pc, key)?;
                 let v = self.eval_tmpl_val(ev, rt, pc, val)?;
-                self.env
-                    .env_table
-                    .borrow_mut()
-                    .raw_set(k, v)
-                    .map_err(EvalError::Runtime)
+                let has_mt = self.env.env_table.borrow().metatable.is_some();
+                if has_mt {
+                    let env_rc = self.env.env_table.clone();
+                    ev.index_set_hosted(Val::Table(env_rc), k, v, Some(self))
+                } else {
+                    self.env
+                        .env_table
+                        .borrow_mut()
+                        .raw_set(k, v)
+                        .map_err(EvalError::Runtime)
+                }
             }
             TmplOp::GetTable { dst, tbl, key } => {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
@@ -2599,6 +2784,13 @@ impl<'a> BootstrapVm<'a> {
                 let t = self.eval_tmpl_val(ev, rt, pc, tbl)?;
                 let k = self.eval_tmpl_val(ev, rt, pc, key)?;
                 let v = self.eval_tmpl_val(ev, rt, pc, val)?;
+                let is_int_col_wipe = matches!(
+                    &t,
+                    Val::Table(tbl_rc) if self.int_col_table_ids.contains(&tbl_rc.borrow().id)
+                );
+                if is_int_col_wipe {
+                    self.record_self_wipe_write()?;
+                }
                 ev.index_set_hosted(t, k, v, Some(self))
             }
             TmplOp::NewTable { dst } => {
@@ -2665,7 +2857,7 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::UnOp { dst, op, val } => {
                 let d = self.eval_tmpl_i64(ev, rt, pc, dst).unwrap_or(0);
                 let v = self.eval_tmpl_val(ev, rt, pc, val)?;
-                let res = self.eval_ir_unop(*op, v)?;
+                let res = self.eval_ir_unop(ev, *op, v)?;
                 self.top_frame()?
                     .regs
                     .borrow_mut()
@@ -2920,25 +3112,46 @@ impl<'a> BootstrapVm<'a> {
                     (s, l, st)
                 };
                 self.top_frame_mut()?.for_stack.push(ForFrameState::Num {
-                    idx: s - st,
+                    idx: s,
                     limit: l,
                     step: st,
+                    first: true,
                 });
                 Ok(())
             }
             TmplOp::ForGenPrep { base_reg, .. } => {
                 let b = self.eval_tmpl_i64(ev, rt, pc, base_reg).unwrap_or(0);
-                let (iter, state, ctrl) = {
+                let (a, st, ct) = {
                     let regs = self.top_frame()?.regs.borrow();
-                    let a = regs.raw_get_int(b);
-                    let st = regs.raw_get_int(b + 1);
-                    let ct = regs.raw_get_int(b + 2);
-                    // Luau generalized iteration: `for k, v in tbl do` -> `(next, tbl, nil)`!
-                    if matches!(a, Val::Table(_)) && matches!(st, Val::Nil) {
-                        (Val::Builtin(BuiltinId::Next), a, Val::Nil)
+                    (
+                        regs.raw_get_int(b),
+                        regs.raw_get_int(b + 1),
+                        regs.raw_get_int(b + 2),
+                    )
+                };
+                // Luau generalized iteration: `for k, v in tbl do` -> `__iter(tbl)` if present, else `(next, tbl, nil)`.
+                let (iter, state, ctrl) = if matches!(st, Val::Nil) {
+                    if let Val::Table(ref t) = a {
+                        let iter_mm = t
+                            .borrow()
+                            .metatable
+                            .as_ref()
+                            .map(|mt| mt.borrow().raw_get_str(b"__iter"))
+                            .filter(|v| !matches!(v, Val::Nil));
+                        if let Some(mm) = iter_mm {
+                            let res = self.call_value_sync(ev, mm, vec![a])?;
+                            let it = res.first().cloned().unwrap_or(Val::Nil);
+                            let s0 = res.get(1).cloned().unwrap_or(Val::Nil);
+                            let c0 = res.get(2).cloned().unwrap_or(Val::Nil);
+                            (it, s0, c0)
+                        } else {
+                            (Val::Builtin(BuiltinId::Next), a, Val::Nil)
+                        }
                     } else {
                         (a, st, ct)
                     }
+                } else {
+                    (a, st, ct)
                 };
                 self.top_frame_mut()?
                     .for_stack
@@ -2955,6 +3168,30 @@ impl<'a> BootstrapVm<'a> {
                 let mut regs = self.top_frame()?.regs.borrow_mut();
                 for r in s..=e {
                     let _ = regs.raw_set(Val::Num(r as f64), Val::Nil);
+                }
+                Ok(())
+            }
+            TmplOp::UnpackToRegs {
+                src_reg,
+                start_idx,
+                end_idx,
+                dst_base,
+            } => {
+                let sr = self.eval_tmpl_i64(ev, rt, pc, src_reg).unwrap_or(0);
+                let s = self.eval_tmpl_i64(ev, rt, pc, start_idx).unwrap_or(1);
+                let e = self.eval_tmpl_i64(ev, rt, pc, end_idx).unwrap_or(0);
+                let dst = self.eval_tmpl_i64(ev, rt, pc, dst_base).unwrap_or(0);
+                let src_val = self.top_frame()?.regs.borrow().raw_get_int(sr);
+                let vals: Vec<Val> = if let Val::Table(tbl) = src_val {
+                    let tb = tbl.borrow();
+                    (s..=e).map(|i| tb.raw_get_int(i)).collect()
+                } else {
+                    (s..=e).map(|_| Val::Nil).collect()
+                };
+                let mut regs = self.top_frame()?.regs.borrow_mut();
+                for (off, v) in vals.into_iter().enumerate() {
+                    regs.raw_set(Val::Num((dst + off as i64) as f64), v)
+                        .map_err(EvalError::Runtime)?;
                 }
                 Ok(())
             }
@@ -3404,8 +3641,6 @@ pub fn unpack_user_chunk_with_opts<'a>(
 
 /// Same as `unpack_user_chunk_with_opts`, additionally returning any runtime-observed `JumpReg`
 /// targets & decryption keys on fallback so Stage-4 static CFG can continue past anti-tamper jumps.
-/// Same as `unpack_user_chunk_with_opts`, additionally returning any runtime-observed `JumpReg`
-/// targets & decryption keys on fallback so Stage-4 static CFG can continue past anti-tamper jumps.
 pub fn unpack_user_chunk_detailed<'a>(
     session: &mut Stage2Session,
     lifted_factories: &'a HashMap<String, LiftedVmFactory>,
@@ -3519,6 +3754,15 @@ pub fn unpack_user_chunk_detailed<'a>(
                             endpoint,
                             vm_steps: vm.vm_steps,
                         },
+                        FallbackHints {
+                            jump_regs: vm.observed_jump_regs,
+                            dyn_keys: vm.observed_dyn_keys,
+                        },
+                    ));
+                }
+                if let Some(detail) = msg.strip_prefix(SELF_WIPE_ERR_PREFIX) {
+                    return Err((
+                        UnpackError::TamperDetected(detail.to_string()),
                         FallbackHints {
                             jump_regs: vm.observed_jump_regs,
                             dyn_keys: vm.observed_dyn_keys,
@@ -3665,5 +3909,103 @@ fn const_to_val(c: &ConstVal) -> Val {
         ConstVal::Roblox(r) => Val::Roblox(r.clone()),
         ConstVal::Builtin(b) => Val::Builtin(*b),
         ConstVal::ProtoRef(_) | ConstVal::GlobalPath(_) | ConstVal::RawOpaque(_) => Val::Nil,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deser::deserialize_stage2;
+    use crate::luau::parse;
+    use crate::stage1::{classify_and_unpack, SampleKind};
+    use crate::vm::analyze_all_vm_factories;
+    use std::path::Path;
+
+    #[test]
+    fn test_sandbox_halt_err_classification() {
+        assert!(is_sandbox_halt_err(&EvalError::UserEntryReached(44)));
+        assert!(is_sandbox_halt_err(&EvalError::StepLimitExceeded));
+        assert!(is_sandbox_halt_err(&EvalError::Runtime(
+            "remote HTTP request blocked (POST https://example.invalid/gate)".into()
+        )));
+        assert!(!is_sandbox_halt_err(&EvalError::Runtime(
+            "remote HTTP request blocked (GET <unknown>)".into()
+        )));
+        assert!(is_sandbox_halt_err(&EvalError::Runtime(format!(
+            "{}VM bytecode wiper",
+            SELF_WIPE_ERR_PREFIX
+        ))));
+        assert!(!is_sandbox_halt_err(&EvalError::Runtime(
+            "[string \"luraph\"]:1: attempt to index nil".into()
+        )));
+        assert!(!is_sandbox_halt_err(&EvalError::StackOverflow));
+    }
+
+    #[test]
+    fn test_fallback_hints_merge_dedup() {
+        let mut a = FallbackHints::default();
+        assert!(a.is_empty());
+        a.jump_regs
+            .entry((0, 1, 10))
+            .or_default()
+            .push((42, [Some(1), Some(2)]));
+        a.dyn_keys.insert((0, 10), [Some(1), Some(2)]);
+
+        let mut b = FallbackHints::default();
+        b.jump_regs
+            .entry((0, 1, 10))
+            .or_default()
+            .push((42, [Some(1), Some(2)]));
+        b.jump_regs
+            .entry((0, 1, 10))
+            .or_default()
+            .push((99, [Some(1), Some(2)]));
+        b.dyn_keys.insert((0, 20), [Some(3), None]);
+
+        a.merge(b);
+        assert!(!a.is_empty());
+        assert_eq!(a.jump_regs.get(&(0, 1, 10)).map(Vec::len), Some(2));
+        assert_eq!(a.dyn_keys.len(), 2);
+    }
+
+    #[test]
+    fn test_pendonym_ac01_fast_self_destruct_detection() {
+        let path = Path::new("samples/luraph_v15.2/pendonym_ac01aec489bd7431.luau");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(chunk) = parse(&bytes) else {
+            panic!("failed to parse pendonym_ac01");
+        };
+        let Ok(SampleKind::Stage1Compressed {
+            stage2_source,
+            bytecode,
+            ..
+        }) = classify_and_unpack(&chunk)
+        else {
+            panic!("expected Stage1Compressed for pendonym_ac01");
+        };
+        let Ok(stage2_chunk) = parse(&stage2_source) else {
+            panic!("failed to parse Stage-2 of pendonym_ac01");
+        };
+        let Ok(mut session) = deserialize_stage2(&stage2_chunk, Some(&bytecode)) else {
+            panic!("failed to deserialize Stage-2 of pendonym_ac01");
+        };
+        let lifted = analyze_all_vm_factories(&session.vm_factories, &session.outer_roles);
+        match unpack_user_chunk_detailed(&mut session, &lifted, false) {
+            Err((UnpackError::TamperDetected(msg), hints)) => {
+                assert!(
+                    msg.contains("LUAW_DATA") || msg.contains("script_key"),
+                    "expected key-gate diagnostic, got: {}",
+                    msg
+                );
+                assert!(
+                    !hints.is_empty(),
+                    "expected FallbackHints preserved on self-destruct halt"
+                );
+            }
+            Err((other, _)) => panic!("expected TamperDetected, got: {}", other),
+            Ok(_) => panic!("unexpected Chunk-2 unpack without external LUAW_DATA key"),
+        }
     }
 }

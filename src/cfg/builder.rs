@@ -203,13 +203,30 @@ fn build_module_cfg_inner<'a>(
     let mut proto_summaries: HashMap<ProtoId, ProtoReturnSummary> = HashMap::new();
     let mut proto_called_children: HashMap<ProtoId, HashSet<ProtoId>> = HashMap::new();
     let mut func_idx_by_pid: HashMap<ProtoId, usize> = HashMap::new();
-    // Upvalue constant & ProtoRef tracking for read-only captured keys/helpers:
-    let mut proto_upval_obs: HashMap<(ProtoId, u32), Option<UpvalKnown>> = HashMap::new();
-    let mut proto_upval_mutated: HashSet<(ProtoId, u32)> = HashSet::new();
-    let mut proto_parent_uv_links: Vec<(ProtoId, ProtoId, u32, u32)> = Vec::new(); // (parent, child, child_s1, parent_u1)
+    // Upvalue constant & ProtoRef tracking for read-only captured keys/helpers (stored per-parent
+    // so Pass-2+ re-lifts cleanly overwrite stale Pass-1 `None` observations!):
+    // Tuple: `(child_pid, slot_1based, safe_val, open_cell_id: Option<(reg, cell_id)>)`
+    let mut proto_upval_obs_by_parent: HashMap<
+        ProtoId,
+        Vec<(ProtoId, u32, Option<UpvalKnown>, Option<(u32, u32)>)>,
+    > = HashMap::new();
+    let mut proto_upval_mutated_by_proto: HashMap<ProtoId, HashSet<u32>> = HashMap::new();
+    let mut proto_parent_uv_links_by_parent: HashMap<ProtoId, Vec<(ProtoId, u32, u32)>> =
+        HashMap::new(); // parent -> [(child, child_s1, parent_u1)]
     let mut proto_upval_known: HashMap<ProtoId, HashMap<u32, UpvalKnown>> = HashMap::new();
+    // Sound inductive-invariant verification for self-only dead-branch `SetUpval`:
+    // if tentative seed `(cpid, s1)` still reaches a `SetUpval(s1)` after re-lifting, reject it!
+    let mut tentative_uv_active: HashSet<(ProtoId, u32)> = HashSet::new();
+    let mut tentative_uv_rejected: HashSet<(ProtoId, u32)> = HashSet::new();
+    // Constant call-argument tracking (stored per-caller so Pass-2+ re-lifts overwrite Pass-1 `None`s):
+    let mut proto_param_obs_by_caller: HashMap<ProtoId, Vec<(ProtoId, usize, Option<i64>)>> =
+        HashMap::new();
+    let mut proto_param_known: HashMap<ProtoId, HashMap<usize, i64>> = HashMap::new();
+    // Pristine pre-Pass-1 integer column snapshots so refinement passes never read corrupted SMC state!
+    let mut pristine_cols: HashMap<ProtoId, [Vec<i64>; 4]> = HashMap::new();
     let mut prev_relift_summaries: HashMap<ProtoId, ProtoReturnSummary> = HashMap::new();
     let mut prev_relift_upvals: HashMap<ProtoId, HashMap<u32, UpvalKnown>> = HashMap::new();
+    let mut prev_relift_params: HashMap<ProtoId, HashMap<usize, i64>> = HashMap::new();
 
     // Helper: run CFG construction for every queued VM proto using current summaries & known upvalues.
     let mut pass = 0usize;
@@ -234,6 +251,7 @@ fn build_module_cfg_inner<'a>(
                         continue;
                     };
                     let cur_uv_map = proto_upval_known.get(&pid);
+                    let cur_param_map = proto_param_known.get(&pid);
                     let mut observed_captures = CaptureObs::default();
                     let (mut func, discovered) = build_vm_proto_cfg(
                         pid,
@@ -246,7 +264,9 @@ fn build_module_cfg_inner<'a>(
                         fallback_hints,
                         &proto_summaries,
                         cur_uv_map,
+                        cur_param_map,
                         &mut observed_captures,
+                        &mut pristine_cols,
                         &mut proto_l2_args,
                         &mut decrypted_consts,
                         &mut failed_consts,
@@ -275,12 +295,14 @@ fn build_module_cfg_inner<'a>(
                             }
                         }
                     }
+                    let mut direct_mutated: HashSet<u32> = HashSet::new();
+                    let mut parent_links: Vec<(ProtoId, u32, u32)> = Vec::new();
                     for bb in &func.blocks {
                         for (_, op) in &bb.ops {
                             match op {
                                 IrOp::SetUpval { idx, .. } => {
                                     let norm = if has_zero_uv { idx + 1 } else { *idx };
-                                    proto_upval_mutated.insert((pid, norm));
+                                    direct_mutated.insert(norm);
                                 }
                                 IrOp::NewClosure {
                                     proto_id: cpid,
@@ -290,12 +312,7 @@ fn build_module_cfg_inner<'a>(
                                     for (s0, spec) in upvals.iter().enumerate() {
                                         if let UpvalCaptureSpec::ParentUpval(pu) = spec {
                                             let p_norm = if has_zero_uv { pu + 1 } else { *pu };
-                                            proto_parent_uv_links.push((
-                                                pid,
-                                                *cpid,
-                                                (s0 as u32) + 1,
-                                                p_norm,
-                                            ));
+                                            parent_links.push((*cpid, (s0 as u32) + 1, p_norm));
                                         }
                                     }
                                 }
@@ -303,10 +320,26 @@ fn build_module_cfg_inner<'a>(
                             }
                         }
                     }
+                    // Verify any active tentative self-only upvalue seeds on `pid`:
+                    // if `SetUpval(s1)` is STILL reachable under the seed, reject it permanently!
+                    for &s1 in &direct_mutated {
+                        if tentative_uv_active.remove(&(pid, s1)) {
+                            tentative_uv_rejected.insert((pid, s1));
+                        }
+                    }
+                    proto_upval_mutated_by_proto.insert(pid, direct_mutated);
+                    proto_parent_uv_links_by_parent.insert(pid, parent_links);
+                    let mut parent_uv_obs: Vec<(
+                        ProtoId,
+                        u32,
+                        Option<UpvalKnown>,
+                        Option<(u32, u32)>,
+                    )> = Vec::new();
                     for (cpid, s1, known_opt, open_info) in observed_captures.immediate {
+                        let open_cell = open_info.map(|(r, _, ep)| (r, ep));
                         let safe_val = match open_info {
                             None => known_opt,
-                            Some((r, pre_writes)) => {
+                            Some((r, pre_writes, _)) => {
                                 // 1. Explicit `CloseUpvals(r)` observed: exact Luau upvalue final value.
                                 if let Some(&closed_val) =
                                     observed_captures.explicit_closed.get(&(cpid, s1))
@@ -330,28 +363,24 @@ fn build_module_cfg_inner<'a>(
                                     } else {
                                         None
                                     }
-                                } else if reg_writes.get(&r).copied().unwrap_or(0) <= 1 {
-                                    // 4. Single-write OpenReg never updated after NewClosure.
+                                } else if open_reg_never_written_after(&func, cpid, r) {
+                                    // 4. OpenReg is provably never written on any path reachable
+                                    //    after NewClosure before CloseUpvals(r).
                                     known_opt
                                 } else {
                                     None
                                 }
                             }
                         };
-                        match proto_upval_obs.get_mut(&(cpid, s1)) {
-                            None => {
-                                proto_upval_obs.insert((cpid, s1), safe_val);
-                            }
-                            Some(slot) => {
-                                if *slot != safe_val {
-                                    *slot = None;
-                                }
-                            }
-                        }
+                        parent_uv_obs.push((cpid, s1, safe_val, open_cell));
                     }
+                    proto_upval_obs_by_parent.insert(pid, parent_uv_obs);
+                    proto_param_obs_by_caller.insert(pid, observed_captures.call_args);
 
-                    let summary = extract_proto_return_summary(&func, cur_uv_map);
-                    if !summary.slots.is_empty() {
+                    let summary = extract_proto_return_summary(&func, cur_uv_map, cur_param_map);
+                    if summary.is_empty() {
+                        proto_summaries.remove(&pid);
+                    } else {
                         proto_summaries.insert(pid, summary);
                     }
                     let mut called_set = HashSet::new();
@@ -404,13 +433,24 @@ fn build_module_cfg_inner<'a>(
         }
 
         // Propagate SetUpval mutations transitively up `ParentUpval` chains and rebuild
-        // the read-only `proto_upval_known` map.
+        // the read-only `proto_upval_known` map (with sound inductive-invariant check for
+        // self-only dead-branch `SetUpval`).
+        let mut proto_upval_mutated: HashSet<(ProtoId, u32)> = HashSet::new();
+        let mut child_mutated: HashSet<(ProtoId, u32)> = HashSet::new();
+        for (&p, sset) in &proto_upval_mutated_by_proto {
+            for &s1 in sset {
+                proto_upval_mutated.insert((p, s1));
+            }
+        }
         for _ in 0..8 {
             let mut m_changed = false;
-            for &(parent, child, cs1, pu1) in &proto_parent_uv_links {
-                if proto_upval_mutated.contains(&(child, cs1)) {
-                    if proto_upval_mutated.insert((parent, pu1)) {
-                        m_changed = true;
+            for (&parent, links) in &proto_parent_uv_links_by_parent {
+                for &(child, cs1, pu1) in links {
+                    if proto_upval_mutated.contains(&(child, cs1)) {
+                        child_mutated.insert((parent, pu1));
+                        if proto_upval_mutated.insert((parent, pu1)) {
+                            m_changed = true;
+                        }
                     }
                 }
             }
@@ -418,29 +458,98 @@ fn build_module_cfg_inner<'a>(
                 break;
             }
         }
+        // Track which `(parent, reg, cell_id)` open cells are mutated by any child closure.
+        // `cell_id` uniquely identifies each open upvalue cell allocated along a path (separated
+        // across `CloseUpvals(r)` and disjoint CFG branches!).
+        let mut open_reg_mutators: HashMap<(ProtoId, u32, u32), HashSet<(ProtoId, u32)>> =
+            HashMap::new();
+        let mut merged_uv_obs: HashMap<(ProtoId, u32), Option<UpvalKnown>> = HashMap::new();
+        let mut uv_open_source: HashMap<(ProtoId, u32), Option<(ProtoId, u32, u32)>> =
+            HashMap::new();
+        for (&parent, obs_list) in &proto_upval_obs_by_parent {
+            for &(cpid, s1, val_opt, open_cell) in obs_list {
+                if let Some((r, ep)) = open_cell {
+                    if proto_upval_mutated.contains(&(cpid, s1)) {
+                        open_reg_mutators
+                            .entry((parent, r, ep))
+                            .or_default()
+                            .insert((cpid, s1));
+                    }
+                }
+                uv_open_source
+                    .entry((cpid, s1))
+                    .and_modify(|prev| {
+                        if *prev != open_cell.map(|(r, ep)| (parent, r, ep)) {
+                            *prev = None;
+                        }
+                    })
+                    .or_insert_with(|| open_cell.map(|(r, ep)| (parent, r, ep)));
+                match merged_uv_obs.get_mut(&(cpid, s1)) {
+                    None => {
+                        merged_uv_obs.insert((cpid, s1), val_opt);
+                    }
+                    Some(slot) => {
+                        if *slot != val_opt {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+        }
         proto_upval_known.clear();
-        for (&(cpid, s1), val_opt) in &proto_upval_obs {
+        for (&(cpid, s1), val_opt) in &merged_uv_obs {
             if let Some(v) = val_opt {
+                // Check that no OTHER sibling closure mutates the same shared open cell.
+                let shared_mutated_by_other = uv_open_source
+                    .get(&(cpid, s1))
+                    .and_then(|x| *x)
+                    .and_then(|pr| open_reg_mutators.get(&pr))
+                    .map_or(false, |muts| muts.iter().any(|&m| m != (cpid, s1)));
+                if shared_mutated_by_other {
+                    continue;
+                }
                 if !proto_upval_mutated.contains(&(cpid, s1)) {
+                    proto_upval_known.entry(cpid).or_default().insert(s1, *v);
+                } else if !tentative_uv_rejected.contains(&(cpid, s1))
+                    && !child_mutated.contains(&(cpid, s1))
+                {
+                    tentative_uv_active.insert((cpid, s1));
                     proto_upval_known.entry(cpid).or_default().insert(s1, *v);
                 }
             }
         }
+        let mut merged_param_obs: HashMap<(ProtoId, usize), Option<i64>> = HashMap::new();
+        for obs_list in proto_param_obs_by_caller.values() {
+            for &(cpid, aidx, val_opt) in obs_list {
+                match merged_param_obs.get_mut(&(cpid, aidx)) {
+                    None => {
+                        merged_param_obs.insert((cpid, aidx), val_opt);
+                    }
+                    Some(slot) => {
+                        if *slot != val_opt {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+        }
+        proto_param_known.clear();
+        for (&(cpid, aidx), val_opt) in &merged_param_obs {
+            if let Some(v) = val_opt {
+                proto_param_known.entry(cpid).or_default().insert(aidx, *v);
+            }
+        }
 
-        // Interprocedural key-weaving & upvalue-key refinement pass (at most 4 passes):
-        // re-lift any proto whose child gained a new return summary OR whose own read-only
-        // captured upvalues gained new constants/proto-refs!
+        // Interprocedural key-weaving, upvalue-key & constant-arg refinement pass (at most 6 passes):
         pass += 1;
-        if pass > 4 {
+        if pass > 6 {
             break;
         }
         let mut to_relift_set: HashSet<ProtoId> = HashSet::new();
         for (&caller_pid, children) in &proto_called_children {
-            let child_summary_changed = children.iter().any(|c| {
-                proto_summaries
-                    .get(c)
-                    .map_or(false, |cur| prev_relift_summaries.get(c) != Some(cur))
-            });
+            let child_summary_changed = children
+                .iter()
+                .any(|c| proto_summaries.get(c) != prev_relift_summaries.get(c));
             if child_summary_changed {
                 to_relift_set.insert(caller_pid);
             }
@@ -451,14 +560,41 @@ fn build_module_cfg_inner<'a>(
                 to_relift_set.insert(cpid);
             }
         }
+        for &cpid in prev_relift_upvals.keys() {
+            if !proto_upval_known.contains_key(&cpid) && func_idx_by_pid.contains_key(&cpid) {
+                to_relift_set.insert(cpid);
+            }
+        }
+        for (&cpid, pm_map) in &proto_param_known {
+            if prev_relift_params.get(&cpid) != Some(pm_map) && func_idx_by_pid.contains_key(&cpid)
+            {
+                to_relift_set.insert(cpid);
+            }
+        }
+        for &cpid in prev_relift_params.keys() {
+            if !proto_param_known.contains_key(&cpid) && func_idx_by_pid.contains_key(&cpid) {
+                to_relift_set.insert(cpid);
+            }
+        }
         if to_relift_set.is_empty() {
             break;
         }
         prev_relift_summaries = proto_summaries.clone();
         prev_relift_upvals = proto_upval_known.clone();
+        prev_relift_params = proto_param_known.clone();
         failed_consts.clear();
-        let mut to_relift: Vec<ProtoId> = to_relift_set.into_iter().collect();
-        to_relift.sort_unstable();
+        // Order callees/children BEFORE callers/parents so re-lifted children refresh their
+        // `proto_summaries` (and verify tentative `SetUpval` seeds) before parents consume them.
+        let mut to_relift: Vec<ProtoId> = to_relift_set.iter().copied().collect();
+        to_relift.sort_unstable_by(|a, b| {
+            let a_calls_other = proto_called_children
+                .get(a)
+                .map_or(false, |cs| cs.iter().any(|c| c != a && to_relift_set.contains(c)));
+            let b_calls_other = proto_called_children
+                .get(b)
+                .map_or(false, |cs| cs.iter().any(|c| c != b && to_relift_set.contains(c)));
+            a_calls_other.cmp(&b_calls_other).then_with(|| b.cmp(a))
+        });
         for pid in to_relift {
             worklist.push_back(pid);
         }
@@ -562,25 +698,68 @@ impl KeyRetExpr {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ProtoReturnSummary {
-    slots: HashMap<usize, KeyRetExpr>,
+    /// Per-slot list of return expressions across all `Return` paths.
+    /// A call site resolves `slot` to `v` iff EVERY expression in the list evaluates to `Some(v)`.
+    slots: HashMap<usize, Vec<KeyRetExpr>>,
+    /// Per-1-based-upval-slot list of side-effect `SetUpval` expressions executed on EVERY return path.
+    upval_writes: HashMap<u32, Vec<KeyRetExpr>>,
+    /// All 1-based upval slots written by any `SetUpval` in this proto (so callers invalidate mutated open cells).
+    mutated_upvals: HashSet<u32>,
+}
+
+impl ProtoReturnSummary {
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.upval_writes.is_empty() && self.mutated_upvals.is_empty()
+    }
+
+    fn eval_exprs(exprs: &[KeyRetExpr], args: &[Option<i64>]) -> Option<i64> {
+        if exprs.is_empty() {
+            return None;
+        }
+        let mut common: Option<i64> = None;
+        for expr in exprs {
+            let v = expr.eval(args)?;
+            match common {
+                None => common = Some(v),
+                Some(prev) if prev != v => return None,
+                Some(_) => {}
+            }
+        }
+        common
+    }
+
+    fn eval_slot(&self, slot: usize, args: &[Option<i64>]) -> Option<i64> {
+        Self::eval_exprs(self.slots.get(&slot)?, args)
+    }
+
+    fn eval_upval_write(&self, slot1: u32, args: &[Option<i64>]) -> Option<i64> {
+        Self::eval_exprs(self.upval_writes.get(&slot1)?, args)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UpvalKnown {
     Int(i64),
     Proto(ProtoId),
+    Fn(KnownFn),
 }
 
 #[derive(Default)]
 struct CaptureObs {
-    /// Immediate captures at NewClosure: `(child_pid, slot_1based, known_now, open_reg_and_pre_writes)`
-    immediate: Vec<(ProtoId, u32, Option<UpvalKnown>, Option<(u32, usize)>)>,
+    /// Immediate captures at NewClosure: `(child_pid, slot_1based, known_now, open_reg_pre_writes_and_cell_id)`
+    immediate: Vec<(ProtoId, u32, Option<UpvalKnown>, Option<(u32, usize, u32)>)>,
+    /// Monotonic counter allocating a unique ID per live open upvalue cell `(reg -> cell_id)`
+    next_open_cell_id: u32,
     /// Values observed at explicit `CloseUpvals(r)` for open-captured upvalues
     explicit_closed: HashMap<(ProtoId, u32), Option<UpvalKnown>>,
     /// Values observed at `Return` / `TailCall` for still-open captured upvalues
     return_closed: HashMap<(ProtoId, u32), Option<UpvalKnown>>,
     /// Post-NewClosure writes to captured `OpenReg(r)`: `(reg, write_count, last_known)`
     post_writes: HashMap<(ProtoId, u32), (u32, usize, Option<UpvalKnown>)>,
+    /// Observed constant call arguments: `(callee_pid, arg_idx, val_opt)`
+    call_args: Vec<(ProtoId, usize, Option<i64>)>,
+    /// Set whenever `SetKey` clears a key to `None` due to an unknown register value
+    had_unknown_setkey: bool,
 }
 
 impl CaptureObs {
@@ -611,7 +790,34 @@ impl CaptureObs {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RegType {
+    Str,
+    Table,
+    Func,
+    Bool,
+    Int,
+    F32,
+    UnitFloat,
+    Obj,
+    VecF32,
+    UnitVec,
+}
+
+impl RegType {
+    fn luau_type_tag(self) -> u8 {
+        match self {
+            RegType::Str => 1,
+            RegType::Table => 2,
+            RegType::Func => 3,
+            RegType::Bool => 4,
+            RegType::Int | RegType::F32 | RegType::UnitFloat => 5,
+            RegType::Obj | RegType::VecF32 | RegType::UnitVec => 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum KnownFn {
     Utf8Lib,
     StringLib,
@@ -630,6 +836,12 @@ enum KnownFn {
     Path2DCPNew,
     Path2DSetCP,
     Path2DGetLen,
+    RandomNextInt,
+    RandomNextNum,
+    VecF32Ret,
+    UnitVecRet,
+    TypeFn,
+    TostringFn,
 }
 
 #[derive(Clone)]
@@ -666,6 +878,8 @@ struct RegState {
     negated: HashMap<u32, u32>,
     strs: HashMap<u32, Vec<u8>>,
     known_fn: HashMap<u32, KnownFn>,
+    known_builtin: HashMap<u32, BuiltinId>,
+    val_type: HashMap<u32, RegType>,
     proto_ref: HashMap<u32, ProtoId>,
     table_id: HashMap<u32, u32>,
     table_store: HashMap<u32, HashMap<i64, TableElem>>,
@@ -673,10 +887,20 @@ struct RegState {
     table_lens: HashMap<u32, usize>,
     obj_id: HashMap<u32, u32>,
     obj_store: HashMap<u32, RegObj>,
+    /// Registers known to hold a non-NaN value (safe for `r == r -> true` folding)
+    non_nan: HashSet<u32>,
+    /// Boolean result registers representing `(src_reg == const_val)` (`is_eq=true`) or `~=` (`is_eq=false`)
+    cmp_eq_const: HashMap<u32, (u32, ConstVal, bool)>,
+    /// Open upvalue captures owned by closures in registers: `closure_reg -> [(uv_slot_1based, open_reg)]`
+    closure_open_upvals: HashMap<u32, Vec<(u32, u32)>>,
     /// Registers currently open-captured by child closures along this path: `reg -> [(child_pid, s1)]`
     captured_open: HashMap<u32, Vec<(ProtoId, u32)>>,
+    /// Active open upvalue cell ID per currently open-captured register along this path
+    active_open_cell: HashMap<u32, u32>,
     /// Count of writes to each register observed along this path (for post-capture finalization checks)
     write_counts: HashMap<u32, usize>,
+    /// True once the function's entry parameter `VarargLoad` has seeded `cur_param_consts`
+    entry_params_seeded: bool,
     next_tid: u32,
 }
 
@@ -687,13 +911,19 @@ impl RegState {
         self.truthy.remove(&r);
         self.strs.remove(&r);
         self.known_fn.remove(&r);
+        self.known_builtin.remove(&r);
+        self.val_type.remove(&r);
         self.proto_ref.remove(&r);
         self.table_id.remove(&r);
         self.obj_id.remove(&r);
         self.alias.remove(&r);
         self.negated.remove(&r);
+        self.non_nan.remove(&r);
+        self.cmp_eq_const.remove(&r);
+        self.closure_open_upvals.remove(&r);
         self.alias.retain(|_, v| *v != r);
         self.negated.retain(|_, v| *v != r);
+        self.cmp_eq_const.retain(|_, (src, _, _)| *src != r);
     }
 
     fn alloc_table(&mut self, r: u32) -> u32 {
@@ -704,8 +934,9 @@ impl RegState {
             self.table_id.insert(r, tid);
             self.table_store.insert(tid, HashMap::new());
             self.table_lens.insert(tid, 0);
-            self.truthy.insert(r, true);
         }
+        self.truthy.insert(r, true);
+        self.val_type.insert(r, RegType::Table);
         tid
     }
 
@@ -716,8 +947,9 @@ impl RegState {
         if self.obj_store.len() < 128 {
             self.obj_id.insert(r, oid);
             self.obj_store.insert(oid, obj);
-            self.truthy.insert(r, true);
         }
+        self.truthy.insert(r, true);
+        self.val_type.insert(r, RegType::Obj);
         oid
     }
 
@@ -726,6 +958,7 @@ impl RegState {
         self.consts.insert(r, v);
         self.floats.insert(r, v as f64);
         self.truthy.insert(r, true); // numbers are always truthy in Luau
+        self.val_type.insert(r, RegType::Int);
     }
 
     fn set_float(&mut self, r: u32, f: f64) {
@@ -734,6 +967,7 @@ impl RegState {
             self.floats.insert(r, f);
             if f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
                 self.consts.insert(r, f as i64);
+                self.val_type.insert(r, RegType::Int);
             }
         }
         self.truthy.insert(r, true);
@@ -745,12 +979,23 @@ impl RegState {
             self.strs.insert(r, bs);
         }
         self.truthy.insert(r, true);
+        self.val_type.insert(r, RegType::Str);
     }
 
     fn set_fn(&mut self, r: u32, f: KnownFn) {
         self.invalidate(r);
         self.known_fn.insert(r, f);
         self.truthy.insert(r, true);
+        let ty = match f {
+            KnownFn::Utf8Lib
+            | KnownFn::StringLib
+            | KnownFn::TableLib
+            | KnownFn::InstanceLib
+            | KnownFn::UDim2Lib
+            | KnownFn::Path2DCPLib => RegType::Table,
+            _ => RegType::Func,
+        };
+        self.val_type.insert(r, ty);
     }
 
     fn set_truthy(&mut self, r: u32, b: bool) {
@@ -792,6 +1037,60 @@ impl RegState {
         for n in negs {
             self.truthy.insert(n, !b);
         }
+        // Propagate constant equality refinements (e.g. `r9 = (r8 == "function"); if r9 then ...`)
+        let eq_facts: Vec<(u32, ConstVal, bool)> = {
+            let mut v = Vec::new();
+            if let Some(f) = self.cmp_eq_const.get(&r) {
+                if f.2 == b {
+                    v.push(f.clone());
+                }
+            }
+            for (&k, &v_reg) in &self.alias {
+                let other = if k == r {
+                    Some(v_reg)
+                } else if v_reg == r {
+                    Some(k)
+                } else {
+                    None
+                };
+                if let Some(o) = other {
+                    if let Some(f) = self.cmp_eq_const.get(&o) {
+                        if f.2 == b {
+                            v.push(f.clone());
+                        }
+                    }
+                }
+            }
+            for (&k, &v_reg) in &self.negated {
+                let other = if k == r {
+                    Some(v_reg)
+                } else if v_reg == r {
+                    Some(k)
+                } else {
+                    None
+                };
+                if let Some(o) = other {
+                    if let Some(f) = self.cmp_eq_const.get(&o) {
+                        if f.2 == !b {
+                            v.push(f.clone());
+                        }
+                    }
+                }
+            }
+            v
+        };
+        for (src_r, c, _) in eq_facts {
+            self.refine_const_val(src_r, &c);
+        }
+    }
+
+    fn refine_const_val(&mut self, r: u32, c: &ConstVal) {
+        match c {
+            ConstVal::Num(n) => self.set_float(r, *n),
+            ConstVal::Str(bs) => self.set_str(r, bs.clone()),
+            ConstVal::Bool(bv) => self.set_truthy(r, *bv),
+            _ => {}
+        }
     }
 }
 
@@ -817,7 +1116,9 @@ fn build_vm_proto_cfg<'b>(
     fallback_hints: Option<&FallbackHints>,
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+    cur_param_consts: Option<&HashMap<usize, i64>>,
     observed_captures: &mut CaptureObs,
+    pristine_cols: &mut HashMap<ProtoId, [Vec<i64>; 4]>,
     proto_l2_args: &mut HashMap<ProtoId, Vec<Val>>,
     decrypted_consts: &mut HashSet<(u64, i64)>,
     failed_consts: &mut HashSet<(u64, usize)>,
@@ -827,7 +1128,8 @@ fn build_vm_proto_cfg<'b>(
     let roles = &factory.roles;
 
     // 1. Extract the 4 integer columns (plus live LuaTable handles so SMC syncs back for `Q[-1][pc]`!),
-    //    and the 4 lazy constant column tables.
+    //    and the 4 lazy constant column tables. Snapshot pristine pre-Pass-1 columns once per proto
+    //    so refinement passes never re-read stale/corrupted SMC mutations from an earlier pass!
     let mut cols: [Vec<i64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut int_col_tables: [Option<Rc<RefCell<LuaTable>>>; 4] = [None, None, None, None];
     for c in 0..4 {
@@ -840,6 +1142,11 @@ fn build_vm_proto_cfg<'b>(
             }
         }
     }
+    let is_relift = pristine_cols.contains_key(&proto_id);
+    let pristine = pristine_cols
+        .entry(proto_id)
+        .or_insert_with(|| cols.clone())
+        .clone();
     let mut const_cols: [Option<Rc<RefCell<LuaTable>>>; 4] = [None, None, None, None];
     for c in 0..4 {
         if let Some(aidx) = roles.const_col_arg_idx[c] {
@@ -918,33 +1225,58 @@ fn build_vm_proto_cfg<'b>(
             }
         }
     }
-
-    // 5. Phase A: Key-aware multi-dispatcher worklist decode & static SMC execution
+    // 5. Phase A: Key-aware multi-dispatcher worklist decode & static SMC execution.
+    //    Iterates a bounded local fixed point (up to 5 passes) ONLY when a proto has `For*Step`
+    //    loops and unresolved keys/unlifted ops, preserving loop-invariant (and inductively
+    //    constant) registers across sequentially unlocked `ForNumStep`/`ForGenStep` loops.
+    let mut for_loop_written: HashMap<(u32, usize), (HashSet<u32>, bool)> = HashMap::new();
+    let mut prev_decoded_for: HashMap<(u32, usize), DecodedSite> = HashMap::new();
     let mut decoded: HashMap<(u32, usize), DecodedSite> = HashMap::new();
-    let mut visited_states: HashSet<(u32, usize, [Option<u32>; 2])> = HashSet::new();
-    let mut indirect_targets: HashMap<(u32, usize), Vec<(i64, u32, usize)>> = HashMap::new();
-    let mut visit_counts: HashMap<(u32, usize), usize> = HashMap::new();
-    let mut xorshift_done: HashSet<usize> = HashSet::new();
     let mut jump_targets: BTreeSet<(u32, usize)> = BTreeSet::new();
     let mut discovered_protos: Vec<ProtoId> = Vec::new();
-    let mut next_temp_reg: u32 = 100_000;
     let mut actual_entry: (u32, usize) = (init_disp, entry_pc);
-    let mut entry_locked = false;
 
-    let mut queue: VecDeque<WorkItem> = VecDeque::new();
-    jump_targets.insert((init_disp, entry_pc));
-    queue.push_back(WorkItem {
-        disp_id: init_disp,
-        pc: entry_pc,
-        keys: init_keys,
-        state: RegState::default(),
-        pred: None,
-        forward_depth: 0,
-    });
+    for local_pass in 0..5 {
+        if is_relift || local_pass > 0 {
+            cols = pristine.clone();
+            let max_len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+            if max_len > 1 {
+                sync_int_cols_to_tables(&cols, &int_col_tables, 1, max_len);
+            }
+        }
+        if local_pass > 0 {
+            *observed_captures = CaptureObs::default();
+        }
+        decoded.clear();
+        jump_targets.clear();
+        discovered_protos.clear();
+        actual_entry = (init_disp, entry_pc);
 
-    let mut total_steps = 0usize;
+        let mut visited_states: HashSet<(u32, usize, [Option<u32>; 2])> = HashSet::new();
+        let mut indirect_targets: HashMap<(u32, usize), Vec<(i64, u32, usize)>> = HashMap::new();
+        let mut visit_counts: HashMap<(u32, usize), usize> = HashMap::new();
+        let mut xorshift_done: HashSet<usize> = HashSet::new();
+        let mut xorshift_ranges: Vec<(usize, usize, usize, i32)> = Vec::new();
+        let mut xorshift_orig: HashMap<(usize, usize), [Vec<i64>; 4]> = HashMap::new();
+        let mut next_temp_reg: u32 = 100_000;
+        let mut entry_locked = false;
+        let mut had_for_step = false;
+        let mut had_missing_key = false;
 
-    while let Some(mut item) = queue.pop_front() {
+        let mut queue: VecDeque<WorkItem> = VecDeque::new();
+        jump_targets.insert((init_disp, entry_pc));
+        queue.push_back(WorkItem {
+            disp_id: init_disp,
+            pc: entry_pc,
+            keys: init_keys,
+            state: RegState::default(),
+            pred: None,
+            forward_depth: 0,
+        });
+
+        let mut total_steps = 0usize;
+
+        while let Some(mut item) = queue.pop_front() {
         // Straight-line run along fallthrough edges for optimal SMC ordering & constant propagation
         loop {
             total_steps += 1;
@@ -1028,6 +1360,7 @@ fn build_vm_proto_cfg<'b>(
                             continue;
                         }
                         Err(e) => {
+                            had_missing_key = true;
                             stats.smc_errors.push(format!(
                                 "proto#{} disp={} pc={}: {}",
                                 proto_id, disp_id, pc, e
@@ -1134,54 +1467,224 @@ fn build_vm_proto_cfg<'b>(
                     nop_col,
                     nop_val,
                 } => {
-                    if xorshift_done.insert(pc) {
-                        match apply_xorshift29(
-                            &mut cols,
-                            pc,
-                            *start_col,
-                            *start_add,
-                            *len_col,
-                            *seed_source,
-                            col_shifts,
-                            *nop_col,
-                            *nop_val,
-                            item.keys,
-                        ) {
-                            Ok((s, e)) => {
-                                sync_int_cols_to_tables(&cols, &int_col_tables, s, e);
-                                sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
-                                stats.smc_xorshifts += 1;
-                                if e > s {
-                                    // Clear any stale cached consts decoded prior to Xorshift decryption
-                                    for ctbl in const_cols.iter().flatten() {
-                                        let mut tb = ctbl.borrow_mut();
-                                        let tbl_id = tb.id;
-                                        for target_pc in s..e {
-                                            failed_consts.remove(&(tbl_id, target_pc));
-                                            let _ = tb.raw_set(Val::Num(target_pc as f64), Val::Nil);
+                    if !xorshift_done.contains(&pc) {
+                        let start_raw = cols[*start_col as usize].get(pc).copied().unwrap_or(-1);
+                        let len_raw = cols[*len_col as usize].get(pc).copied().unwrap_or(-1);
+                        let max_col_len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+                        let preview_range = if start_raw >= 0 && len_raw >= 0 {
+                            let s = (start_raw + *start_add).max(0) as usize;
+                            let l = len_raw as usize;
+                            if s < max_col_len && l <= max_col_len {
+                                Some((s, s.saturating_add(l).min(max_col_len)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        // Guard against double-XORing an ALREADY-decrypted exact same range from a
+                        // dead sibling opaque-predicate branch, while STILL allowing nested inner
+                        // XorshiftBlockDecrypt on proper sub-ranges and true double-layer stacking!
+                        let exact_idx = preview_range.and_then(|(ps, pe)| {
+                            if pe <= ps {
+                                return None;
+                            }
+                            xorshift_ranges
+                                .iter()
+                                .position(|&(os, oe, op_pc, _)| op_pc != pc && os == ps && oe == pe)
+                        });
+
+                        if let Some(oidx) = exact_idx {
+                            let (os, oe, _, _) = xorshift_ranges[oidx];
+                            let cur_score = score_decrypted_slice(&cols, os, oe, factory);
+                            let mut best_choice: Option<([Vec<i64>; 4], i32)> = None;
+
+                            // Candidate A: Replace prior decryption starting from original snapshot
+                            if let Some(orig_slice) = xorshift_orig.get(&(os, oe)) {
+                                let mut cand_replace = cols.clone();
+                                for c in 0..4 {
+                                    if oe <= cand_replace[c].len() && orig_slice[c].len() == oe - os {
+                                        cand_replace[c][os..oe].copy_from_slice(&orig_slice[c]);
+                                    }
+                                }
+                                match apply_xorshift29(
+                                    &mut cand_replace,
+                                    pc,
+                                    *start_col,
+                                    *start_add,
+                                    *len_col,
+                                    *seed_source,
+                                    col_shifts,
+                                    *nop_col,
+                                    *nop_val,
+                                    item.keys,
+                                ) {
+                                    Ok((s, e)) => {
+                                        xorshift_done.insert(pc);
+                                        let sc = score_decrypted_slice(&cand_replace, s, e, factory);
+                                        if sc > cur_score {
+                                            best_choice = Some((cand_replace, sc));
                                         }
                                     }
-                                    let mut any_prev = false;
-                                    let keys_to_drop: Vec<(u32, usize)> = decoded
-                                        .keys()
-                                        .copied()
-                                        .filter(|&(_, p)| p >= s && p < e)
-                                        .collect();
-                                    for k in keys_to_drop {
-                                        decoded.remove(&k);
-                                        visit_counts.remove(&k);
-                                        any_prev = true;
-                                    }
-                                    if any_prev {
-                                        visited_states.retain(|&(_, p, _)| !(p >= s && p < e));
+                                    Err(e) => {
+                                        if e.contains("missing KeyReg") {
+                                            had_missing_key = true;
+                                        }
                                     }
                                 }
                             }
-                            Err(e) => {
-                                stats.smc_errors.push(format!(
-                                    "proto#{} disp={} pc={}: {}",
-                                    proto_id, disp_id, pc, e
-                                ));
+
+                            // Candidate B: Stack second Xorshift layer on top of current `cols`
+                            {
+                                let mut cand_stack = cols.clone();
+                                if let Ok((s, e)) = apply_xorshift29(
+                                    &mut cand_stack,
+                                    pc,
+                                    *start_col,
+                                    *start_add,
+                                    *len_col,
+                                    *seed_source,
+                                    col_shifts,
+                                    *nop_col,
+                                    *nop_val,
+                                    item.keys,
+                                ) {
+                                    xorshift_done.insert(pc);
+                                    let sc = score_decrypted_slice(&cand_stack, s, e, factory);
+                                    let best_sc = best_choice.as_ref().map(|x| x.1).unwrap_or(cur_score);
+                                    if sc > best_sc {
+                                        best_choice = Some((cand_stack, sc));
+                                    }
+                                }
+                            }
+
+                            if let Some((winner_cols, winner_sc)) = best_choice {
+                                cols = winner_cols;
+                                xorshift_ranges[oidx] = (os, oe, pc, winner_sc);
+                                sync_int_cols_to_tables(&cols, &int_col_tables, os, oe);
+                                sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
+                                stats.smc_xorshifts += 1;
+                                for ctbl in const_cols.iter().flatten() {
+                                    let mut tb = ctbl.borrow_mut();
+                                    let tbl_id = tb.id;
+                                    let is_lazy = tb.metatable.is_some()
+                                        && matches!(tb.raw_get_int(-1), Val::Table(_));
+                                    for target_pc in os..oe {
+                                        failed_consts.remove(&(tbl_id, target_pc));
+                                        if is_lazy
+                                            && !matches!(
+                                                tb.raw_get_int(target_pc as i64),
+                                                Val::Nil | Val::Closure(_) | Val::Table(_)
+                                            )
+                                        {
+                                            let _ = tb.raw_set(Val::Num(target_pc as f64), Val::Nil);
+                                        }
+                                    }
+                                }
+                                let keys_to_drop: Vec<(u32, usize)> = decoded
+                                    .keys()
+                                    .copied()
+                                    .filter(|&(_, p)| p >= os && p < oe)
+                                    .collect();
+                                if !keys_to_drop.is_empty() {
+                                    for k in keys_to_drop {
+                                        decoded.remove(&k);
+                                        visit_counts.remove(&k);
+                                    }
+                                    visited_states.retain(|&(_, p, _)| !(p >= os && p < oe));
+                                }
+                            }
+                        } else {
+                            let orig_snap: Option<[Vec<i64>; 4]> = preview_range.and_then(|(ps, pe)| {
+                                if pe > ps {
+                                    Some(std::array::from_fn(|c| {
+                                        if pe <= cols[c].len() {
+                                            cols[c][ps..pe].to_vec()
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    }))
+                                } else {
+                                    None
+                                }
+                            });
+                            match apply_xorshift29(
+                                &mut cols,
+                                pc,
+                                *start_col,
+                                *start_add,
+                                *len_col,
+                                *seed_source,
+                                col_shifts,
+                                *nop_col,
+                                *nop_val,
+                                item.keys,
+                            ) {
+                                Ok((s, e)) => {
+                                    xorshift_done.insert(pc);
+                                    sync_int_cols_to_tables(&cols, &int_col_tables, s, e);
+                                    sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
+                                    stats.smc_xorshifts += 1;
+                                    if e > s {
+                                        let sc = score_decrypted_slice(&cols, s, e, factory);
+                                        if let Some(snap) = orig_snap {
+                                            xorshift_orig.entry((s, e)).or_insert(snap);
+                                        }
+                                        xorshift_ranges.push((s, e, pc, sc));
+                                        // Clear any stale cached lazy primitives decoded prior to Xorshift
+                                        // decryption (NEVER wipe pre-populated Val::Closure / Val::Table!)
+                                        for ctbl in const_cols.iter().flatten() {
+                                            let mut tb = ctbl.borrow_mut();
+                                            let tbl_id = tb.id;
+                                            let is_lazy = tb.metatable.is_some()
+                                                && matches!(tb.raw_get_int(-1), Val::Table(_));
+                                            for target_pc in s..e {
+                                                failed_consts.remove(&(tbl_id, target_pc));
+                                                if is_lazy
+                                                    && !matches!(
+                                                        tb.raw_get_int(target_pc as i64),
+                                                        Val::Nil | Val::Closure(_) | Val::Table(_)
+                                                    )
+                                                {
+                                                    let _ = tb.raw_set(Val::Num(target_pc as f64), Val::Nil);
+                                                }
+                                            }
+                                        }
+                                        let mut any_prev = false;
+                                        let keys_to_drop: Vec<(u32, usize)> = decoded
+                                            .keys()
+                                            .copied()
+                                            .filter(|&(_, p)| p >= s && p < e)
+                                            .collect();
+                                        for k in keys_to_drop {
+                                            decoded.remove(&k);
+                                            visit_counts.remove(&k);
+                                            any_prev = true;
+                                        }
+                                        if any_prev {
+                                            visited_states.retain(|&(_, p, _)| !(p >= s && p < e));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let is_miss = e.contains("missing KeyReg");
+                                    if is_miss {
+                                        had_missing_key = true;
+                                    }
+                                    stats.smc_errors.push(format!(
+                                        "proto#{} disp={} pc={}: {}",
+                                        proto_id, disp_id, pc, e
+                                    ));
+                                    // If `pc + 1` itself sits inside the still-encrypted block, halt
+                                    // this path instead of decoding encrypted bytes as garbage ops!
+                                    if is_miss
+                                        && preview_range
+                                            .map_or(false, |(s, e)| pc + 1 >= s && pc + 1 < e)
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1430,6 +1933,7 @@ fn build_vm_proto_cfg<'b>(
                                     &mut item.keys,
                                     proto_summaries,
                                     cur_upvals,
+                                    cur_param_consts,
                                     observed_captures,
                                 );
                             }
@@ -1546,6 +2050,7 @@ fn build_vm_proto_cfg<'b>(
                                         &mut item.keys,
                                         proto_summaries,
                                         cur_upvals,
+                                        cur_param_consts,
                                         observed_captures,
                                     );
                                 }
@@ -1604,6 +2109,7 @@ fn build_vm_proto_cfg<'b>(
                             &mut item.keys,
                             proto_summaries,
                             cur_upvals,
+                            cur_param_consts,
                             observed_captures,
                         );
                     }
@@ -1801,22 +2307,56 @@ fn build_vm_proto_cfg<'b>(
                             break;
                         }
                         RawEdgeTerm::ForNumStep {
+                            var_reg,
                             body_target,
                             exit_target,
-                            ..
-                        }
-                        | RawEdgeTerm::ForGenStep {
-                            body_target,
-                            exit_target,
-                            ..
                         } => {
+                            had_for_step = true;
                             jump_targets.insert(body_target);
                             jump_targets.insert(exit_target);
+                            let next_state = if let Some((written, has_tbl_write)) =
+                                for_loop_written.get(&(disp_id, pc))
+                            {
+                                let mut s = item.state.clone();
+                                for &r in written {
+                                    if r != var_reg {
+                                        if let Some(&c) = item.state.consts.get(&r) {
+                                            if is_for_loop_inductive_const(
+                                                (disp_id, pc),
+                                                body_target,
+                                                exit_target,
+                                                r,
+                                                c,
+                                                written,
+                                                *has_tbl_write,
+                                                &item.state,
+                                                &item.keys,
+                                                &prev_decoded_for,
+                                                proto_summaries,
+                                                cur_upvals,
+                                                cur_param_consts,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    s.invalidate(r);
+                                }
+                                if *has_tbl_write {
+                                    s.table_store.clear();
+                                    s.table_str_store.clear();
+                                    s.table_lens.clear();
+                                    s.obj_store.clear();
+                                }
+                                s
+                            } else {
+                                RegState::default()
+                            };
                             queue.push_back(WorkItem {
                                 disp_id: body_target.0,
                                 pc: body_target.1,
                                 keys: item.keys,
-                                state: RegState::default(),
+                                state: next_state.clone(),
                                 pred: Some(PredEdge::ForBody(disp_id, pc)),
                                 forward_depth: 0,
                             });
@@ -1824,7 +2364,76 @@ fn build_vm_proto_cfg<'b>(
                                 disp_id: exit_target.0,
                                 pc: exit_target.1,
                                 keys: item.keys,
-                                state: RegState::default(),
+                                state: next_state,
+                                pred: Some(PredEdge::ForExit(disp_id, pc)),
+                                forward_depth: 0,
+                            });
+                            break;
+                        }
+                        RawEdgeTerm::ForGenStep {
+                            base_reg,
+                            ref var_regs,
+                            body_target,
+                            exit_target,
+                        } => {
+                            had_for_step = true;
+                            jump_targets.insert(body_target);
+                            jump_targets.insert(exit_target);
+                            let next_state = if let Some((written, has_tbl_write)) =
+                                for_loop_written.get(&(disp_id, pc))
+                            {
+                                let mut s = item.state.clone();
+                                for &r in written {
+                                    let is_ctrl = r == base_reg
+                                        || r == base_reg.saturating_add(1)
+                                        || r == base_reg.saturating_add(2)
+                                        || var_regs.contains(&r);
+                                    if !is_ctrl {
+                                        if let Some(&c) = item.state.consts.get(&r) {
+                                            if is_for_loop_inductive_const(
+                                                (disp_id, pc),
+                                                body_target,
+                                                exit_target,
+                                                r,
+                                                c,
+                                                written,
+                                                *has_tbl_write,
+                                                &item.state,
+                                                &item.keys,
+                                                &prev_decoded_for,
+                                                proto_summaries,
+                                                cur_upvals,
+                                                cur_param_consts,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    s.invalidate(r);
+                                }
+                                if *has_tbl_write {
+                                    s.table_store.clear();
+                                    s.table_str_store.clear();
+                                    s.table_lens.clear();
+                                    s.obj_store.clear();
+                                }
+                                s
+                            } else {
+                                RegState::default()
+                            };
+                            queue.push_back(WorkItem {
+                                disp_id: body_target.0,
+                                pc: body_target.1,
+                                keys: item.keys,
+                                state: next_state.clone(),
+                                pred: Some(PredEdge::ForBody(disp_id, pc)),
+                                forward_depth: 0,
+                            });
+                            queue.push_back(WorkItem {
+                                disp_id: exit_target.0,
+                                pc: exit_target.1,
+                                keys: item.keys,
+                                state: next_state,
                                 pred: Some(PredEdge::ForExit(disp_id, pc)),
                                 forward_depth: 0,
                             });
@@ -1844,17 +2453,31 @@ fn build_vm_proto_cfg<'b>(
                             }
                             break;
                         }
-                        RawEdgeTerm::Return(_)
-                        | RawEdgeTerm::TailCall { .. } => {
+                        RawEdgeTerm::Return(_) => {
                             for (&r, targets) in &item.state.captured_open {
-                                let known = item
-                                    .state
-                                    .consts
-                                    .get(&r)
-                                    .map(|&v| UpvalKnown::Int(v))
-                                    .or_else(|| {
-                                        item.state.proto_ref.get(&r).map(|&p| UpvalKnown::Proto(p))
-                                    });
+                                let known = lookup_reg_known(&item.state, r);
+                                for &(cpid, s1) in targets {
+                                    observed_captures.record_return_closed(cpid, s1, known);
+                                }
+                            }
+                            break;
+                        }
+                        RawEdgeTerm::TailCall { ref func, ref args } => {
+                            let callee_pid = match func {
+                                IrVal::Const(ConstVal::ProtoRef(p)) => Some(*p),
+                                IrVal::Reg(r) => item.state.proto_ref.get(r).copied(),
+                                _ => None,
+                            };
+                            if let Some(cpid) = callee_pid {
+                                for aidx in 0..8 {
+                                    if let Some(av) = resolve_call_arg_val(args, aidx) {
+                                        let v = resolve_i64(&av, &item.state.consts, &item.keys);
+                                        observed_captures.call_args.push((cpid, aidx, v));
+                                    }
+                                }
+                            }
+                            for (&r, targets) in &item.state.captured_open {
+                                let known = lookup_reg_known(&item.state, r);
                                 for &(cpid, s1) in targets {
                                     observed_captures.record_return_closed(cpid, s1, known);
                                 }
@@ -1868,6 +2491,23 @@ fn build_vm_proto_cfg<'b>(
                 }
             }
         }
+        }
+
+        let had_unlifted = decoded
+            .values()
+            .any(|s| s.ops.iter().any(|op| matches!(op, IrOp::Unlifted { .. })));
+        if local_pass + 1 < 5
+            && had_for_step
+            && (had_missing_key || observed_captures.had_unknown_setkey || had_unlifted)
+        {
+            let next_written = compute_for_loop_written(&decoded);
+            if !next_written.is_empty() && next_written != for_loop_written {
+                for_loop_written = next_written;
+                prev_decoded_for = decoded.clone();
+                continue;
+            }
+        }
+        break;
     }
 
     // 6. Phase B: Partition decoded instructions into BasicBlocks at jump targets
@@ -2763,6 +3403,25 @@ impl<'a, 'b> InstCtx<'a, 'b> {
                 let e = self.eval_u32(end).min(s.saturating_add(256));
                 self.out_ops.push(IrOp::ClearRegs { start: s, end: e });
             }
+            TmplOp::UnpackToRegs {
+                src_reg,
+                start_idx,
+                end_idx,
+                dst_base,
+            } => {
+                let sr = self.eval_u32(src_reg);
+                let s = self.eval_const_i64(start_idx).unwrap_or(1).max(1);
+                let e = self.eval_const_i64(end_idx).unwrap_or(0).min(s.saturating_add(63));
+                let dst = self.eval_u32(dst_base);
+                for i in s..=e {
+                    let off = (i - s) as u32;
+                    self.out_ops.push(IrOp::GetTable {
+                        dst: dst.saturating_add(off),
+                        tbl: IrVal::Reg(sr),
+                        key: IrVal::Const(ConstVal::Num(i as f64)),
+                    });
+                }
+            }
         }
     }
 
@@ -3030,35 +3689,166 @@ fn eval_path2d_length(
     h: f64,
     cps: &[((f64, f64, f64, f64), (f64, f64, f64, f64), (f64, f64, f64, f64))],
 ) -> f64 {
-    if cps.len() < 2 {
-        return 0.0;
+    let p_cps: Vec<crate::vm_exec::roblox_env::Path2DCP> = cps
+        .iter()
+        .map(|&(pos, lt, rt)| crate::vm_exec::roblox_env::Path2DCP { pos, lt, rt })
+        .collect();
+    crate::vm_exec::roblox_env::eval_path2d_bezier_length(w, h, &p_cps)
+}
+
+fn builtin_ret_type(b: BuiltinId) -> Option<RegType> {
+    match b {
+        BuiltinId::Type
+        | BuiltinId::Typeof
+        | BuiltinId::Tostring
+        | BuiltinId::BufferTostring
+        | BuiltinId::BufferReadstring
+        | BuiltinId::TableConcat
+        | BuiltinId::StringChar
+        | BuiltinId::StringSub
+        | BuiltinId::StringRep
+        | BuiltinId::StringFormat
+        | BuiltinId::StringPack
+        | BuiltinId::StringLower
+        | BuiltinId::StringUpper
+        | BuiltinId::StringReverse
+        | BuiltinId::CoroutineStatus => Some(RegType::Str),
+
+        BuiltinId::Rawequal
+        | BuiltinId::Bit32Btest
+        | BuiltinId::CoroutineIsyieldable => Some(RegType::Bool),
+
+        BuiltinId::Rawlen
+        | BuiltinId::BufferLen
+        | BuiltinId::BufferReadi8
+        | BuiltinId::BufferReadu8
+        | BuiltinId::BufferReadi16
+        | BuiltinId::BufferReadu16
+        | BuiltinId::BufferReadi32
+        | BuiltinId::BufferReadu32
+        | BuiltinId::BufferReadbits
+        | BuiltinId::Bit32Bxor
+        | BuiltinId::Bit32Band
+        | BuiltinId::Bit32Bor
+        | BuiltinId::Bit32Bnot
+        | BuiltinId::Bit32Lshift
+        | BuiltinId::Bit32Rshift
+        | BuiltinId::Bit32Arshift
+        | BuiltinId::Bit32Lrotate
+        | BuiltinId::Bit32Rrotate
+        | BuiltinId::Bit32Extract
+        | BuiltinId::Bit32Replace
+        | BuiltinId::Bit32Countlz
+        | BuiltinId::Bit32Countrz
+        | BuiltinId::Bit32Byteswap
+        | BuiltinId::StringPacksize
+        | BuiltinId::StringLen
+        | BuiltinId::MathFloor
+        | BuiltinId::MathCeil
+        | BuiltinId::MathRound
+        | BuiltinId::MathSign => Some(RegType::Int),
+
+        BuiltinId::BufferReadf32 => Some(RegType::F32),
+
+        BuiltinId::MathSin | BuiltinId::MathCos => Some(RegType::UnitFloat),
+
+        BuiltinId::TableCreate
+        | BuiltinId::TablePack
+        | BuiltinId::TableClone
+        | BuiltinId::StringSplit => Some(RegType::Table),
+
+        BuiltinId::Vector2New
+        | BuiltinId::Vector3New
+        | BuiltinId::VectorCreate => Some(RegType::VecF32),
+
+        BuiltinId::BufferCreate
+        | BuiltinId::BufferFromstring
+        | BuiltinId::CoroutineCreate
+        | BuiltinId::CoroutineRunning
+        | BuiltinId::Color3New
+        | BuiltinId::Color3FromRgb
+        | BuiltinId::Color3FromHsv
+        | BuiltinId::UDimNew
+        | BuiltinId::UDim2New
+        | BuiltinId::RectNew
+        | BuiltinId::CFrameNew => Some(RegType::Obj),
+
+        BuiltinId::CoroutineWrap => Some(RegType::Func),
+        _ => None,
     }
-    let to_px = |u: (f64, f64, f64, f64)| (u.0 * w + u.1, u.2 * h + u.3);
-    let mut total = 0.0f64;
-    for i in 0..cps.len() - 1 {
-        let p0 = to_px(cps[i].0);
-        let rt = to_px(cps[i].2);
-        let p1 = (p0.0 + rt.0, p0.1 + rt.1);
-        let p3 = to_px(cps[i + 1].0);
-        let lt = to_px(cps[i + 1].1);
-        let p2 = (p3.0 + lt.0, p3.1 + lt.1);
-        // 256-subdivision chord integration (accurate to < 1e-5 px, fast & zero-dep)
-        let n = 256;
-        let mut px = p0.0;
-        let mut py = p0.1;
-        for k in 1..=n {
-            let t = (k as f64) / (n as f64);
-            let mt = 1.0 - t;
-            let mt2 = mt * mt;
-            let t2 = t * t;
-            let x = mt2 * mt * p0.0 + 3.0 * mt2 * t * p1.0 + 3.0 * mt * t2 * p2.0 + t2 * t * p3.0;
-            let y = mt2 * mt * p0.1 + 3.0 * mt2 * t * p1.1 + 3.0 * mt * t2 * p2.1 + t2 * t * p3.1;
-            total += (x - px).hypot(y - py);
-            px = x;
-            py = y;
+}
+
+fn reg_type_cannot_equal_const(ty: RegType, c: &ConstVal) -> bool {
+    match c {
+        ConstVal::Num(n) => match ty {
+            RegType::Str
+            | RegType::Table
+            | RegType::Func
+            | RegType::Bool
+            | RegType::Obj
+            | RegType::VecF32
+            | RegType::UnitVec => true,
+            RegType::Int => n.is_finite() && n.fract() != 0.0,
+            RegType::F32 => n.is_finite() && ((*n as f32) as f64) != *n,
+            RegType::UnitFloat => n.is_finite() && n.abs() > 1.01,
+        },
+        ConstVal::Str(_) => ty != RegType::Str,
+        ConstVal::Bool(_) => ty != RegType::Bool,
+        ConstVal::Nil => true,
+        ConstVal::ProtoRef(_) | ConstVal::Builtin(_) => ty != RegType::Func,
+        _ => false,
+    }
+}
+
+fn val_reg_type(val: &IrVal, state: &RegState) -> Option<RegType> {
+    match val {
+        IrVal::Reg(r) => state.val_type.get(r).copied(),
+        IrVal::Const(ConstVal::Str(_)) => Some(RegType::Str),
+        IrVal::Const(ConstVal::Bool(_)) => Some(RegType::Bool),
+        IrVal::Const(ConstVal::ProtoRef(_)) | IrVal::Const(ConstVal::Builtin(_)) => {
+            Some(RegType::Func)
         }
+        IrVal::Const(ConstVal::Num(n)) if n.is_finite() && n.fract() == 0.0 => Some(RegType::Int),
+        IrVal::KeyReg(_) => Some(RegType::Int),
+        _ => None,
     }
-    total
+}
+
+fn vals_provably_unequal_by_type(lhs: &IrVal, rhs: &IrVal, state: &RegState) -> bool {
+    match (lhs, rhs) {
+        (IrVal::Reg(r), IrVal::Const(c)) | (IrVal::Const(c), IrVal::Reg(r)) => state
+            .val_type
+            .get(r)
+            .map_or(false, |&ty| reg_type_cannot_equal_const(ty, c)),
+        _ => match (val_reg_type(lhs, state), val_reg_type(rhs, state)) {
+            (Some(ta), Some(tb)) => ta.luau_type_tag() != tb.luau_type_tag(),
+            _ => false,
+        },
+    }
+}
+
+fn unpack_first_ret_type(fmt: &[u8]) -> Option<RegType> {
+    let mut i = 0;
+    while i < fmt.len() && matches!(fmt[i], b'<' | b'>' | b'=' | b' ' | b'!') {
+        if fmt[i] == b'!' {
+            i += 1;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if i >= fmt.len() {
+        return None;
+    }
+    match fmt[i] {
+        b'b' | b'B' | b'h' | b'H' | b'l' | b'L' | b'j' | b'J' | b'T' | b'i' | b'I' => {
+            Some(RegType::Int)
+        }
+        b'f' => Some(RegType::F32),
+        _ => None,
+    }
 }
 
 fn resolve_bytes(val: &IrVal, state: &RegState) -> Option<Vec<u8>> {
@@ -3076,6 +3866,10 @@ fn resolve_known_fn(val: &IrVal, state: &RegState) -> Option<KnownFn> {
         IrVal::Const(ConstVal::Builtin(BuiltinId::TableMove)) => Some(KnownFn::TableMove),
         IrVal::Const(ConstVal::Builtin(BuiltinId::TablePack)) => Some(KnownFn::TablePack),
         IrVal::Const(ConstVal::Builtin(BuiltinId::UDim2New)) => Some(KnownFn::UDim2New),
+        IrVal::Const(ConstVal::Builtin(BuiltinId::Type | BuiltinId::Typeof)) => {
+            Some(KnownFn::TypeFn)
+        }
+        IrVal::Const(ConstVal::Builtin(BuiltinId::Tostring)) => Some(KnownFn::TostringFn),
         IrVal::Reg(r) => state.known_fn.get(r).copied(),
         _ => None,
     }
@@ -3132,24 +3926,46 @@ fn eval_lua_string_byte(bs: &[u8], i_opt: Option<i64>, j_opt: Option<i64>) -> Ve
 fn extract_proto_return_summary(
     func: &IrFunc,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+    cur_param_consts: Option<&HashMap<usize, i64>>,
 ) -> ProtoReturnSummary {
     if func.blocks.is_empty() {
         return ProtoReturnSummary::default();
     }
     let param_base = crate::opt::find_param_base(func);
+    let mut has_zero_uv = false;
+    for bb in &func.blocks {
+        for (_, op) in &bb.ops {
+            match op {
+                IrOp::GetUpval { idx: 0, .. }
+                | IrOp::SetUpval { idx: 0, .. }
+                | IrOp::GetUpvalTable { idx: 0, .. }
+                | IrOp::SetUpvalTable { idx: 0, .. } => has_zero_uv = true,
+                _ => {}
+            }
+        }
+    }
     let mut entry_sym: HashMap<u32, KeyRetExpr> = HashMap::new();
     for i in 0..func.num_params {
-        entry_sym.insert(param_base + i, KeyRetExpr::Param(i as usize));
+        let idx = i as usize;
+        if let Some(&c) = cur_param_consts.and_then(|m| m.get(&idx)) {
+            entry_sym.insert(param_base + i, KeyRetExpr::Const(c));
+        } else {
+            entry_sym.insert(param_base + i, KeyRetExpr::Param(idx));
+        }
     }
 
     let n = func.blocks.len();
     let mut in_states: Vec<Option<HashMap<u32, KeyRetExpr>>> = vec![None; n];
+    let mut in_uv_writes: Vec<Option<HashMap<u32, Option<KeyRetExpr>>>> = vec![None; n];
     in_states[func.entry] = Some(entry_sym);
+    in_uv_writes[func.entry] = Some(HashMap::new());
     let mut work: VecDeque<usize> = VecDeque::new();
     work.push_back(func.entry);
     let mut iters = 0usize;
 
     let mut return_maps: Vec<HashMap<usize, KeyRetExpr>> = Vec::new();
+    let mut return_uv_maps: Vec<HashMap<u32, Option<KeyRetExpr>>> = Vec::new();
+    let mut mutated_upvals: HashSet<u32> = HashSet::new();
     let mut has_unknown_return = false;
 
     while let Some(bid) = work.pop_front() {
@@ -3160,6 +3976,7 @@ fn extract_proto_return_summary(
         let Some(mut st) = in_states[bid].clone() else {
             continue;
         };
+        let mut uv_st = in_uv_writes[bid].clone().unwrap_or_default();
         let resolve_sym = |v: &IrVal, s: &HashMap<u32, KeyRetExpr>| -> Option<KeyRetExpr> {
             match v {
                 IrVal::Const(c) => c.as_i64().map(KeyRetExpr::Const),
@@ -3177,11 +3994,19 @@ fn extract_proto_return_summary(
                     }
                 }
                 IrOp::GetUpval { dst, idx, .. } => {
-                    if let Some(UpvalKnown::Int(v)) = cur_upvals.and_then(|m| m.get(idx)) {
+                    let norm = if has_zero_uv { idx + 1 } else { *idx };
+                    if let Some(Some(e)) = uv_st.get(&norm) {
+                        st.insert(*dst, e.clone());
+                    } else if let Some(UpvalKnown::Int(v)) = cur_upvals.and_then(|m| m.get(idx)) {
                         st.insert(*dst, KeyRetExpr::Const(*v));
                     } else {
                         st.remove(dst);
                     }
+                }
+                IrOp::SetUpval { idx, val, .. } => {
+                    let norm = if has_zero_uv { idx + 1 } else { *idx };
+                    mutated_upvals.insert(norm);
+                    uv_st.insert(norm, resolve_sym(val, &st));
                 }
                 IrOp::BinOp { dst, op, lhs, rhs } if !op.is_cmp() => {
                     if let (Some(l), Some(r)) = (resolve_sym(lhs, &st), resolve_sym(rhs, &st)) {
@@ -3222,6 +4047,15 @@ fn extract_proto_return_summary(
                     st.remove(dst);
                 }
                 IrOp::VarargLoad { .. } => {}
+                IrOp::Call { .. } | IrOp::MethodCall { .. } => {
+                    // Soundness: an arbitrary call could mutate previously written upvalues.
+                    for v in uv_st.values_mut() {
+                        *v = None;
+                    }
+                    for w in crate::opt::op_written_regs(op) {
+                        st.remove(&w);
+                    }
+                }
                 other => {
                     for w in crate::opt::op_written_regs(other) {
                         st.remove(&w);
@@ -3241,6 +4075,7 @@ fn extract_proto_return_summary(
                     }
                 }
                 return_maps.push(rmap);
+                return_uv_maps.push(uv_st.clone());
             }
             Terminator::Return(ReturnVals::Range { base, end }) if base <= end => {
                 let mut rmap = HashMap::new();
@@ -3251,6 +4086,11 @@ fn extract_proto_return_summary(
                     }
                 }
                 return_maps.push(rmap);
+                return_uv_maps.push(uv_st.clone());
+            }
+            Terminator::Return(ReturnVals::Empty) => {
+                return_maps.push(HashMap::new());
+                return_uv_maps.push(uv_st.clone());
             }
             Terminator::Return(_) | Terminator::TailCall { .. } => {
                 has_unknown_return = true;
@@ -3263,30 +4103,514 @@ fn extract_proto_return_summary(
             if s >= n {
                 continue;
             }
+            let mut changed = false;
             match &mut in_states[s] {
                 None => {
                     in_states[s] = Some(st.clone());
-                    work.push_back(s);
+                    changed = true;
                 }
                 Some(existing) => {
                     let old_len = existing.len();
                     existing.retain(|k, v| st.get(k) == Some(v));
                     if existing.len() != old_len {
-                        work.push_back(s);
+                        changed = true;
                     }
                 }
+            }
+            match &mut in_uv_writes[s] {
+                None => {
+                    in_uv_writes[s] = Some(uv_st.clone());
+                    changed = true;
+                }
+                Some(existing) => {
+                    for (&k, v) in &uv_st {
+                        match existing.get_mut(&k) {
+                            None => {
+                                // Written on only one incoming path -> unknown at merge
+                                existing.insert(k, None);
+                                changed = true;
+                            }
+                            Some(ev) => {
+                                if ev != v && ev.is_some() {
+                                    *ev = None;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    let keys_only_in_ex: Vec<u32> = existing
+                        .iter()
+                        .filter(|&(k, ev)| ev.is_some() && !uv_st.contains_key(k))
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in keys_only_in_ex {
+                        existing.insert(k, None);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                work.push_back(s);
             }
         }
     }
 
     if has_unknown_return || return_maps.is_empty() {
-        return ProtoReturnSummary::default();
+        return ProtoReturnSummary {
+            slots: HashMap::new(),
+            upval_writes: HashMap::new(),
+            mutated_upvals,
+        };
     }
-    let mut agreed = return_maps[0].clone();
-    for rm in &return_maps[1..] {
-        agreed.retain(|slot, expr| rm.get(slot) == Some(expr));
+    let mut slots: HashMap<usize, Vec<KeyRetExpr>> = HashMap::new();
+    for (&slot, expr0) in &return_maps[0] {
+        let mut exprs = vec![expr0.clone()];
+        let mut all_have = true;
+        for rm in &return_maps[1..] {
+            let Some(e) = rm.get(&slot) else {
+                all_have = false;
+                break;
+            };
+            if !exprs.contains(e) {
+                if exprs.len() >= 8 {
+                    all_have = false;
+                    break;
+                }
+                exprs.push(e.clone());
+            }
+        }
+        if all_have {
+            slots.insert(slot, exprs);
+        }
     }
-    ProtoReturnSummary { slots: agreed }
+    let mut upval_writes: HashMap<u32, Vec<KeyRetExpr>> = HashMap::new();
+    if let Some(first_uv) = return_uv_maps.first() {
+        for (&s1, opt_e0) in first_uv {
+            let Some(e0) = opt_e0 else {
+                continue;
+            };
+            let mut exprs = vec![e0.clone()];
+            let mut all_have = true;
+            for rm in &return_uv_maps[1..] {
+                let Some(Some(e)) = rm.get(&s1) else {
+                    all_have = false;
+                    break;
+                };
+                if !exprs.contains(e) {
+                    if exprs.len() >= 8 {
+                        all_have = false;
+                        break;
+                    }
+                    exprs.push(e.clone());
+                }
+            }
+            if all_have {
+                upval_writes.insert(s1, exprs);
+            }
+        }
+    }
+    ProtoReturnSummary {
+        slots,
+        upval_writes,
+        mutated_upvals,
+    }
+}
+
+fn lookup_reg_known(state: &RegState, r: u32) -> Option<UpvalKnown> {
+    state
+        .consts
+        .get(&r)
+        .map(|&v| UpvalKnown::Int(v))
+        .or_else(|| state.proto_ref.get(&r).map(|&p| UpvalKnown::Proto(p)))
+        .or_else(|| state.known_fn.get(&r).map(|&f| UpvalKnown::Fn(f)))
+}
+
+fn take_first_call_ret_reg(rets: &CallRets, state: &mut RegState) -> Option<u32> {
+    match rets {
+        CallRets::Single(d) => Some(*d),
+        CallRets::Multi(ds) => {
+            let (&first, rest) = ds.split_first()?;
+            for &r in rest {
+                state.invalidate(r);
+            }
+            Some(first)
+        }
+        CallRets::Range { base, count } if *count >= 1 => {
+            let c = (*count).min(256);
+            for r in base.saturating_add(1)..base.saturating_add(c) {
+                state.invalidate(r);
+            }
+            Some(*base)
+        }
+        _ => None,
+    }
+}
+
+/// Sound static reachability check: returns `true` iff every `NewClosure` of `cpid` capturing
+/// `OpenReg(r)` in `func` has NO reachable instruction writing `r` before `CloseUpvals(r)`.
+fn open_reg_never_written_after(func: &IrFunc, cpid: ProtoId, r: u32) -> bool {
+    let op_may_write = |op: &IrOp| -> bool {
+        match op {
+            IrOp::MoveDyn { .. } => true,
+            IrOp::ClearRegs { start, end } => r >= *start && r <= *end,
+            other => crate::opt::op_written_regs(other).contains(&r),
+        }
+    };
+    let term_writes = |term: &Terminator| -> bool {
+        match term {
+            Terminator::ForNumStep { var_reg, .. } => *var_reg == r,
+            Terminator::ForGenStep {
+                base_reg, var_regs, ..
+            } => {
+                r == *base_reg
+                    || r == base_reg.saturating_add(1)
+                    || r == base_reg.saturating_add(2)
+                    || var_regs.contains(&r)
+            }
+            _ => false,
+        }
+    };
+
+    let mut found_any = false;
+    for bb in &func.blocks {
+        for (op_idx, (_, op)) in bb.ops.iter().enumerate() {
+            let IrOp::NewClosure {
+                proto_id, upvals, ..
+            } = op
+            else {
+                continue;
+            };
+            if *proto_id != cpid
+                || !upvals
+                    .iter()
+                    .any(|u| matches!(u, UpvalCaptureSpec::OpenReg(ur) if *ur == r))
+            {
+                continue;
+            }
+            found_any = true;
+            let mut closed_here = false;
+            for (_, post_op) in &bb.ops[op_idx + 1..] {
+                if let IrOp::CloseUpvals { regs } = post_op {
+                    if regs.contains(&r) {
+                        closed_here = true;
+                        break;
+                    }
+                }
+                if op_may_write(post_op) {
+                    return false;
+                }
+            }
+            if closed_here {
+                continue;
+            }
+            if term_writes(&bb.term) {
+                return false;
+            }
+            let mut visited: HashSet<usize> = HashSet::new();
+            let mut work: VecDeque<usize> = VecDeque::new();
+            for s in bb.term.successors() {
+                if s < func.blocks.len() && visited.insert(s) {
+                    work.push_back(s);
+                }
+            }
+            while let Some(sb) = work.pop_front() {
+                let sblk = &func.blocks[sb];
+                let mut closed = false;
+                for (_, sop) in &sblk.ops {
+                    if let IrOp::CloseUpvals { regs } = sop {
+                        if regs.contains(&r) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if op_may_write(sop) {
+                        return false;
+                    }
+                }
+                if closed {
+                    continue;
+                }
+                if term_writes(&sblk.term) {
+                    return false;
+                }
+                for ns in sblk.term.successors() {
+                    if ns < func.blocks.len() && visited.insert(ns) {
+                        work.push_back(ns);
+                    }
+                }
+            }
+        }
+    }
+    found_any
+}
+
+fn score_decrypted_slice(
+    cols: &[Vec<i64>; 4],
+    s: usize,
+    e: usize,
+    factory: &LiftedVmFactory,
+) -> i32 {
+    let mut score = 0i32;
+    for p in s..e {
+        let mut best_p = -6i32;
+        for d in factory.dispatchers.values() {
+            let col = d.op_col as usize;
+            if let Some(&op) = cols[col].get(p) {
+                if op >= 0 && op <= (u32::MAX as i64) {
+                    let u = op as u32;
+                    if d.handlers.contains_key(&u) || d.nop_opcodes.contains(&u) {
+                        best_p = best_p.max(3);
+                    } else if d.default_handler.is_some() && u < 1024 {
+                        best_p = best_p.max(1);
+                    }
+                }
+            }
+        }
+        score += best_p;
+    }
+    score
+}
+
+fn compute_for_loop_written(
+    decoded: &HashMap<(u32, usize), DecodedSite>,
+) -> HashMap<(u32, usize), (HashSet<u32>, bool)> {
+    let mut out = HashMap::new();
+    for (&hdr, site) in decoded {
+        let (body_target, exit_target, seed_vars): ((u32, usize), (u32, usize), Vec<u32>) =
+            match &site.term {
+                RawEdgeTerm::ForNumStep {
+                    var_reg,
+                    body_target,
+                    exit_target,
+                } => (*body_target, *exit_target, vec![*var_reg]),
+                RawEdgeTerm::ForGenStep {
+                    base_reg,
+                    var_regs,
+                    body_target,
+                    exit_target,
+                } => {
+                    let mut vs = var_regs.clone();
+                    vs.push(*base_reg);
+                    vs.push(base_reg.saturating_add(1));
+                    vs.push(base_reg.saturating_add(2));
+                    (*body_target, *exit_target, vs)
+                }
+                _ => continue,
+            };
+        let mut written: HashSet<u32> = seed_vars.into_iter().collect();
+        let mut has_tbl_write = false;
+        let mut visited: HashSet<(u32, usize)> = HashSet::new();
+        let mut work: VecDeque<(u32, usize)> = VecDeque::new();
+        if body_target != exit_target && body_target != hdr {
+            visited.insert(body_target);
+            work.push_back(body_target);
+        }
+        while let Some(node) = work.pop_front() {
+            let Some(ns) = decoded.get(&node) else {
+                continue;
+            };
+            for op in &ns.ops {
+                for r in crate::opt::op_written_regs(op) {
+                    written.insert(r);
+                }
+                if matches!(
+                    op,
+                    IrOp::SetTable { .. } | IrOp::SetList { .. } | IrOp::Call { .. }
+                ) {
+                    has_tbl_write = true;
+                }
+            }
+            let mut nexts: Vec<(u32, usize)> = Vec::new();
+            match &ns.term {
+                RawEdgeTerm::Fallthrough(d, p) | RawEdgeTerm::Jump(d, p) => nexts.push((*d, *p)),
+                RawEdgeTerm::CondJump {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    nexts.push(*then_target);
+                    nexts.push(*else_target);
+                }
+                RawEdgeTerm::ForNumStep {
+                    var_reg,
+                    body_target: bt,
+                    exit_target: et,
+                } => {
+                    written.insert(*var_reg);
+                    nexts.push(*bt);
+                    nexts.push(*et);
+                }
+                RawEdgeTerm::ForGenStep {
+                    base_reg,
+                    var_regs,
+                    body_target: bt,
+                    exit_target: et,
+                } => {
+                    for &r in var_regs {
+                        written.insert(r);
+                    }
+                    written.insert(*base_reg);
+                    written.insert(base_reg.saturating_add(1));
+                    written.insert(base_reg.saturating_add(2));
+                    nexts.push(*bt);
+                    nexts.push(*et);
+                }
+                RawEdgeTerm::IndirectJump { targets, .. } => {
+                    for &(_, d, p) in targets {
+                        nexts.push((d, p));
+                    }
+                }
+                RawEdgeTerm::Return(_)
+                | RawEdgeTerm::TailCall { .. }
+                | RawEdgeTerm::Unreachable => {}
+            }
+            for nx in nexts {
+                if nx != exit_target && nx != hdr && visited.insert(nx) {
+                    work.push_back(nx);
+                }
+            }
+        }
+        out.insert(hdr, (written, has_tbl_write));
+    }
+    out
+}
+
+/// Sound 1-iteration inductive loop-invariance check for a constant register `r == c` that
+/// appears in `written` of a `ForNumStep` / `ForGenStep` loop (e.g. Luraph's
+/// `r = (r ^ Key0) ^ Key0` self-cancelling loop body).
+/// Returns `true` ONLY when every execution path through the loop body starting from `r == c`
+/// (with all other loop-written registers invalidated) finishes back at `hdr`/duplicate-step
+/// with `r == c` and unchanged `keys`, AND finishes at `exit_target` with `r == c`.
+#[allow(clippy::too_many_arguments)]
+fn is_for_loop_inductive_const(
+    hdr: (u32, usize),
+    body_target: (u32, usize),
+    exit_target: (u32, usize),
+    target_reg: u32,
+    expected_const: i64,
+    written: &HashSet<u32>,
+    has_tbl_write: bool,
+    entry_state: &RegState,
+    entry_keys: &[Option<u32>; 2],
+    prev_decoded: &HashMap<(u32, usize), DecodedSite>,
+    proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
+    cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+    cur_param_consts: Option<&HashMap<usize, i64>>,
+) -> bool {
+    if prev_decoded.is_empty() || body_target == exit_target || body_target == hdr {
+        return false;
+    }
+    let mut seed = entry_state.clone();
+    for &w in written {
+        if w != target_reg {
+            seed.invalidate(w);
+        }
+    }
+    if has_tbl_write {
+        seed.table_store.clear();
+        seed.table_str_store.clear();
+        seed.table_lens.clear();
+        seed.obj_store.clear();
+    }
+    seed.set_const(target_reg, expected_const);
+
+    let mut visited: HashSet<((u32, usize), Option<i64>, [Option<u32>; 2])> = HashSet::new();
+    let mut work: VecDeque<((u32, usize), RegState, [Option<u32>; 2])> = VecDeque::new();
+    work.push_back((body_target, seed, *entry_keys));
+    visited.insert((body_target, Some(expected_const), *entry_keys));
+
+    let mut dummy_obs = CaptureObs::default();
+    let mut steps = 0usize;
+    while let Some((node, mut st, mut k)) = work.pop_front() {
+        steps += 1;
+        if steps > 512 {
+            return false;
+        }
+        if node == hdr {
+            if st.consts.get(&target_reg) != Some(&expected_const) || k != *entry_keys {
+                return false;
+            }
+            continue;
+        }
+        if node == exit_target {
+            if st.consts.get(&target_reg) != Some(&expected_const) {
+                return false;
+            }
+            continue;
+        }
+        let Some(site) = prev_decoded.get(&node) else {
+            return false;
+        };
+        if site.is_unlifted {
+            return false;
+        }
+        for op in &site.ops {
+            step_const_prop(
+                op,
+                &mut st,
+                &mut k,
+                proto_summaries,
+                cur_upvals,
+                cur_param_consts,
+                &mut dummy_obs,
+            );
+        }
+        match &site.term {
+            RawEdgeTerm::Fallthrough(d, p) | RawEdgeTerm::Jump(d, p) => {
+                let nx = (*d, *p);
+                let vk = (nx, st.consts.get(&target_reg).copied(), k);
+                if visited.insert(vk) {
+                    work.push_back((nx, st, k));
+                }
+            }
+            RawEdgeTerm::CondJump {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                let folded = eval_const_cond(cond, &st, &k);
+                if folded != Some(false) {
+                    let mut ts = st.clone();
+                    refine_branch_cond(&mut ts, cond, true);
+                    let vk = (*then_target, ts.consts.get(&target_reg).copied(), k);
+                    if visited.insert(vk) {
+                        work.push_back((*then_target, ts, k));
+                    }
+                }
+                if folded != Some(true) {
+                    let mut es = st;
+                    refine_branch_cond(&mut es, cond, false);
+                    let vk = (*else_target, es.consts.get(&target_reg).copied(), k);
+                    if visited.insert(vk) {
+                        work.push_back((*else_target, es, k));
+                    }
+                }
+            }
+            RawEdgeTerm::ForNumStep {
+                body_target: bt,
+                exit_target: et,
+                ..
+            }
+            | RawEdgeTerm::ForGenStep {
+                body_target: bt,
+                exit_target: et,
+                ..
+            } => {
+                if (*bt, *et) == (body_target, exit_target) {
+                    // Duplicate step terminator for this same loop: verify inductive invariant!
+                    if st.consts.get(&target_reg) != Some(&expected_const) || k != *entry_keys {
+                        return false;
+                    }
+                } else {
+                    // Nested inner loop inside body: be conservative.
+                    return false;
+                }
+            }
+            RawEdgeTerm::Return(_) | RawEdgeTerm::TailCall { .. } | RawEdgeTerm::Unreachable => {}
+            RawEdgeTerm::IndirectJump { .. } => return false,
+        }
+    }
+    true
 }
 
 fn step_const_prop(
@@ -3295,28 +4619,37 @@ fn step_const_prop(
     keys: &mut [Option<u32>; 2],
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+    cur_param_consts: Option<&HashMap<usize, i64>>,
     observed_captures: &mut CaptureObs,
 ) {
-    apply_op_to_state_inner(op, state, keys, proto_summaries, cur_upvals, observed_captures);
-    let is_new_closure = matches!(op, IrOp::NewClosure { .. });
+    apply_op_to_state_inner(
+        op,
+        state,
+        keys,
+        proto_summaries,
+        cur_upvals,
+        cur_param_consts,
+        observed_captures,
+    );
+    let new_closure_self = match op {
+        IrOp::NewClosure { proto_id, .. } => Some(*proto_id),
+        _ => None,
+    };
     for wr in crate::opt::op_written_regs(op) {
         *state.write_counts.entry(wr).or_insert(0) += 1;
-        if !is_new_closure {
-            if let Some(targets) = state.captured_open.get(&wr) {
-                let known = state
-                    .consts
-                    .get(&wr)
-                    .map(|&v| UpvalKnown::Int(v))
-                    .or_else(|| state.proto_ref.get(&wr).map(|&p| UpvalKnown::Proto(p)));
-                for &(cpid, s1) in targets {
-                    let ent = observed_captures
-                        .post_writes
-                        .entry((cpid, s1))
-                        .or_insert((wr, 0, known));
-                    if ent.0 == wr {
-                        ent.1 += 1;
-                        ent.2 = known;
-                    }
+        if let Some(targets) = state.captured_open.get(&wr) {
+            let known = lookup_reg_known(state, wr);
+            for &(cpid, s1) in targets {
+                if Some(cpid) == new_closure_self {
+                    continue;
+                }
+                let ent = observed_captures
+                    .post_writes
+                    .entry((cpid, s1))
+                    .or_insert((wr, 0, known));
+                if ent.0 == wr {
+                    ent.1 += 1;
+                    ent.2 = known;
                 }
             }
         }
@@ -3329,6 +4662,7 @@ fn apply_op_to_state_inner(
     keys: &mut [Option<u32>; 2],
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
+    cur_param_consts: Option<&HashMap<usize, i64>>,
     observed_captures: &mut CaptureObs,
 ) {
     match op {
@@ -3341,12 +4675,30 @@ fn apply_op_to_state_inner(
                 state.set_str(*dst, bs);
             } else if let Some(kf) = resolve_known_fn(src, state) {
                 state.set_fn(*dst, kf);
+                if let IrVal::Const(ConstVal::Builtin(b)) = src {
+                    state.known_builtin.insert(*dst, *b);
+                }
+            } else if let IrVal::Const(ConstVal::Builtin(b)) = src {
+                state.invalidate(*dst);
+                state.known_builtin.insert(*dst, *b);
+                state.val_type.insert(*dst, RegType::Func);
+                state.truthy.insert(*dst, true);
+            } else if let IrVal::Const(ConstVal::ProtoRef(pid)) = src {
+                state.invalidate(*dst);
+                state.proto_ref.insert(*dst, *pid);
+                state.val_type.insert(*dst, RegType::Func);
+                state.truthy.insert(*dst, true);
             } else if let IrVal::Reg(s) = src {
                 if *s != *dst {
                     let tid = state.table_id.get(s).copied();
                     let oid = state.obj_id.get(s).copied();
                     let tr = state.truthy.get(s).copied();
                     let pr = state.proto_ref.get(s).copied();
+                    let kb = state.known_builtin.get(s).copied();
+                    let vt = state.val_type.get(s).copied();
+                    let nn = state.non_nan.contains(s);
+                    let eqc = state.cmp_eq_const.get(s).cloned();
+                    let cou = state.closure_open_upvals.get(s).cloned();
                     state.invalidate(*dst);
                     if let Some(t) = tid {
                         state.table_id.insert(*dst, t);
@@ -3360,10 +4712,28 @@ fn apply_op_to_state_inner(
                     if let Some(pid) = pr {
                         state.proto_ref.insert(*dst, pid);
                     }
+                    if let Some(bi) = kb {
+                        state.known_builtin.insert(*dst, bi);
+                    }
+                    if let Some(ty) = vt {
+                        state.val_type.insert(*dst, ty);
+                    }
+                    if nn {
+                        state.non_nan.insert(*dst);
+                    }
+                    if let Some(e) = eqc {
+                        state.cmp_eq_const.insert(*dst, e);
+                    }
+                    if let Some(u) = cou {
+                        state.closure_open_upvals.insert(*dst, u);
+                    }
                     state.alias.insert(*dst, *s);
                 }
             } else if let Some(b) = eval_val_truthy(src, state, keys) {
                 state.set_truthy(*dst, b);
+                if matches!(src, IrVal::Const(ConstVal::Bool(_))) {
+                    state.val_type.insert(*dst, RegType::Bool);
+                }
             } else {
                 state.invalidate(*dst);
             }
@@ -3395,6 +4765,19 @@ fn apply_op_to_state_inner(
                         state.set_fn(*dst, KnownFn::Path2DCPLib);
                         return;
                     }
+                    b"type" | b"typeof" => {
+                        state.set_fn(*dst, KnownFn::TypeFn);
+                        return;
+                    }
+                    b"tostring" => {
+                        state.set_fn(*dst, KnownFn::TostringFn);
+                        return;
+                    }
+                    b"bit32" | b"math" | b"os" | b"coroutine" | b"debug" | b"buffer" | b"task" => {
+                        state.set_truthy(*dst, true);
+                        state.val_type.insert(*dst, RegType::Table);
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -3405,6 +4788,8 @@ fn apply_op_to_state_inner(
         }
         IrOp::SetTable { tbl, key, val } => {
             if let IrVal::Reg(tr) = tbl {
+                // Surviving `tbl[key] = val` guarantees `tbl` is non-nil/truthy in Luau!
+                state.truthy.insert(*tr, true);
                 // Handle `frame.Size = udim2` and `path2d.Parent = frame`!
                 if let (Some(&oid), IrVal::Const(ConstVal::Str(prop))) =
                     (state.obj_id.get(tr), key)
@@ -3513,11 +4898,15 @@ fn apply_op_to_state_inner(
                         writes.push(((*offset + k + 1) as i64, TableElem::Int(v)));
                     } else if let Some(&oid) = state.obj_id.get(&sr) {
                         writes.push(((*offset + k + 1) as i64, TableElem::Obj(oid)));
+                    } else if let Some(&pid) = state.proto_ref.get(&sr) {
+                        writes.push(((*offset + k + 1) as i64, TableElem::Proto(pid)));
                     }
                 }
+                let mut extra_len = 0usize;
                 if let Some(vr) = vararg_reg {
                     if let Some(&src_tid) = state.table_id.get(vr) {
                         let slen = state.table_lens.get(&src_tid).copied().unwrap_or(0);
+                        extra_len = slen;
                         if let Some(src_map) = state.table_store.get(&src_tid) {
                             for idx in 1..=(slen as i64) {
                                 if let Some(&v) = src_map.get(&idx) {
@@ -3525,6 +4914,14 @@ fn apply_op_to_state_inner(
                                 }
                             }
                         }
+                    }
+                }
+                let end_len = (*offset as usize)
+                    .saturating_add(c as usize)
+                    .saturating_add(extra_len);
+                if let Some(cur_len) = state.table_lens.get_mut(&dst_tid) {
+                    if (*offset as usize) <= *cur_len && end_len > *cur_len {
+                        *cur_len = end_len;
                     }
                 }
                 if let Some(dst_map) = state.table_store.get_mut(&dst_tid) {
@@ -3537,6 +4934,10 @@ fn apply_op_to_state_inner(
             }
         }
         IrOp::GetTable { dst, tbl, key } => {
+            if let IrVal::Reg(tr) = tbl {
+                // Surviving `tbl[key]` guarantees `tbl` is non-nil/truthy in Luau!
+                state.truthy.insert(*tr, true);
+            }
             if let IrVal::Const(ConstVal::Str(bs)) = key {
                 match (resolve_known_fn(tbl, state), bs.as_slice()) {
                     (Some(KnownFn::Utf8Lib), b"nfdnormalize") => {
@@ -3588,11 +4989,13 @@ fn apply_op_to_state_inner(
                                     state.invalidate(*dst);
                                     state.obj_id.insert(*dst, oid);
                                     state.truthy.insert(*dst, true);
+                                    state.val_type.insert(*dst, RegType::Obj);
                                 }
                                 TableElem::Proto(pid) => {
                                     state.invalidate(*dst);
                                     state.proto_ref.insert(*dst, pid);
                                     state.truthy.insert(*dst, true);
+                                    state.val_type.insert(*dst, RegType::Func);
                                 }
                             }
                             return;
@@ -3605,11 +5008,13 @@ fn apply_op_to_state_inner(
                                     state.invalidate(*dst);
                                     state.proto_ref.insert(*dst, pid);
                                     state.truthy.insert(*dst, true);
+                                    state.val_type.insert(*dst, RegType::Func);
                                 }
                                 TableElem::Obj(oid) => {
                                     state.invalidate(*dst);
                                     state.obj_id.insert(*dst, oid);
                                     state.truthy.insert(*dst, true);
+                                    state.val_type.insert(*dst, RegType::Obj);
                                 }
                             }
                             return;
@@ -3617,7 +5022,37 @@ fn apply_op_to_state_inner(
                     }
                 }
             }
+            let tbl_ty = match tbl {
+                IrVal::Reg(tr) => state.val_type.get(tr).copied(),
+                _ => None,
+            };
+            let is_comp = matches!(
+                key,
+                IrVal::Const(ConstVal::Str(bs)) if matches!(bs.as_slice(), b"X" | b"Y" | b"Z")
+            );
             state.invalidate(*dst);
+            if is_comp {
+                match tbl_ty {
+                    Some(RegType::UnitVec) => {
+                        state.val_type.insert(*dst, RegType::UnitFloat);
+                        state.truthy.insert(*dst, true);
+                        state.non_nan.insert(*dst);
+                    }
+                    Some(RegType::VecF32) => {
+                        state.val_type.insert(*dst, RegType::F32);
+                        state.truthy.insert(*dst, true);
+                        state.non_nan.insert(*dst);
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(key, IrVal::Const(ConstVal::Str(bs)) if bs.as_slice() == b"Magnitude") {
+                state.non_nan.insert(*dst);
+                if matches!(tbl_ty, Some(RegType::VecF32 | RegType::UnitVec)) {
+                    state.val_type.insert(*dst, RegType::F32);
+                    state.truthy.insert(*dst, true);
+                }
+            }
         }
         IrOp::GetKey { dst, key_idx } => {
             if let Some(k) = keys[*key_idx as usize] {
@@ -3632,6 +5067,7 @@ fn apply_op_to_state_inner(
             } else {
                 // Never retain a stale old key when a new key value is unknown!
                 keys[*key_idx as usize] = None;
+                observed_captures.had_unknown_setkey = true;
             }
         }
         IrOp::BinOp { dst, op, lhs, rhs } => {
@@ -3650,6 +5086,7 @@ fn apply_op_to_state_inner(
                         _ => unreachable!(),
                     };
                     state.set_truthy(*dst, cmp_res);
+                    state.val_type.insert(*dst, RegType::Bool);
                     return;
                 }
                 if let Some(res) = eval_binop_i64(*op, a, b) {
@@ -3676,7 +5113,84 @@ fn apply_op_to_state_inner(
                     return;
                 }
             }
+            if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
+                if let (Some(sa), Some(sb)) =
+                    (resolve_bytes(lhs, state), resolve_bytes(rhs, state))
+                {
+                    let eq = sa == sb;
+                    state.set_truthy(*dst, if *op == IrBinOp::Eq { eq } else { !eq });
+                    state.val_type.insert(*dst, RegType::Bool);
+                    return;
+                }
+                if let (IrVal::Reg(a), IrVal::Reg(b)) = (lhs, rhs) {
+                    if a == b
+                        && (state.consts.contains_key(a)
+                            || state.strs.contains_key(a)
+                            || state.table_id.contains_key(a)
+                            || state.proto_ref.contains_key(a)
+                            || state.known_fn.contains_key(a)
+                            || state.obj_id.contains_key(a)
+                            || state.non_nan.contains(a))
+                    {
+                        state.set_truthy(*dst, *op == IrBinOp::Eq);
+                        state.val_type.insert(*dst, RegType::Bool);
+                        return;
+                    }
+                }
+                if vals_provably_unequal_by_type(lhs, rhs, state) {
+                    state.set_truthy(*dst, *op == IrBinOp::Ne);
+                    state.val_type.insert(*dst, RegType::Bool);
+                    return;
+                }
+            }
+            let both_int = matches!(op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul)
+                && val_reg_type(lhs, state) == Some(RegType::Int)
+                && val_reg_type(rhs, state) == Some(RegType::Int);
+            let eq_fact = if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
+                match (lhs, rhs) {
+                    (IrVal::Reg(r), IrVal::Const(c)) | (IrVal::Const(c), IrVal::Reg(r))
+                        if *r != *dst
+                            && matches!(
+                                c,
+                                ConstVal::Num(_) | ConstVal::Str(_) | ConstVal::Bool(_)
+                            ) =>
+                    {
+                        Some((*r, c.clone(), *op == IrBinOp::Eq))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             state.invalidate(*dst);
+            if let Some(ef) = eq_fact {
+                state.cmp_eq_const.insert(*dst, ef);
+            }
+            if op.is_cmp() {
+                state.val_type.insert(*dst, RegType::Bool);
+            } else {
+                // Arithmetic, bitwise, and string-concat results in Luau are always numbers/strings (truthy).
+                state.truthy.insert(*dst, true);
+                if *op == IrBinOp::Concat {
+                    state.val_type.insert(*dst, RegType::Str);
+                } else if both_int
+                    || matches!(
+                        op,
+                        IrBinOp::BitXor
+                            | IrBinOp::BitAnd
+                            | IrBinOp::BitOr
+                            | IrBinOp::BitLshift
+                            | IrBinOp::BitRshift
+                            | IrBinOp::BitArshift
+                            | IrBinOp::BitLrotate
+                            | IrBinOp::BitRrotate
+                            | IrBinOp::Imul32
+                            | IrBinOp::FloorDiv
+                    )
+                {
+                    state.val_type.insert(*dst, RegType::Int);
+                }
+            }
         }
         IrOp::UnOp { dst, op, val } => {
             if *op == IrUnOp::Not {
@@ -3689,6 +5203,7 @@ fn apply_op_to_state_inner(
                 if let Some(t) = truth {
                     state.truthy.insert(*dst, !t);
                 }
+                state.val_type.insert(*dst, RegType::Bool);
                 if let Some(s) = src_reg {
                     state.negated.insert(*dst, s);
                 }
@@ -3720,7 +5235,16 @@ fn apply_op_to_state_inner(
                     }
                 }
             }
+            let src_ty = val_reg_type(val, state);
             state.invalidate(*dst);
+            // `#x`, `-x`, `bnot(x)`, `toU32(x)` always yield a number (truthy in Luau).
+            state.truthy.insert(*dst, true);
+            if matches!(op, IrUnOp::BitNot | IrUnOp::ToU32)
+                || (*op == IrUnOp::Neg && src_ty == Some(RegType::Int))
+                || (*op == IrUnOp::Len && src_ty == Some(RegType::Str))
+            {
+                state.val_type.insert(*dst, RegType::Int);
+            }
         }
         IrOp::BuiltinCall { dst, builtin, args } => {
             if *builtin == BuiltinId::TableCreate {
@@ -3805,6 +5329,12 @@ fn apply_op_to_state_inner(
                     state.set_const(*d, v);
                 } else {
                     state.invalidate(*d);
+                    if let Some(ty) = builtin_ret_type(*builtin) {
+                        state.val_type.insert(*d, ty);
+                        if ty != RegType::Bool {
+                            state.truthy.insert(*d, true);
+                        }
+                    }
                 }
             }
         }
@@ -3813,6 +5343,9 @@ fn apply_op_to_state_inner(
             obj,
             method,
         } => {
+            if let IrVal::Reg(r) = obj {
+                state.truthy.insert(*r, true);
+            }
             let obj_bytes = resolve_bytes(obj, state);
             let obj_oid = if let IrVal::Reg(r) = obj {
                 state.obj_id.get(r).copied()
@@ -3828,6 +5361,7 @@ fn apply_op_to_state_inner(
             if let Some(oid) = obj_oid {
                 state.obj_id.insert(dst_base.saturating_add(1), oid);
                 state.truthy.insert(dst_base.saturating_add(1), true);
+                state.val_type.insert(dst_base.saturating_add(1), RegType::Obj);
             }
             match mbytes {
                 Some(b"byte") => {
@@ -3842,31 +5376,82 @@ fn apply_op_to_state_inner(
                 Some(b"GetLength") => {
                     state.set_fn(*dst_base, KnownFn::Path2DGetLen);
                 }
+                Some(b"NextInteger") => {
+                    state.set_fn(*dst_base, KnownFn::RandomNextInt);
+                }
+                Some(b"NextNumber") => {
+                    state.set_fn(*dst_base, KnownFn::RandomNextNum);
+                }
+                Some(b"GetTangentOnCurve" | b"GetTangentOnCurveArcLength") => {
+                    state.set_fn(*dst_base, KnownFn::VecF32Ret);
+                }
+                Some(b"NextUnitVector") => {
+                    state.set_fn(*dst_base, KnownFn::UnitVecRet);
+                }
                 _ => {}
             }
         }
         IrOp::Call { func, args, rets } => {
             let kf = resolve_known_fn(func, state);
+            if let Some(KnownFn::TypeFn | KnownFn::TostringFn) = kf {
+                if let Some(d) = take_first_call_ret_reg(rets, state) {
+                    state.set_truthy(d, true);
+                    state.val_type.insert(d, RegType::Str);
+                    return;
+                }
+            }
+            if let Some(KnownFn::RandomNextInt) = kf {
+                if let Some(d) = take_first_call_ret_reg(rets, state) {
+                    state.set_truthy(d, true);
+                    state.val_type.insert(d, RegType::Int);
+                    return;
+                }
+            }
+            if let Some(KnownFn::RandomNextNum) = kf {
+                let is_zero_arg = matches!(
+                    args,
+                    CallArgs::Fixed(vs) if vs.len() <= 1
+                ) || matches!(
+                    args,
+                    CallArgs::Range { count, .. } if *count <= 1
+                );
+                if is_zero_arg {
+                    if let Some(d) = take_first_call_ret_reg(rets, state) {
+                        state.set_truthy(d, true);
+                        state.val_type.insert(d, RegType::UnitFloat);
+                        return;
+                    }
+                }
+            }
+            if let Some(KnownFn::VecF32Ret) = kf {
+                if let Some(d) = take_first_call_ret_reg(rets, state) {
+                    state.set_truthy(d, true);
+                    state.val_type.insert(d, RegType::VecF32);
+                    return;
+                }
+            }
+            if let Some(KnownFn::UnitVecRet) = kf {
+                if let Some(d) = take_first_call_ret_reg(rets, state) {
+                    state.set_truthy(d, true);
+                    state.val_type.insert(d, RegType::UnitVec);
+                    return;
+                }
+            }
             if let Some(KnownFn::InstanceNew) = kf {
                 if let Some(a0) = resolve_call_arg_val(args, 0) {
                     if let Some(cls) = resolve_bytes(&a0, state) {
-                        if let CallRets::Single(d) = rets {
-                            match cls.as_slice() {
-                                b"Frame" => {
-                                    state.alloc_obj(*d, RegObj::Frame { w: 0.0, h: 0.0 });
-                                    return;
-                                }
-                                b"Path2D" => {
-                                    state.alloc_obj(
-                                        *d,
-                                        RegObj::Path2D {
-                                            parent_oid: None,
-                                            cps: Vec::new(),
-                                        },
-                                    );
-                                    return;
-                                }
-                                _ => {}
+                        let obj_opt = match cls.as_slice() {
+                            b"Frame" => Some(RegObj::Frame { w: 0.0, h: 0.0 }),
+                            b"Path2D" => Some(RegObj::Path2D {
+                                parent_oid: None,
+                                cps: Vec::new(),
+                            }),
+                            _ => None,
+                        };
+                        if let Some(obj) = obj_opt {
+                            if let Some(d) = take_first_call_ret_reg(rets, state) {
+                                state.alloc_obj(d, obj);
+                                return;
                             }
                         }
                     }
@@ -3886,10 +5471,6 @@ fn apply_op_to_state_inner(
                     .and_then(|v| resolve_f64(&v, state, keys))
                     .unwrap_or(0.0);
                 match rets {
-                    CallRets::Single(d) => {
-                        state.alloc_obj(*d, RegObj::UDim2(xs, xo, ys, yo));
-                        return;
-                    }
                     CallRets::Pack(d) => {
                         let oid = state.next_tid;
                         state.next_tid = state.next_tid.wrapping_add(1);
@@ -3901,9 +5482,19 @@ fn apply_op_to_state_inner(
                             map.insert(1, TableElem::Obj(oid));
                         }
                         state.table_lens.insert(tid, 1);
+                        state
+                            .table_str_store
+                            .entry(tid)
+                            .or_default()
+                            .insert(b"n".to_vec(), TableElem::Int(1));
                         return;
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(d) = take_first_call_ret_reg(rets, state) {
+                            state.alloc_obj(d, RegObj::UDim2(xs, xo, ys, yo));
+                            return;
+                        }
+                    }
                 }
             }
             if let Some(KnownFn::Path2DCPNew) = kf {
@@ -3917,10 +5508,6 @@ fn apply_op_to_state_inner(
                 if let (Some(pos), Some(lt), Some(rt)) = (get_u2(0), get_u2(1), get_u2(2)) {
                     let obj = RegObj::Path2DCP { pos, lt, rt };
                     match rets {
-                        CallRets::Single(d) => {
-                            state.alloc_obj(*d, obj);
-                            return;
-                        }
                         CallRets::Pack(d) => {
                             let oid = state.next_tid;
                             state.next_tid = state.next_tid.wrapping_add(1);
@@ -3932,9 +5519,19 @@ fn apply_op_to_state_inner(
                                 map.insert(1, TableElem::Obj(oid));
                             }
                             state.table_lens.insert(tid, 1);
+                            state
+                                .table_str_store
+                                .entry(tid)
+                                .or_default()
+                                .insert(b"n".to_vec(), TableElem::Int(1));
                             return;
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(d) = take_first_call_ret_reg(rets, state) {
+                                state.alloc_obj(d, obj);
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -3981,8 +5578,8 @@ fn apply_op_to_state_inner(
                                 })
                                 .unwrap_or((0.0, 0.0));
                             let len = eval_path2d_length(w, h, cps);
-                            if let CallRets::Single(d) = rets {
-                                state.set_float(*d, len);
+                            if let Some(d) = take_first_call_ret_reg(rets, state) {
+                                state.set_float(d, len);
                                 return;
                             }
                         }
@@ -3990,24 +5587,105 @@ fn apply_op_to_state_inner(
                 }
             }
             if let Some(KnownFn::TableCreate) = kf {
-                if let CallRets::Single(d) = rets {
-                    let sz = resolve_call_arg_val(args, 0)
-                        .and_then(|a| resolve_i64(&a, &state.consts, keys));
+                let sz = resolve_call_arg_val(args, 0)
+                    .and_then(|a| resolve_i64(&a, &state.consts, keys));
+                if let Some(d) = take_first_call_ret_reg(rets, state) {
                     if sz == Some(5) {
-                        state.invalidate(*d);
+                        state.invalidate(d);
                     } else {
-                        state.alloc_table(*d);
+                        state.alloc_table(d);
                     }
                     return;
                 }
             }
+            if let Some(KnownFn::TablePack) = kf {
+                let mut elems: Vec<Option<TableElem>> = Vec::new();
+                let mut push_val = |v: &IrVal, st: &RegState| {
+                    let el = if let Some(n) = resolve_i64(v, &st.consts, keys) {
+                        Some(TableElem::Int(n))
+                    } else if let IrVal::Const(ConstVal::ProtoRef(pid)) = v {
+                        Some(TableElem::Proto(*pid))
+                    } else if let IrVal::Reg(r) = v {
+                        if let Some(&oid) = st.obj_id.get(r) {
+                            Some(TableElem::Obj(oid))
+                        } else {
+                            st.proto_ref.get(r).copied().map(TableElem::Proto)
+                        }
+                    } else {
+                        None
+                    };
+                    elems.push(el);
+                };
+                let push_pack = |pack_reg: u32, st: &RegState, out: &mut Vec<Option<TableElem>>| {
+                    if let Some(&stid) = st.table_id.get(&pack_reg) {
+                        let slen = st.table_lens.get(&stid).copied().unwrap_or(0).min(256);
+                        let smap = st.table_store.get(&stid);
+                        for idx in 1..=(slen as i64) {
+                            out.push(smap.and_then(|m| m.get(&idx).copied()));
+                        }
+                    }
+                };
+                match args {
+                    CallArgs::Fixed(vs) => {
+                        for v in vs {
+                            push_val(v, state);
+                        }
+                    }
+                    CallArgs::Range { base, count } => {
+                        let c = (*count).min(256);
+                        for i in 0..c {
+                            push_val(&IrVal::Reg(base.saturating_add(i)), state);
+                        }
+                    }
+                    CallArgs::RangeWithPack { fixed, pack_reg } => {
+                        for v in fixed {
+                            push_val(v, state);
+                        }
+                        push_pack(*pack_reg, state, &mut elems);
+                    }
+                    CallArgs::RangeOpen {
+                        base,
+                        fixed_count,
+                        pack_reg,
+                    } => {
+                        let c = (*fixed_count).min(256);
+                        for i in 0..c {
+                            push_val(&IrVal::Reg(base.saturating_add(i)), state);
+                        }
+                        push_pack(*pack_reg, state, &mut elems);
+                    }
+                }
+                if let Some(d) = take_first_call_ret_reg(rets, state) {
+                    let n = elems.len();
+                    let tid = state.alloc_table(d);
+                    if let Some(map) = state.table_store.get_mut(&tid) {
+                        for (idx, el) in elems.into_iter().enumerate() {
+                            if let Some(e) = el {
+                                map.insert((idx + 1) as i64, e);
+                            }
+                        }
+                    }
+                    state.table_lens.insert(tid, n);
+                    state
+                        .table_str_store
+                        .entry(tid)
+                        .or_default()
+                        .insert(b"n".to_vec(), TableElem::Int(n as i64));
+                    return;
+                }
+            }
             if let Some(KnownFn::TableMove) = kf {
-                if let (Some(IrVal::Reg(sr)), Some(IrVal::Reg(dr))) =
-                    (resolve_call_arg_val(args, 0), resolve_call_arg_val(args, 4))
+                let dst_tid_opt = resolve_call_arg_val(args, 4).and_then(|v| {
+                    if let IrVal::Reg(dr) = v {
+                        state.table_id.get(&dr).copied()
+                    } else {
+                        None
+                    }
+                });
+                if let (Some(IrVal::Reg(sr)), Some(dtid)) =
+                    (resolve_call_arg_val(args, 0), dst_tid_opt)
                 {
-                    if let (Some(&stid), Some(&dtid)) =
-                        (state.table_id.get(&sr), state.table_id.get(&dr))
-                    {
+                    if let Some(&stid) = state.table_id.get(&sr) {
                         let a = resolve_call_arg_val(args, 1)
                             .and_then(|v| resolve_i64(&v, &state.consts, keys))
                             .unwrap_or(1);
@@ -4036,15 +5714,15 @@ fn apply_op_to_state_inner(
                         }
                     }
                 }
-                if let CallRets::Single(d) = rets {
-                    if let Some(IrVal::Reg(dr)) = resolve_call_arg_val(args, 4) {
-                        if let Some(&dtid) = state.table_id.get(&dr) {
-                            state.invalidate(*d);
-                            state.table_id.insert(*d, dtid);
-                            return;
-                        }
+                if let Some(d) = take_first_call_ret_reg(rets, state) {
+                    if let Some(dtid) = dst_tid_opt {
+                        state.invalidate(d);
+                        state.table_id.insert(d, dtid);
+                        state.truthy.insert(d, true);
+                        state.val_type.insert(d, RegType::Table);
+                    } else {
+                        state.invalidate(d);
                     }
-                    state.invalidate(*d);
                 }
                 return;
             }
@@ -4057,20 +5735,9 @@ fn apply_op_to_state_inner(
                             nfc_normalize(&raw_bs)
                         };
                         if let Some(res_bs) = norm {
-                            match rets {
-                                CallRets::Single(d) => {
-                                    state.set_str(*d, res_bs);
-                                    return;
-                                }
-                                CallRets::Range { base, count } if *count >= 1 => {
-                                    let c = (*count).min(256);
-                                    for r in *base..base.saturating_add(c) {
-                                        state.invalidate(r);
-                                    }
-                                    state.set_str(*base, res_bs);
-                                    return;
-                                }
-                                _ => {}
+                            if let Some(d) = take_first_call_ret_reg(rets, state) {
+                                state.set_str(d, res_bs);
+                                return;
                             }
                         }
                     }
@@ -4094,6 +5761,11 @@ fn apply_op_to_state_inner(
                                     }
                                 }
                                 state.table_lens.insert(tid, n);
+                                state
+                                    .table_str_store
+                                    .entry(tid)
+                                    .or_default()
+                                    .insert(b"n".to_vec(), TableElem::Int(n as i64));
                                 return;
                             }
                             CallRets::Single(d) => {
@@ -4131,23 +5803,39 @@ fn apply_op_to_state_inner(
                     }
                 }
             }
-            // Interprocedural VM key-weaving summary evaluation (e.g. `fn_46("CoreGui", k)` -> `k ^ C`)
+            // Interprocedural VM key-weaving summary evaluation + constant call-arg observation
             let callee_pid = match func {
                 IrVal::Const(ConstVal::ProtoRef(pid)) => Some(*pid),
                 IrVal::Reg(r) => state.proto_ref.get(r).copied(),
                 _ => None,
             };
             if let Some(cpid) = callee_pid {
-                if let Some(summary) = proto_summaries.get(&cpid) {
-                    let mut arg_vals: Vec<Option<i64>> = Vec::with_capacity(8);
-                    for aidx in 0..8 {
-                        let v = resolve_call_arg_val(args, aidx)
-                            .and_then(|av| resolve_i64(&av, &state.consts, keys));
+                let mut arg_vals: Vec<Option<i64>> = Vec::with_capacity(8);
+                for aidx in 0..8 {
+                    if let Some(av) = resolve_call_arg_val(args, aidx) {
+                        let v = resolve_i64(&av, &state.consts, keys);
+                        observed_captures.call_args.push((cpid, aidx, v));
                         arg_vals.push(v);
+                    } else {
+                        arg_vals.push(None);
+                    }
+                }
+                if let Some(summary) = proto_summaries.get(&cpid) {
+                    // Apply side-effect `SetUpval` summaries to any open-captured parent registers!
+                    let callee_open_uvs: Vec<(u32, u32)> = match func {
+                        IrVal::Reg(r) => state.closure_open_upvals.get(r).cloned().unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    for (uv_s1, open_r) in callee_open_uvs {
+                        if let Some(val) = summary.eval_upval_write(uv_s1, &arg_vals) {
+                            state.set_const(open_r, val);
+                        } else if summary.mutated_upvals.contains(&uv_s1) {
+                            state.invalidate(open_r);
+                        }
                     }
                     let mut resolved_rets: HashMap<usize, i64> = HashMap::new();
-                    for (&slot, expr) in &summary.slots {
-                        if let Some(val) = expr.eval(&arg_vals) {
+                    for &slot in summary.slots.keys() {
+                        if let Some(val) = summary.eval_slot(slot, &arg_vals) {
                             resolved_rets.insert(slot, val);
                         }
                     }
@@ -4191,12 +5879,42 @@ fn apply_op_to_state_inner(
                                 let max_slot =
                                     resolved_rets.keys().copied().max().map_or(0, |m| m + 1);
                                 state.table_lens.insert(tid, max_slot);
+                                state
+                                    .table_str_store
+                                    .entry(tid)
+                                    .or_default()
+                                    .insert(b"n".to_vec(), TableElem::Int(max_slot as i64));
                             } else {
                                 state.invalidate(*r);
                             }
                         }
                     }
                     return;
+                }
+            }
+            // Known Luau builtin return-type propagation (sound non-nil type facts for opaque predicates)
+            let builtin_opt = match func {
+                IrVal::Const(ConstVal::Builtin(b)) => Some(*b),
+                IrVal::Reg(r) => state.known_builtin.get(r).copied(),
+                _ => None,
+            };
+            if let Some(bi) = builtin_opt {
+                let ret_ty = if bi == BuiltinId::StringUnpack {
+                    resolve_call_arg_val(args, 0)
+                        .and_then(|v| resolve_bytes(&v, state))
+                        .and_then(|fmt| unpack_first_ret_type(&fmt))
+                } else {
+                    builtin_ret_type(bi)
+                };
+                if let Some(ty) = ret_ty {
+                    if let Some(d) = take_first_call_ret_reg(rets, state) {
+                        state.invalidate(d);
+                        state.val_type.insert(d, ty);
+                        if ty != RegType::Bool {
+                            state.truthy.insert(d, true);
+                        }
+                        return;
+                    }
                 }
             }
             // Fallback: invalidate call return registers
@@ -4232,6 +5950,8 @@ fn apply_op_to_state_inner(
                         entries.push(((r - start_reg + 1) as i64, TableElem::Int(v)));
                     } else if let Some(&oid) = state.obj_id.get(&r) {
                         entries.push(((r - start_reg + 1) as i64, TableElem::Obj(oid)));
+                    } else if let Some(&pid) = state.proto_ref.get(&r) {
+                        entries.push(((r - start_reg + 1) as i64, TableElem::Proto(pid)));
                     }
                 }
                 let n = (cap_end - start_reg + 1) as usize;
@@ -4241,6 +5961,11 @@ fn apply_op_to_state_inner(
                     }
                 }
                 state.table_lens.insert(tid, n);
+                state
+                    .table_str_store
+                    .entry(tid)
+                    .or_default()
+                    .insert(b"n".to_vec(), TableElem::Int(n as i64));
             }
         }
         IrOp::NewClosure {
@@ -4248,30 +5973,35 @@ fn apply_op_to_state_inner(
             proto_id,
             upvals,
         } => {
+            let mut open_uvs: Vec<(u32, u32)> = Vec::new();
             for (slot_idx, uv) in upvals.iter().enumerate() {
                 let s1 = (slot_idx as u32) + 1;
                 match uv {
                     UpvalCaptureSpec::CopyReg(r) => {
-                        let known = state
-                            .consts
-                            .get(r)
-                            .map(|&v| UpvalKnown::Int(v))
-                            .or_else(|| state.proto_ref.get(r).map(|&p| UpvalKnown::Proto(p)));
+                        let known = lookup_reg_known(state, *r);
                         observed_captures.immediate.push((*proto_id, s1, known, None));
                     }
                     UpvalCaptureSpec::OpenReg(r) => {
-                        let known = state
-                            .consts
-                            .get(r)
-                            .map(|&v| UpvalKnown::Int(v))
-                            .or_else(|| state.proto_ref.get(r).map(|&p| UpvalKnown::Proto(p)));
+                        let known = if *r == *dst {
+                            Some(UpvalKnown::Proto(*proto_id))
+                        } else {
+                            lookup_reg_known(state, *r)
+                        };
                         let pre_w = state.write_counts.get(r).copied().unwrap_or(0);
+                        let cell_id = *state.active_open_cell.entry(*r).or_insert_with(|| {
+                            observed_captures.next_open_cell_id =
+                                observed_captures.next_open_cell_id.wrapping_add(1);
+                            observed_captures.next_open_cell_id
+                        });
                         observed_captures
                             .immediate
-                            .push((*proto_id, s1, known, Some((*r, pre_w))));
+                            .push((*proto_id, s1, known, Some((*r, pre_w, cell_id))));
                         let list = state.captured_open.entry(*r).or_default();
                         if !list.contains(&(*proto_id, s1)) {
                             list.push((*proto_id, s1));
+                        }
+                        if *r != *dst {
+                            open_uvs.push((s1, *r));
                         }
                     }
                     UpvalCaptureSpec::ParentUpval(pu) => {
@@ -4284,18 +6014,22 @@ fn apply_op_to_state_inner(
             state.invalidate(*dst);
             state.proto_ref.insert(*dst, *proto_id);
             state.truthy.insert(*dst, true);
+            state.val_type.insert(*dst, RegType::Func);
+            if !open_uvs.is_empty() {
+                state.closure_open_upvals.insert(*dst, open_uvs);
+            }
         }
         IrOp::CloseUpvals { regs } => {
             for r in regs {
                 if let Some(targets) = state.captured_open.remove(r) {
-                    let known = state
-                        .consts
-                        .get(r)
-                        .map(|&v| UpvalKnown::Int(v))
-                        .or_else(|| state.proto_ref.get(r).map(|&p| UpvalKnown::Proto(p)));
+                    let known = lookup_reg_known(state, *r);
                     for (cpid, s1) in targets {
                         observed_captures.record_explicit_closed(cpid, s1, known);
                     }
+                }
+                state.active_open_cell.remove(r);
+                for list in state.closure_open_upvals.values_mut() {
+                    list.retain(|&(_, open_r)| open_r != *r);
                 }
             }
         }
@@ -4307,19 +6041,39 @@ fn apply_op_to_state_inner(
                         state.invalidate(*dst);
                         state.proto_ref.insert(*dst, pid);
                         state.truthy.insert(*dst, true);
+                        state.val_type.insert(*dst, RegType::Func);
                     }
+                    UpvalKnown::Fn(f) => state.set_fn(*dst, f),
                 }
             } else {
                 state.invalidate(*dst);
             }
         }
-        IrOp::PackSlice { dst, .. } | IrOp::GetUpvalTable { dst, .. } => {
+        IrOp::PackSlice { dst, .. } => {
             state.invalidate(*dst);
+            state.truthy.insert(*dst, true);
+            state.val_type.insert(*dst, RegType::Table);
+        }
+        IrOp::GetUpvalTable { dst, key, .. } => {
+            state.invalidate(*dst);
+            if matches!(key, IrVal::Const(ConstVal::Str(bs)) if bs.as_slice() == b"Magnitude") {
+                state.non_nan.insert(*dst);
+            }
         }
         IrOp::VarargLoad { base_reg, count, pack_rest } => {
             let c = (*count).min(256);
             for r in *base_reg..base_reg.saturating_add(c + u32::from(*pack_rest)) {
                 state.invalidate(r);
+            }
+            if !state.entry_params_seeded {
+                state.entry_params_seeded = true;
+                if let Some(pm) = cur_param_consts {
+                    for i in 0..(c as usize) {
+                        if let Some(&v) = pm.get(&i) {
+                            state.set_const(base_reg.saturating_add(i as u32), v);
+                        }
+                    }
+                }
             }
         }
         IrOp::ClearRegs { start, end } => {
@@ -4342,19 +6096,25 @@ fn refine_branch_cond(state: &mut RegState, cond: &IrCond, taken: bool) {
             op: IrBinOp::Eq,
             lhs: IrVal::Reg(r),
             rhs: IrVal::Const(c),
+        }
+        | IrCond::Cmp {
+            op: IrBinOp::Eq,
+            lhs: IrVal::Const(c),
+            rhs: IrVal::Reg(r),
         } if taken => {
-            if let Some(k) = c.as_i64() {
-                state.set_const(*r, k);
-            }
+            state.refine_const_val(*r, c);
         }
         IrCond::Cmp {
             op: IrBinOp::Ne,
             lhs: IrVal::Reg(r),
             rhs: IrVal::Const(c),
+        }
+        | IrCond::Cmp {
+            op: IrBinOp::Ne,
+            lhs: IrVal::Const(c),
+            rhs: IrVal::Reg(r),
         } if !taken => {
-            if let Some(k) = c.as_i64() {
-                state.set_const(*r, k);
-            }
+            state.refine_const_val(*r, c);
         }
         _ => {}
     }
@@ -4369,17 +6129,45 @@ fn eval_const_cond(
         IrCond::Truthy(v) => eval_val_truthy(v, state, keys),
         IrCond::Falsy(v) => eval_val_truthy(v, state, keys).map(|b| !b),
         IrCond::Cmp { op, lhs, rhs } => {
-            let a = resolve_i64(lhs, &state.consts, keys)?;
-            let b = resolve_i64(rhs, &state.consts, keys)?;
-            Some(match op {
-                IrBinOp::Eq => a == b,
-                IrBinOp::Ne => a != b,
-                IrBinOp::Lt => a < b,
-                IrBinOp::Le => a <= b,
-                IrBinOp::Gt => a > b,
-                IrBinOp::Ge => a >= b,
-                _ => return None,
-            })
+            if let (Some(a), Some(b)) = (
+                resolve_i64(lhs, &state.consts, keys),
+                resolve_i64(rhs, &state.consts, keys),
+            ) {
+                return Some(match op {
+                    IrBinOp::Eq => a == b,
+                    IrBinOp::Ne => a != b,
+                    IrBinOp::Lt => a < b,
+                    IrBinOp::Le => a <= b,
+                    IrBinOp::Gt => a > b,
+                    IrBinOp::Ge => a >= b,
+                    _ => return None,
+                });
+            }
+            if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
+                if let (Some(sa), Some(sb)) =
+                    (resolve_bytes(lhs, state), resolve_bytes(rhs, state))
+                {
+                    let eq = sa == sb;
+                    return Some(if *op == IrBinOp::Eq { eq } else { !eq });
+                }
+                if let (IrVal::Reg(a), IrVal::Reg(b)) = (lhs, rhs) {
+                    if a == b
+                        && (state.consts.contains_key(a)
+                            || state.strs.contains_key(a)
+                            || state.table_id.contains_key(a)
+                            || state.proto_ref.contains_key(a)
+                            || state.known_fn.contains_key(a)
+                            || state.obj_id.contains_key(a)
+                            || state.non_nan.contains(a))
+                    {
+                        return Some(*op == IrBinOp::Eq);
+                    }
+                }
+                if vals_provably_unequal_by_type(lhs, rhs, state) {
+                    return Some(*op == IrBinOp::Ne);
+                }
+            }
+            None
         }
     }
 }

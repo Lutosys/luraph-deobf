@@ -627,6 +627,9 @@ pub fn analyze_vm_roles(
         .iter()
         .find_map(|(k, r)| if *r == VmRole::RegFile { Some(k.clone()) } else { None });
     if let Some(ref rf) = reg_file_var {
+        // Pass 1: discover ForIter / ForLimit / ForStep and OpenUpvals / VarargUpvals first so
+        // Pass 2 can map ForPop fields (ForIter/ForLimit/ForStep/ForVar/ForStack) regardless of
+        // handler order in the dispatch tree.
         detect_upval_and_for_roles(
             unwrapped.disp_stmts,
             rf,
@@ -634,6 +637,16 @@ pub fn analyze_vm_roles(
             &mut var_roles,
             &mut for_frame_fields,
             &mut upval_cell_slots,
+            false,
+        );
+        detect_upval_and_for_roles(
+            unwrapped.disp_stmts,
+            rf,
+            &closure_locals,
+            &mut var_roles,
+            &mut for_frame_fields,
+            &mut upval_cell_slots,
+            true,
         );
     }
 
@@ -1567,197 +1580,185 @@ fn detect_upval_and_for_roles(
     roles: &mut HashMap<String, VmRole>,
     for_frame_fields: &mut Option<[i64; 5]>,
     upval_slots: &mut UpvalCellSlots,
+    detect_for_pop: bool,
 ) {
     for i in 0..stmts.len() {
-        if let Stmt::CompoundAssign {
-            target,
-            op: CompoundOp::Add,
-            value,
-        } = &stmts[i]
-        {
-            if let (Some(iter_v), Some(step_v)) = (target.as_ident(), value.as_ident()) {
-                if let Some(Stmt::Assign { values, .. }) = stmts.get(i + 1) {
-                    if let Some(Expr::IfExpr {
-                        cond,
-                        then_expr,
-                        ..
-                    }) = values.first().map(|e| e.strip_parens())
+        if !detect_for_pop {
+            if let Stmt::CompoundAssign {
+                target,
+                op: CompoundOp::Add,
+                value,
+            } = &stmts[i]
+            {
+                if let (Some(iter_v), Some(step_v)) = (target.as_ident(), value.as_ident()) {
+                    if let Some(Stmt::Assign { values, .. }) = stmts.get(i + 1) {
+                        if let Some(Expr::IfExpr {
+                            cond,
+                            then_expr,
+                            ..
+                        }) = values.first().map(|e| e.strip_parens())
+                        {
+                            if let Expr::BinOp {
+                                op: BinOp::Le,
+                                left,
+                                right,
+                            } = cond.strip_parens()
+                            {
+                                if left.as_ident() == Some(step_v) && right.as_i64() == Some(0) {
+                                    if let Expr::BinOp {
+                                        op: BinOp::Ge,
+                                        left: tl,
+                                        right: tr,
+                                    } = then_expr.strip_parens()
+                                    {
+                                        if tl.as_ident() == Some(iter_v) {
+                                            if let Some(lim_v) = tr.as_ident() {
+                                                roles.insert(iter_v.to_string(), VmRole::ForIter);
+                                                roles.insert(step_v.to_string(), VmRole::ForStep);
+                                                roles.insert(lim_v.to_string(), VmRole::ForLimit);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if for_frame_fields.is_none() {
+            // Generalized ForPop detector: matches ANY split of the 5 field restores across
+            // 1..=5 consecutive `Stmt::Assign` statements (e.g., 5, 4+1, 3+2, 2+3, 1+1+1+1+1)
+            // where every assignment has the form `var = fs[const_int]`, all 5 read from the
+            // same base `fs` with distinct integer keys, all 5 LHS vars are distinct, and
+            // `fs = fs[next_k]` appears in the final statement of the group.
+            let mut fs_name: Option<String> = None;
+            let mut pairs: Vec<(String, i64, usize)> = Vec::with_capacity(5);
+            let mut ok = true;
+            let mut last_stmt_off = 0usize;
+            for off in 0..5 {
+                let Some(Stmt::Assign { targets, values }) = stmts.get(i + off) else {
+                    ok = false;
+                    break;
+                };
+                if targets.is_empty()
+                    || targets.len() != values.len()
+                    || pairs.len() + targets.len() > 5
+                {
+                    ok = false;
+                    break;
+                }
+                for (t, v) in targets.iter().zip(values.iter()) {
+                    let Some(tn) = t.as_ident() else {
+                        ok = false;
+                        break;
+                    };
+                    let Expr::Index { base, key } = v.strip_parens() else {
+                        ok = false;
+                        break;
+                    };
+                    let (Some(bn), Some(kn)) = (base.as_ident(), key.as_i64()) else {
+                        ok = false;
+                        break;
+                    };
+                    if let Some(ref existing_fs) = fs_name {
+                        if existing_fs != bn {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        fs_name = Some(bn.to_string());
+                    }
+                    pairs.push((tn.to_string(), kn, off));
+                }
+                if !ok {
+                    break;
+                }
+                last_stmt_off = off;
+                if pairs.len() == 5 {
+                    break;
+                }
+            }
+            if ok && pairs.len() == 5 {
+                if let Some(fs) = fs_name {
+                    let distinct_targets: HashSet<&str> =
+                        pairs.iter().map(|(t, _, _)| t.as_str()).collect();
+                    let distinct_keys: HashSet<i64> = pairs.iter().map(|(_, k, _)| *k).collect();
+                    let self_pop: Option<i64> = pairs
+                        .iter()
+                        .find(|(t, _, off)| t == &fs && *off == last_stmt_off)
+                        .map(|(_, k, _)| *k);
+                    if distinct_targets.len() == 5 && distinct_keys.len() == 5 {
+                        if let Some(next_k) = self_pop {
+                            roles.insert(fs.clone(), VmRole::ForStack);
+                            let mut flds = [0i64; 5];
+                            flds[4] = next_k;
+                            for (tn, kn, _) in pairs {
+                                if tn == fs {
+                                    continue;
+                                }
+                                match roles.get(&tn) {
+                                    Some(VmRole::ForIter) => flds[0] = kn,
+                                    Some(VmRole::ForLimit) => flds[1] = kn,
+                                    Some(VmRole::ForStep) => flds[2] = kn,
+                                    _ => {
+                                        roles.insert(tn, VmRole::ForVar);
+                                        flds[3] = kn;
+                                    }
+                                }
+                            }
+                            *for_frame_fields = Some(flds);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !detect_for_pop {
+            if let Stmt::If {
+                cond, then_body, ..
+            } = &stmts[i]
+            {
+                if let Some(tbl_var) = cond.as_ident() {
+                    if let Some(Stmt::ForGen {
+                        vars,
+                        iters,
+                        body: fbody,
+                    }) = then_body.first()
                     {
-                        if let Expr::BinOp {
-                            op: BinOp::Le,
-                            left,
-                            right,
-                        } = cond.strip_parens()
-                        {
-                            if left.as_ident() == Some(step_v) && right.as_i64() == Some(0) {
-                                if let Expr::BinOp {
-                                    op: BinOp::Ge,
-                                    left: tl,
-                                    right: tr,
-                                } = then_expr.strip_parens()
-                                {
-                                    if tl.as_ident() == Some(iter_v) {
-                                        if let Some(lim_v) = tr.as_ident() {
-                                            roles.insert(iter_v.to_string(), VmRole::ForIter);
-                                            roles.insert(step_v.to_string(), VmRole::ForStep);
-                                            roles.insert(lim_v.to_string(), VmRole::ForLimit);
-                                        }
-                                    }
+                        if iters.len() >= 2 && iters[1].as_ident() == Some(tbl_var) {
+                            if vars.len() == 1 {
+                                if closure_locals.contains(tbl_var) && !roles.contains_key(tbl_var) {
+                                    roles.insert(tbl_var.to_string(), VmRole::OpenUpvals);
+                                }
+                                extract_open_upval_slots(fbody, reg_file, upval_slots);
+                            } else if vars.len() == 2 {
+                                if closure_locals.contains(tbl_var) && !roles.contains_key(tbl_var) {
+                                    roles.insert(tbl_var.to_string(), VmRole::VarargUpvals);
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
-
-        if let Stmt::Assign { targets, values } = &stmts[i] {
-            if targets.len() == 4 && values.len() == 4 {
-                if let Some(Stmt::Assign {
-                    targets: t2,
-                    values: v2,
-                }) = stmts.get(i + 1)
-                {
-                    if t2.len() == 1 && v2.len() == 1 {
-                        if let (Some(fs_name), Expr::Index { base, key }) =
-                            (t2[0].as_ident(), v2[0].strip_parens())
-                        {
-                            if base.as_ident() == Some(fs_name) {
-                                if let Some(next_k) = key.as_i64() {
-                                    let all_from_fs = values.iter().all(|v| {
-                                        matches!(v.strip_parens(), Expr::Index { base: b, .. } if b.as_ident() == Some(fs_name))
-                                    });
-                                    if all_from_fs {
-                                        roles.insert(fs_name.to_string(), VmRole::ForStack);
-                                        let mut flds = [0i64; 5];
-                                        flds[4] = next_k;
-                                        for (ti, tgt) in targets.iter().enumerate() {
-                                            let Some(tname) = tgt.as_ident() else { continue };
-                                            let k = match values[ti].strip_parens() {
-                                                Expr::Index { key, .. } => key.as_i64().unwrap_or(0),
-                                                _ => 0,
-                                            };
-                                            match roles.get(tname) {
-                                                Some(VmRole::ForIter) => flds[0] = k,
-                                                Some(VmRole::ForLimit) => flds[1] = k,
-                                                Some(VmRole::ForStep) => flds[2] = k,
-                                                _ => {
-                                                    roles.insert(tname.to_string(), VmRole::ForVar);
-                                                    flds[3] = k;
-                                                }
+                if i > 0 {
+                    if let Stmt::Local { names, values } = &stmts[i - 1] {
+                        if names.len() == 2 && values.len() == 2 {
+                            if let (Some(w_name), Some(m_name)) =
+                                (values[0].as_ident(), values[1].as_ident())
+                            {
+                                if cond.as_ident() == Some(names[0].as_str()) {
+                                    if let Some(Stmt::ForGen {
+                                        vars, body: fbody, ..
+                                    }) = then_body.first()
+                                    {
+                                        if vars.len() == 1 {
+                                            if closure_locals.contains(w_name) {
+                                                roles.insert(w_name.to_string(), VmRole::OpenUpvals);
                                             }
-                                        }
-                                        *for_frame_fields = Some(flds);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if targets.len() == 1 && values.len() == 1 && i + 4 < stmts.len() {
-                if let (Some(fs_name), Expr::Index { base, key }) = (
-                    match &stmts[i + 4] {
-                        Stmt::Assign { targets: t, .. } if t.len() == 1 => t[0].as_ident(),
-                        _ => None,
-                    },
-                    match &stmts[i + 4] {
-                        Stmt::Assign { values: v, .. } if v.len() == 1 => v[0].strip_parens(),
-                        _ => &Expr::Nil,
-                    },
-                ) {
-                    if base.as_ident() == Some(fs_name) {
-                        if let Some(next_k) = key.as_i64() {
-                            let mut ok = true;
-                            let mut pairs = Vec::new();
-                            for j in 0..4 {
-                                if let Stmt::Assign {
-                                    targets: tj,
-                                    values: vj,
-                                } = &stmts[i + j]
-                                {
-                                    if tj.len() == 1 && vj.len() == 1 {
-                                        if let (Some(tn), Expr::Index { base: bj, key: kj }) =
-                                            (tj[0].as_ident(), vj[0].strip_parens())
-                                        {
-                                            if bj.as_ident() == Some(fs_name) {
-                                                if let Some(kn) = kj.as_i64() {
-                                                    pairs.push((tn.to_string(), kn));
-                                                    continue;
-                                                }
+                                            if closure_locals.contains(m_name) {
+                                                roles.insert(m_name.to_string(), VmRole::VarargUpvals);
                                             }
+                                            extract_open_upval_slots(fbody, reg_file, upval_slots);
                                         }
-                                    }
-                                }
-                                ok = false;
-                                break;
-                            }
-                            if ok {
-                                roles.insert(fs_name.to_string(), VmRole::ForStack);
-                                let mut flds = [0i64; 5];
-                                flds[4] = next_k;
-                                for (tn, kn) in pairs {
-                                    match roles.get(&tn) {
-                                        Some(VmRole::ForIter) => flds[0] = kn,
-                                        Some(VmRole::ForLimit) => flds[1] = kn,
-                                        Some(VmRole::ForStep) => flds[2] = kn,
-                                        _ => {
-                                            roles.insert(tn, VmRole::ForVar);
-                                            flds[3] = kn;
-                                        }
-                                    }
-                                }
-                                *for_frame_fields = Some(flds);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Stmt::If {
-            cond, then_body, ..
-        } = &stmts[i]
-        {
-            if let Some(tbl_var) = cond.as_ident() {
-                if let Some(Stmt::ForGen {
-                    vars,
-                    iters,
-                    body: fbody,
-                }) = then_body.first()
-                {
-                    if iters.len() >= 2 && iters[1].as_ident() == Some(tbl_var) {
-                        if vars.len() == 1 {
-                            if closure_locals.contains(tbl_var) && !roles.contains_key(tbl_var) {
-                                roles.insert(tbl_var.to_string(), VmRole::OpenUpvals);
-                            }
-                            extract_open_upval_slots(fbody, reg_file, upval_slots);
-                        } else if vars.len() == 2 {
-                            if closure_locals.contains(tbl_var) && !roles.contains_key(tbl_var) {
-                                roles.insert(tbl_var.to_string(), VmRole::VarargUpvals);
-                            }
-                        }
-                    }
-                }
-            }
-            if i > 0 {
-                if let Stmt::Local { names, values } = &stmts[i - 1] {
-                    if names.len() == 2 && values.len() == 2 {
-                        if let (Some(w_name), Some(m_name)) =
-                            (values[0].as_ident(), values[1].as_ident())
-                        {
-                            if cond.as_ident() == Some(names[0].as_str()) {
-                                if let Some(Stmt::ForGen {
-                                    vars, body: fbody, ..
-                                }) = then_body.first()
-                                {
-                                    if vars.len() == 1 {
-                                        if closure_locals.contains(w_name) {
-                                            roles.insert(w_name.to_string(), VmRole::OpenUpvals);
-                                        }
-                                        if closure_locals.contains(m_name) {
-                                            roles.insert(m_name.to_string(), VmRole::VarargUpvals);
-                                        }
-                                        extract_open_upval_slots(fbody, reg_file, upval_slots);
                                     }
                                 }
                             }
@@ -1774,12 +1775,12 @@ fn detect_upval_and_for_roles(
                 else_body,
                 ..
             } => {
-                detect_upval_and_for_roles(then_body, reg_file, closure_locals, roles, for_frame_fields, upval_slots);
+                detect_upval_and_for_roles(then_body, reg_file, closure_locals, roles, for_frame_fields, upval_slots, detect_for_pop);
                 for (_, b) in elseifs {
-                    detect_upval_and_for_roles(b, reg_file, closure_locals, roles, for_frame_fields, upval_slots);
+                    detect_upval_and_for_roles(b, reg_file, closure_locals, roles, for_frame_fields, upval_slots, detect_for_pop);
                 }
                 if let Some(eb) = else_body {
-                    detect_upval_and_for_roles(eb, reg_file, closure_locals, roles, for_frame_fields, upval_slots);
+                    detect_upval_and_for_roles(eb, reg_file, closure_locals, roles, for_frame_fields, upval_slots, detect_for_pop);
                 }
             }
             Stmt::While { body, .. }
@@ -1787,7 +1788,7 @@ fn detect_upval_and_for_roles(
             | Stmt::Do(body)
             | Stmt::ForNum { body, .. }
             | Stmt::ForGen { body, .. } => {
-                detect_upval_and_for_roles(body, reg_file, closure_locals, roles, for_frame_fields, upval_slots);
+                detect_upval_and_for_roles(body, reg_file, closure_locals, roles, for_frame_fields, upval_slots, detect_for_pop);
             }
             _ => {}
         }

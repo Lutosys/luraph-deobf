@@ -270,6 +270,12 @@ pub enum TmplOp {
         start: TmplVal,
         end: TmplVal,
     },
+    UnpackToRegs {
+        src_reg: TmplVal,
+        start_idx: TmplVal,
+        end_idx: TmplVal,
+        dst_base: TmplVal,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2083,6 +2089,22 @@ impl<'a> SymLifter<'a> {
                     pack_rest: false,
                 });
                 return Ok(());
+            }
+
+            // Idiom 2b: `table.move(R[pack], start_idx, end_idx, dst_base, R)` -> UnpackToRegs!
+            if dst_ident.map_or(false, |d| self.is_reg_file(d)) {
+                if let Some(SymSlot::Val(TmplVal::Reg(pack_reg))) = self.locals.get(sn).cloned() {
+                    let start_idx = self.eval_val(&args[1])?;
+                    let end_idx = self.eval_val(&args[2])?;
+                    let dst_base = self.eval_val(&args[3])?;
+                    self.ops.push(TmplOp::UnpackToRegs {
+                        src_reg: *pack_reg,
+                        start_idx,
+                        end_idx,
+                        dst_base,
+                    });
+                    return Ok(());
+                }
             }
 
             // Idiom 3: Open-arg staging step 1: `table.move(N, 1, N_len, t, N)` (shift pack right in place!)

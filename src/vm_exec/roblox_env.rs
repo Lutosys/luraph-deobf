@@ -3343,15 +3343,15 @@ impl Path2DSeg {
     }
 
     #[inline]
-    fn eval_pt(&self, u: f32) -> (f32, f32) {
+    fn eval_pt_rel(&self, u: f32) -> (f32, f32) {
         match *self {
-            Path2DSeg::Linear(p0, p3) => (p0.0 + (p3.0 - p0.0) * u, p0.1 + (p3.1 - p0.1) * u),
+            Path2DSeg::Linear(p0, p3) => ((p3.0 - p0.0) * u, (p3.1 - p0.1) * u),
             Path2DSeg::Quad(p0, p1, p2) => {
                 let ax = (p0.0 - 2.0 * p1.0) + p2.0;
                 let bx = 2.0 * p1.0 - 2.0 * p0.0;
                 let ay = (p0.1 - 2.0 * p1.1) + p2.1;
                 let by = 2.0 * p1.1 - 2.0 * p0.1;
-                ((ax * u + bx) * u + p0.0, (ay * u + by) * u + p0.1)
+                ((ax * u + bx) * u, (ay * u + by) * u)
             }
             Path2DSeg::Cubic(p0, p1, p2, p3) => {
                 let ax = ((-p0.0 + 3.0 * p1.0) - 3.0 * p2.0) + p3.0;
@@ -3360,12 +3360,20 @@ impl Path2DSeg {
                 let ay = ((-p0.1 + 3.0 * p1.1) - 3.0 * p2.1) + p3.1;
                 let by = (3.0 * p0.1 - 6.0 * p1.1) + 3.0 * p2.1;
                 let cy = -3.0 * p0.1 + 3.0 * p1.1;
-                (
-                    ((ax * u + bx) * u + cx) * u + p0.0,
-                    ((ay * u + by) * u + cy) * u + p0.1,
-                )
+                (((ax * u + bx) * u + cx) * u, ((ay * u + by) * u + cy) * u)
             }
         }
+    }
+
+    #[inline]
+    fn eval_pt(&self, u: f32) -> (f32, f32) {
+        let p0 = match *self {
+            Path2DSeg::Linear(p0, _)
+            | Path2DSeg::Quad(p0, _, _)
+            | Path2DSeg::Cubic(p0, _, _, _) => p0,
+        };
+        let (dx, dy) = self.eval_pt_rel(u);
+        (dx + p0.0, dy + p0.1)
     }
 
     #[inline]
@@ -3418,7 +3426,7 @@ impl Path2DSeg {
 
     fn length_subdiv(&self, u0: f32, u1: f32, p0: (f32, f32), p1: (f32, f32), c: f32, depth: u32) -> f32 {
         let um = 0.5f32 * (u0 + u1);
-        let pm = self.eval_pt(um);
+        let pm = self.eval_pt_rel(um);
         let l1 = dist_f32(p0, pm);
         let l2 = dist_f32(pm, p1);
         let s2 = l1 + l2;
@@ -3433,8 +3441,10 @@ impl Path2DSeg {
         match *self {
             Path2DSeg::Linear(p0, p3) => dist_f32(p0, p3),
             _ => {
-                let p0 = self.eval_pt(0.0);
-                let p1 = self.eval_pt(1.0);
+                // Evaluate in origin-relative segment coordinates so translating
+                // by `p0` does not quantize small subdivision chords in f32.
+                let p0 = (0.0f32, 0.0f32);
+                let p1 = self.eval_pt_rel(1.0);
                 self.length_subdiv(0.0, 1.0, p0, p1, dist_f32(p0, p1), 0)
             }
         }
@@ -3619,3 +3629,25 @@ fn lookup_enum_value(enum_name: &str, item_name: &str) -> Option<i64> {
 fn lookup_enum_name(enum_name: &str, val: i64) -> Option<&'static str> {
     crate::roblox_enums::lookup_enum_name(enum_name, val)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path2d_length_is_origin_relative_exact_f32() {
+        // Quadratic segments translated far from origin must not lose f32 mantissa
+        // bits when subdividing small chords during arc-length integration.
+        let q1 = Path2DSeg::Quad((117.5, 6.0), (120.5, 25.375), (82.625, 3.0));
+        assert_eq!(q1.length().to_bits(), 0x4231_873e);
+
+        let q2 = Path2DSeg::Quad((84.0, 76.8125), (51.0, 87.375), (58.0, 125.5));
+        assert_eq!(q2.length().to_bits(), 0x4276_6e48);
+
+        // Translation invariance: shifting all control points preserves exact f32 length.
+        let q1_shifted = Path2DSeg::Quad((0.0, 0.0), (3.0, 19.375), (-34.875, -3.0));
+        assert_eq!(q1.length().to_bits(), q1_shifted.length().to_bits());
+    }
+}
+
+
