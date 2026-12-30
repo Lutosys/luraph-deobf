@@ -18,6 +18,7 @@ pub enum VmRole {
     RegFile,
     Pc,
     DispId,
+    StackPtr,
     KeyReg(u8), // 0 = KeyH, 1 = KeyL
     Env,
     OpenUpvals,
@@ -30,6 +31,18 @@ pub enum VmRole {
     Builtin(BuiltinId),
     ForIterHelper,
     ErrorHandler,
+}
+
+#[derive(Debug, Clone)]
+pub struct StackShadowKey {
+    pub disp_id: u32,
+    pub shadow_name: String,
+    pub alias_name: String,
+    pub l2_arg_idx: usize,
+    /// Secondary scoped local (e.g. `f = l` in `local c, f = y, l`) tracked as KeyReg(2).
+    pub extra_name: String,
+    /// Which outer key register initializes `extra_name` (usually KeyReg(0)).
+    pub extra_key_src: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +74,15 @@ pub struct VmFactoryRoles {
     pub is_pcall_wrapped: bool,
     pub for_frame_fields: Option<[i64; 5]>,
     pub upval_cell_slots: UpvalCellSlots,
+    /// True for Luraph stack-VM factories (explicit operand stack + stack pointer role).
+    pub is_stack_vm: bool,
+    /// Factory arg index supplying the initial stack top / frame base `g`.
+    pub stack_top_arg_idx: Option<usize>,
+    /// Level-1 arg indices array (effective param name -> arg idx).
+    pub stack_ptr_name: Option<String>,
+    /// Optional per-dispatcher shadowed local key pair (e.g. factory 111 `Y==184`:
+    /// `C = c; local c, f = y, l`, where `c` is initialized from an L2 arg).
+    pub stack_shadow_key: Option<StackShadowKey>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,24 +193,22 @@ fn find_pcall_inner_func<'a>(stmts: &'a [Stmt]) -> Option<&'a FuncBody> {
 
 fn has_while_true(stmts: &[Stmt]) -> bool {
     for s in stmts {
-        match s {
-            Stmt::While { cond, .. } if matches!(cond.strip_parens(), Expr::Bool(true)) => {
+        if crate::stage1::infinite_vm_loop_body(s).is_some() {
+            return true;
+        }
+        if let Stmt::If {
+            then_body,
+            elseifs,
+            else_body,
+            ..
+        } = s
+        {
+            if has_while_true(then_body)
+                || elseifs.iter().any(|(_, b)| has_while_true(b))
+                || else_body.as_ref().map_or(false, |b| has_while_true(b))
+            {
                 return true;
             }
-            Stmt::If {
-                then_body,
-                elseifs,
-                else_body,
-                ..
-            } => {
-                if has_while_true(then_body)
-                    || elseifs.iter().any(|(_, b)| has_while_true(b))
-                    || else_body.as_ref().map_or(false, |b| has_while_true(b))
-                {
-                    return true;
-                }
-            }
-            _ => {}
         }
     }
     false
@@ -316,7 +336,7 @@ pub fn analyze_vm_roles(
                                         }
                                     }
                                 }
-                            } else if matches!(is, Stmt::While { .. }) {
+                            } else if crate::stage1::infinite_vm_loop_body(is).is_some() {
                                 break;
                             }
                         }
@@ -324,7 +344,7 @@ pub fn analyze_vm_roles(
                 }
                 break;
             }
-            Stmt::While { .. } => break,
+            s if crate::stage1::infinite_vm_loop_body(s).is_some() => break,
             _ => {}
         }
     }
@@ -450,6 +470,69 @@ pub fn analyze_vm_roles(
             if let Some(&l2i) = cap.assign_from_l2.get(kv).or_else(|| live_l2_vars.get(kv)) {
                 key_l2_arg_idx[*kidx as usize] = Some(l2i);
             }
+        }
+    }
+
+    // Detect per-dispatcher shadowed local key pairs in Level-3 `if Y == <disp>` blocks
+    // (factory 111 pattern: `C = c; local c, f = y, l; while true do ...`).
+    let mut stack_shadow_key: Option<StackShadowKey> = None;
+    if let Some(disp_var) = scan.disp_var.as_ref() {
+        for stmt in unwrapped.level3.body.iter() {
+            let Stmt::If { cond, then_body, .. } = stmt else { continue };
+            let Expr::BinOp { op: BinOp::Eq, left, right } = cond.strip_parens() else { continue };
+            let disp_id = if left.as_ident() == Some(disp_var.as_str()) {
+                right.as_i64()
+            } else if right.as_ident() == Some(disp_var.as_str()) {
+                left.as_i64()
+            } else {
+                None
+            };
+            let Some(disp_id) = disp_id else { continue };
+            for st in then_body.iter() {
+                let Stmt::Local { names, values } = st else { continue };
+                let mut shadow_found: Option<(String, usize)> = None;
+                let mut extra_name = String::new();
+                let mut extra_key_src: Option<u8> = None;
+                for (n, v) in names.iter().zip(values.iter()) {
+                    let Some(vin) = v.as_ident() else { continue };
+                    if matches!(var_roles.get(n), Some(VmRole::KeyReg(_))) {
+                        if let Some(&l2i) = live_l2_vars.get(vin).or_else(|| cap.assign_from_l2.get(vin)) {
+                            shadow_found = Some((n.clone(), l2i));
+                        }
+                    } else if let Some(VmRole::KeyReg(k)) = var_roles.get(vin).copied() {
+                        if extra_name.is_empty() {
+                            extra_name = n.clone();
+                            extra_key_src = Some(k);
+                        }
+                    }
+                }
+                if let Some((n, l2i)) = shadow_found {
+                    let mut alias_name = String::new();
+                    for st2 in then_body.iter() {
+                        if let Stmt::Assign { targets, values } = st2 {
+                            if targets.len() == 1 && values.len() == 1 {
+                                if values[0].as_ident() == Some(n.as_str()) {
+                                    if let Some(t) = targets[0].as_ident() {
+                                        if t != n {
+                                            alias_name = t.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stack_shadow_key = Some(StackShadowKey {
+                        disp_id: disp_id as u32,
+                        shadow_name: n,
+                        alias_name,
+                        l2_arg_idx: l2i,
+                        extra_name,
+                        extra_key_src,
+                    });
+                    break;
+                }
+            }
+            if stack_shadow_key.is_some() { break; }
         }
     }
 
@@ -619,6 +702,32 @@ pub fn analyze_vm_roles(
         var_roles.insert(name.clone(), VmRole::ConstCol(slot as u8));
     }
 
+    // Detect Stack-VM stack pointer role: the most frequently used bare identifier indexing
+    // the RegFile stack table (`C[b]`, `C[b - 1]`, ...) that is not already a known role.
+    let mut stack_ptr_name: Option<String> = None;
+    let mut stack_top_arg_idx: Option<usize> = None;
+    if let Some(reg_file_name) = var_roles
+        .iter()
+        .find_map(|(k, r)| if *r == VmRole::RegFile { Some(k.clone()) } else { None })
+    {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        count_stack_ptr_keys(unwrapped.disp_stmts, &reg_file_name, &var_roles, &mut counts);
+        let mut cands: Vec<(String, usize)> = counts
+            .into_iter()
+            .filter(|(k, c)| *c >= 5 && !var_roles.contains_key(k) && !param_indices.contains_key(k))
+            .collect();
+        cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (sp_name, _) in cands {
+            if let Some(arg_idx) = find_stack_top_arg_idx(&unwrapped.level3.body, &sp_name, &env) {
+                var_roles.insert(sp_name.clone(), VmRole::StackPtr);
+                stack_top_arg_idx = Some(arg_idx);
+                stack_ptr_name = Some(sp_name);
+                break;
+            }
+        }
+    }
+    let is_stack_vm = stack_ptr_name.is_some();
+
     // Detect `ForStack`/`ForIter`/`ForLimit`/`ForStep`/`ForVar` and `OpenUpvals`/`VarargUpvals`/`UpvalCellSlots`
     let mut for_frame_fields = None;
     let mut upval_cell_slots = UpvalCellSlots::default();
@@ -669,6 +778,10 @@ pub fn analyze_vm_roles(
         is_pcall_wrapped: unwrapped.is_pcall_wrapped,
         for_frame_fields,
         upval_cell_slots,
+        is_stack_vm,
+        stack_top_arg_idx,
+        stack_ptr_name,
+        stack_shadow_key,
     })
 }
 
@@ -904,7 +1017,8 @@ fn scan_dispatchers_for_roles(
                     scan_dispatchers_for_roles(eb, live_l1_vars, live_l2_vars, known_roles, scan);
                 }
             }
-            Stmt::While { cond, body } if matches!(cond.strip_parens(), Expr::Bool(true)) => {
+            s if crate::stage1::infinite_vm_loop_body(s).is_some() => {
+                let body = crate::stage1::infinite_vm_loop_body(s).unwrap();
                 if let Some(last) = body.last() {
                     if let Some(p) = extract_pc_inc_var(last) {
                         scan.pc_var = Some(p);
@@ -1625,6 +1739,160 @@ fn detect_upval_and_for_roles(
                     }
                 }
             }
+            // Detect ForGenPrep:
+            //   FS = {[k1]=FS, ...}; (5-field self-linked table)
+            //   ..., coro = ..., wrap(helper);
+            //   coro(RT, R[b], R[b+1], R[b+2]);
+            //   ITER = coro;
+            //   VAR = int_col[pc];
+            //   PC = int_col[pc];
+            if let Stmt::Assign { targets, values } = &stmts[i] {
+                let self_table_fs = targets.iter().zip(values.iter()).find_map(|(t, v)| {
+                    let fs = t.as_ident()?;
+                    if !closure_locals.contains(fs) {
+                        return None;
+                    }
+                    let Expr::Table(fields) = v.strip_parens() else {
+                        return None;
+                    };
+                    if fields.len() != 5 {
+                        return None;
+                    }
+                    let has_self = fields.iter().any(|f| match f {
+                        TableField::KeyVal(_, fv) | TableField::NameVal(_, fv) | TableField::ArrayVal(fv) => {
+                            fv.as_ident() == Some(fs)
+                        }
+                    });
+                    if has_self { Some(fs.to_string()) } else { None }
+                });
+                if let Some(fs) = self_table_fs {
+                    if let Some((call_rel, coro_tmp)) = stmts[i + 1..].iter().enumerate().find_map(|(off, s)| {
+                        let Stmt::Call(Expr::Call { func, args }) = s else {
+                            return None;
+                        };
+                        if args.len() != 4 {
+                            return None;
+                        }
+                        let cn = func.as_ident()?;
+                        let primes_regs = args[1..4].iter().all(|a| {
+                            matches!(a.strip_parens(), Expr::Index { base, .. } if base.as_ident() == Some(reg_file))
+                        });
+                        if primes_regs {
+                            Some((i + 1 + off, cn.to_string()))
+                        } else {
+                            None
+                        }
+                    }) {
+                        let coro_from_call = stmts[i + 1..call_rel].iter().any(|s| {
+                            let pairs: (&[Expr], &[Expr]) = match s {
+                                Stmt::Assign { targets, values } => (targets.as_slice(), values.as_slice()),
+                                _ => return false,
+                            };
+                            pairs.0.iter().zip(pairs.1.iter()).any(|(t, v)| {
+                                t.as_ident() == Some(coro_tmp.as_str())
+                                    && matches!(v.strip_parens(), Expr::Call { args, .. } if args.len() == 1)
+                            })
+                        });
+                        if coro_from_call {
+                            if !roles.contains_key(&fs) {
+                                roles.insert(fs.clone(), VmRole::ForStack);
+                            }
+                            let mut iter_var_found: Option<String> = None;
+                            for s in &stmts[call_rel + 1..] {
+                                if let Stmt::Assign { targets, values } = s {
+                                    for (t, v) in targets.iter().zip(values.iter()) {
+                                        let Some(tn) = t.as_ident() else { continue };
+                                        if !closure_locals.contains(tn) || tn == fs {
+                                            continue;
+                                        }
+                                        if v.as_ident() == Some(coro_tmp.as_str()) {
+                                            if !roles.contains_key(tn) {
+                                                roles.insert(tn.to_string(), VmRole::ForIter);
+                                            }
+                                            iter_var_found = Some(tn.to_string());
+                                        } else if !roles.contains_key(tn)
+                                            && iter_var_found.as_deref() != Some(tn)
+                                        {
+                                            if let Expr::Index { base, .. } = v.strip_parens() {
+                                                if matches!(
+                                                    base.as_ident().and_then(|b| roles.get(b)),
+                                                    Some(VmRole::IntCol(_))
+                                                ) {
+                                                    roles.insert(tn.to_string(), VmRole::ForVar);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Detect ForGenStep when ForGenPrep is not present in the same factory:
+            //   local ok, v1 [, v2, ...] = ITER();
+            //   if ok then R[b] = v1; ...; pc = body else pc = exit end
+            let gen_step_iter: Option<(String, String)> = match &stmts[i] {
+                Stmt::Local { names, values } => {
+                    values.iter().enumerate().find_map(|(pos, v)| {
+                        let Expr::Call { func, args } = v.strip_parens() else {
+                            return None;
+                        };
+                        if !args.is_empty() {
+                            return None;
+                        }
+                        let it = func.as_ident()?;
+                        let ok = names.get(pos)?;
+                        if names.len() >= pos + 2 && closure_locals.contains(it) && !roles.contains_key(it) {
+                            Some((it.to_string(), ok.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                }
+                Stmt::Assign { targets, values } => {
+                    values.iter().enumerate().find_map(|(pos, v)| {
+                        let Expr::Call { func, args } = v.strip_parens() else {
+                            return None;
+                        };
+                        if !args.is_empty() {
+                            return None;
+                        }
+                        let it = func.as_ident()?;
+                        let ok = targets.get(pos)?.as_ident()?;
+                        if targets.len() >= pos + 2 && closure_locals.contains(it) && !roles.contains_key(it) {
+                            Some((it.to_string(), ok.to_string()))
+                        } else {
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if let Some((iter_v, ok_v)) = gen_step_iter {
+                if let Some(Stmt::If {
+                    cond,
+                    then_body,
+                    else_body: Some(eb),
+                    ..
+                }) = stmts.get(i + 1)
+                {
+                    if cond.as_ident() == Some(ok_v.as_str()) {
+                        let writes_reg = then_body.iter().any(|ts| match ts {
+                            Stmt::Assign { targets, .. } => targets.iter().any(|t| {
+                                matches!(t.strip_parens(), Expr::Index { base, .. } if base.as_ident() == Some(reg_file))
+                            }),
+                            _ => false,
+                        });
+                        let exit_sets_pc = eb.len() == 1
+                            && matches!(&eb[0], Stmt::Assign { targets, .. } if targets.len() == 1
+                                && targets[0].as_ident().and_then(|n| roles.get(n)) == Some(&VmRole::Pc));
+                        if writes_reg && exit_sets_pc {
+                            roles.insert(iter_v, VmRole::ForIter);
+                        }
+                    }
+                }
+            }
         } else if for_frame_fields.is_none() {
             // Generalized ForPop detector: matches ANY split of the 5 field restores across
             // 1..=5 consecutive `Stmt::Assign` statements (e.g., 5, 4+1, 3+2, 2+3, 1+1+1+1+1)
@@ -1692,6 +1960,9 @@ fn detect_upval_and_for_roles(
                             roles.insert(fs.clone(), VmRole::ForStack);
                             let mut flds = [0i64; 5];
                             flds[4] = next_k;
+                            let has_known_for_var = pairs
+                                .iter()
+                                .any(|(t, _, _)| t != &fs && roles.get(t) == Some(&VmRole::ForVar));
                             for (tn, kn, _) in pairs {
                                 if tn == fs {
                                     continue;
@@ -1700,10 +1971,12 @@ fn detect_upval_and_for_roles(
                                     Some(VmRole::ForIter) => flds[0] = kn,
                                     Some(VmRole::ForLimit) => flds[1] = kn,
                                     Some(VmRole::ForStep) => flds[2] = kn,
-                                    _ => {
+                                    Some(VmRole::ForVar) => flds[3] = kn,
+                                    _ if !has_known_for_var => {
                                         roles.insert(tn, VmRole::ForVar);
                                         flds[3] = kn;
                                     }
+                                    _ => {}
                                 }
                             }
                             *for_frame_fields = Some(flds);
@@ -1816,4 +2089,245 @@ fn extract_open_upval_slots(stmts: &[Stmt], reg_file: &str, slots: &mut UpvalCel
             _ => {}
         }
     }
+}
+
+/// Minimal synthetic role map used by doc-hidden test helpers in dispatch/lifter.
+#[doc(hidden)]
+pub fn test_minimal_roles() -> VmFactoryRoles {
+    VmFactoryRoles {
+        factory_key: String::new(),
+        param_indices: HashMap::new(),
+        var_roles: HashMap::new(),
+        int_col_arg_idx: [None; 4],
+        const_col_arg_idx: [None; 4],
+        int_col_names: [None, None, None, None],
+        const_col_names: [None, None, None, None],
+        init_disp_arg_idx: None,
+        entry_pc_arg_idx: None,
+        stack_size_arg_idx: None,
+        keys_arg_idx: None,
+        key_l2_arg_idx: [None, None],
+        upvals_l2_arg_idx: None,
+        chunk_arg_idx: None,
+        line_info_arg_idx: None,
+        is_pcall_wrapped: false,
+        for_frame_fields: None,
+        upval_cell_slots: UpvalCellSlots::default(),
+        is_stack_vm: false,
+        stack_top_arg_idx: None,
+        stack_ptr_name: None,
+        stack_shadow_key: None,
+    }
+}
+
+
+fn count_stack_ptr_keys(
+    stmts: &[Stmt],
+    reg_file: &str,
+    known_roles: &HashMap<String, VmRole>,
+    counts: &mut HashMap<String, usize>,
+) {
+    let mut shadowed: HashSet<String> = HashSet::new();
+    count_stack_ptr_block(stmts, reg_file, known_roles, 0, &mut shadowed, counts);
+}
+
+fn count_stack_ptr_block(
+    stmts: &[Stmt],
+    reg_file: &str,
+    known_roles: &HashMap<String, VmRole>,
+    depth: usize,
+    shadowed: &mut HashSet<String>,
+    counts: &mut HashMap<String, usize>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Local { names, values } => {
+                for v in values {
+                    count_stack_ptr_expr(v, reg_file, known_roles, shadowed, counts);
+                }
+                if depth > 0 {
+                    for n in names {
+                        shadowed.insert(n.clone());
+                    }
+                }
+            }
+            Stmt::Assign { targets, values } => {
+                for v in values {
+                    count_stack_ptr_expr(v, reg_file, known_roles, shadowed, counts);
+                }
+                for t in targets {
+                    count_stack_ptr_expr(t, reg_file, known_roles, shadowed, counts);
+                }
+            }
+            Stmt::CompoundAssign { target, value, .. } => {
+                count_stack_ptr_expr(target, reg_file, known_roles, shadowed, counts);
+                count_stack_ptr_expr(value, reg_file, known_roles, shadowed, counts);
+            }
+            Stmt::Call(e) => count_stack_ptr_expr(e, reg_file, known_roles, shadowed, counts),
+            Stmt::If { cond, then_body, elseifs, else_body } => {
+                count_stack_ptr_expr(cond, reg_file, known_roles, shadowed, counts);
+                {
+                    let mut sh = shadowed.clone();
+                    count_stack_ptr_block(then_body, reg_file, known_roles, depth + 1, &mut sh, counts);
+                }
+                for (c, b) in elseifs {
+                    count_stack_ptr_expr(c, reg_file, known_roles, shadowed, counts);
+                    let mut sh = shadowed.clone();
+                    count_stack_ptr_block(b, reg_file, known_roles, depth + 1, &mut sh, counts);
+                }
+                if let Some(eb) = else_body {
+                    let mut sh = shadowed.clone();
+                    count_stack_ptr_block(eb, reg_file, known_roles, depth + 1, &mut sh, counts);
+                }
+            }
+            Stmt::ForNum { var, start, end, step, body } => {
+                count_stack_ptr_expr(start, reg_file, known_roles, shadowed, counts);
+                count_stack_ptr_expr(end, reg_file, known_roles, shadowed, counts);
+                if let Some(st) = step { count_stack_ptr_expr(st, reg_file, known_roles, shadowed, counts); }
+                let mut sh = shadowed.clone();
+                sh.insert(var.clone());
+                count_stack_ptr_block(body, reg_file, known_roles, depth + 1, &mut sh, counts);
+            }
+            Stmt::ForGen { vars, iters, body } => {
+                for it in iters { count_stack_ptr_expr(it, reg_file, known_roles, shadowed, counts); }
+                let mut sh = shadowed.clone();
+                for v in vars { sh.insert(v.clone()); }
+                count_stack_ptr_block(body, reg_file, known_roles, depth + 1, &mut sh, counts);
+            }
+            Stmt::While { cond, body } | Stmt::Repeat { body, cond } => {
+                count_stack_ptr_expr(cond, reg_file, known_roles, shadowed, counts);
+                let mut sh = shadowed.clone();
+                count_stack_ptr_block(body, reg_file, known_roles, depth + 1, &mut sh, counts);
+            }
+            Stmt::Do(b) => {
+                let mut sh = shadowed.clone();
+                count_stack_ptr_block(b, reg_file, known_roles, depth + 1, &mut sh, counts);
+            }
+            Stmt::Return(vs) => {
+                for v in vs { count_stack_ptr_expr(v, reg_file, known_roles, shadowed, counts); }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn count_stack_ptr_expr(
+    e: &Expr,
+    reg_file: &str,
+    known_roles: &HashMap<String, VmRole>,
+    shadowed: &HashSet<String>,
+    counts: &mut HashMap<String, usize>,
+) {
+    match e {
+        Expr::Index { base, key } => {
+            if base.as_ident() == Some(reg_file) {
+                let mut found: Option<String> = None;
+                match key.strip_parens() {
+                    Expr::Ident(k) => found = Some(k.clone()),
+                    Expr::BinOp { op: BinOp::Add | BinOp::Sub, left, right } => {
+                        if let Some(k) = left.as_ident() {
+                            if right.as_i64().is_some() { found = Some(k.to_string()); }
+                        } else if let Some(k) = right.as_ident() {
+                            if left.as_i64().is_some() { found = Some(k.to_string()); }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(k) = found {
+                    if !known_roles.contains_key(&k) && !shadowed.contains(&k) {
+                        *counts.entry(k).or_insert(0) += 1;
+                    }
+                }
+            }
+            count_stack_ptr_expr(base, reg_file, known_roles, shadowed, counts);
+            count_stack_ptr_expr(key, reg_file, known_roles, shadowed, counts);
+        }
+        Expr::BinOp { left, right, .. } => {
+            count_stack_ptr_expr(left, reg_file, known_roles, shadowed, counts);
+            count_stack_ptr_expr(right, reg_file, known_roles, shadowed, counts);
+        }
+        Expr::UnOp { expr, .. } | Expr::Paren(expr) | Expr::Field { base: expr, .. } => {
+            count_stack_ptr_expr(expr, reg_file, known_roles, shadowed, counts);
+        }
+        Expr::Call { func, args } => {
+            count_stack_ptr_expr(func, reg_file, known_roles, shadowed, counts);
+            for a in args { count_stack_ptr_expr(a, reg_file, known_roles, shadowed, counts); }
+        }
+        Expr::MethodCall { base, args, .. } => {
+            count_stack_ptr_expr(base, reg_file, known_roles, shadowed, counts);
+            for a in args { count_stack_ptr_expr(a, reg_file, known_roles, shadowed, counts); }
+        }
+        Expr::IfExpr { cond, then_expr, elseifs, else_expr } => {
+            count_stack_ptr_expr(cond, reg_file, known_roles, shadowed, counts);
+            count_stack_ptr_expr(then_expr, reg_file, known_roles, shadowed, counts);
+            for (c, t) in elseifs {
+                count_stack_ptr_expr(c, reg_file, known_roles, shadowed, counts);
+                count_stack_ptr_expr(t, reg_file, known_roles, shadowed, counts);
+            }
+            count_stack_ptr_expr(else_expr, reg_file, known_roles, shadowed, counts);
+        }
+        Expr::Table(fields) => {
+            for f in fields {
+                match f {
+                    TableField::ArrayVal(v) | TableField::NameVal(_, v) => {
+                        count_stack_ptr_expr(v, reg_file, known_roles, shadowed, counts);
+                    }
+                    TableField::KeyVal(k, v) => {
+                        count_stack_ptr_expr(k, reg_file, known_roles, shadowed, counts);
+                        count_stack_ptr_expr(v, reg_file, known_roles, shadowed, counts);
+                    }
+                }
+            }
+        }
+        Expr::Func(fb) => {
+            let mut sh = shadowed.clone();
+            count_stack_ptr_block(&fb.body, reg_file, known_roles, 1, &mut sh, counts);
+        }
+        _ => {}
+    }
+}
+
+fn find_stack_top_arg_idx(
+    stmts: &[Stmt],
+    sp_name: &str,
+    env: &HashMap<String, HeaderVal>,
+) -> Option<usize> {
+    for s in stmts {
+        match s {
+            Stmt::Assign { targets, values } => {
+                for (t, v) in targets.iter().zip(values.iter()) {
+                    if t.as_ident() == Some(sp_name) {
+                        if let Some(vn) = v.strip_parens().as_ident() {
+                            if let Some(HeaderVal::L1Param(idx)) = env.get(vn) {
+                                return Some(*idx);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Local { names, values } => {
+                for (n, v) in names.iter().zip(values.iter()) {
+                    if n == sp_name {
+                        if let Some(vn) = v.strip_parens().as_ident() {
+                            if let Some(HeaderVal::L1Param(idx)) = env.get(vn) {
+                                return Some(*idx);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If { then_body, elseifs, else_body, .. } => {
+                if let Some(x) = find_stack_top_arg_idx(then_body, sp_name, env) { return Some(x); }
+                for (_, b) in elseifs {
+                    if let Some(x) = find_stack_top_arg_idx(b, sp_name, env) { return Some(x); }
+                }
+                if let Some(eb) = else_body {
+                    if let Some(x) = find_stack_top_arg_idx(eb, sp_name, env) { return Some(x); }
+                }
+            }
+            Stmt::Do(b) => { if let Some(x) = find_stack_top_arg_idx(b, sp_name, env) { return Some(x); } }
+            _ => {}
+        }
+    }
+    None
 }

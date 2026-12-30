@@ -11,7 +11,7 @@ pub fn resolve_seed(
     seed_source: SeedSource,
     cols: &[Vec<i64>; 4],
     pc: usize,
-    keys: [Option<u32>; 2],
+    keys: [Option<u32>; 3],
 ) -> Result<u32, String> {
     match seed_source {
         SeedSource::Col(c) => cols[c as usize]
@@ -39,18 +39,21 @@ pub fn apply_xorshift29(
     start_col: u8,
     start_add: i64,
     len_col: u8,
+    len_off: i32,
+    seed_off: i32,
     seed_source: SeedSource,
     col_shifts: &[(u8, u32)],
     nop_col: u8,
     nop_val: i64,
-    keys: [Option<u32>; 2],
+    keys: [Option<u32>; 3],
 ) -> Result<(usize, usize), String> {
     let start_raw = *cols[start_col as usize]
         .get(pc)
         .ok_or_else(|| format!("xorshift start_col {} oob at pc {}", start_col, pc))?;
+    let len_idx = (pc as i64 + len_off as i64).max(0) as usize;
     let len_raw = *cols[len_col as usize]
-        .get(pc)
-        .ok_or_else(|| format!("xorshift len_col {} oob at pc {}", len_col, pc))?;
+        .get(len_idx)
+        .ok_or_else(|| format!("xorshift len_col {} oob at pc {} off {}", len_col, pc, len_off))?;
     let max_col_len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
     if start_raw < 0 || len_raw < 0 {
         return Err(format!(
@@ -68,7 +71,8 @@ pub fn apply_xorshift29(
     }
     let end = start.saturating_add(len).min(max_col_len);
 
-    let mut x = resolve_seed(seed_source, cols, pc, keys)?;
+    let seed_idx = (pc as i64 + seed_off as i64).max(0) as usize;
+    let mut x = resolve_seed(seed_source, cols, seed_idx, keys)?;
 
     for dst_pc in start..end {
         x = (x ^ (x << 13)) & 0x1FFF_FFFF;
@@ -100,21 +104,35 @@ pub fn apply_dynamic_unpack(
     packed_col: u8,
     split_mode: DynSplitMode,
     patches: &[DynColPatch],
-    keys: [Option<u32>; 2],
+    keys: [Option<u32>; 3],
 ) -> Result<(), String> {
     let h = keys[key_idx as usize]
         .ok_or_else(|| format!("dynamic unpack missing KeyReg({}) at pc {}", key_idx, pc))?;
     let y = h ^ ((h >> 14) & 262_143) ^ ((h >> 28) & 15);
 
+    let packed = *cols[packed_col as usize]
+        .get(pc)
+        .ok_or_else(|| format!("dynamic unpack packed_col {} oob at pc {}", packed_col, pc))?
+        as u32;
     let mut orig = [0u32; 4];
     for c in 0..4 {
-        orig[c] = *cols[c]
-            .get(pc)
-            .ok_or_else(|| format!("dynamic unpack col {} oob at pc {}", c, pc))?
-            as u32;
+        if let Some(&v) = cols[c].get(pc) {
+            orig[c] = v as u32;
+        }
     }
-
-    let packed = orig[packed_col as usize];
+    for p in patches {
+        if let DynValSrc::OrigCol(c) = p.src {
+            if cols[c as usize].get(pc).is_none() {
+                return Err(format!("dynamic unpack src col {} oob at pc {}", c, pc));
+            }
+        }
+        if cols[p.target_col as usize].get(pc).is_none() {
+            return Err(format!(
+                "dynamic unpack target col {} oob at pc {}",
+                p.target_col, pc
+            ));
+        }
+    }
     let r: u32 = match split_mode {
         DynSplitMode::ThreeWay16K2M => {
             if packed < 16384 {
@@ -160,23 +178,30 @@ pub fn apply_lazy_buf_xor(
     chunk_tbl: Option<&Rc<RefCell<LuaTable>>>,
     const_id_col: u8,
     key_source: SeedSource,
+    packed_shift8: bool,
     off_slot: i64,
     buf_slot: i64,
     magic_xor: u32,
     varint: VarintScheme,
     patches: &[(u8, i64)],
-    keys: [Option<u32>; 2],
+    keys: [Option<u32>; 3],
     decrypted_consts: &mut HashSet<(u64, i64)>,
 ) -> Result<(), String> {
-    let const_id = *cols[const_id_col as usize]
-        .get(pc)
-        .ok_or_else(|| format!("lazy buf xor const_id_col {} oob at pc {}", const_id_col, pc))?;
+    let raw_seed = resolve_seed(key_source, cols, pc, keys)?;
+    let (const_id, seed_key) = if packed_shift8 {
+        ((raw_seed >> 8) as i64, raw_seed & 0xFF)
+    } else {
+        let cid = *cols[const_id_col as usize]
+            .get(pc)
+            .ok_or_else(|| format!("lazy buf xor const_id_col {} oob at pc {}", const_id_col, pc))?;
+        (cid, raw_seed)
+    };
 
     let chunk_rc = chunk_tbl.ok_or_else(|| format!("lazy buf xor missing chunk table at pc {}", pc))?;
     let chunk_id = chunk_rc.borrow().id;
 
     if !decrypted_consts.contains(&(chunk_id, const_id)) {
-        let y = resolve_seed(key_source, cols, pc, keys)?;
+        let y = seed_key;
         let (off_tbl_val, buf_val) = {
             let cb = chunk_rc.borrow();
             (cb.raw_get_int(off_slot), cb.raw_get_int(buf_slot))

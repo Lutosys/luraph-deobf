@@ -4,6 +4,11 @@ use crate::luau::ast::*;
 
 use super::roles::{unwrap_vm_factory, VmFactoryRoles, VmRole};
 
+/// Sentinel dispatcher ID assigned when a VM dispatcher selector uses an unresolved hoisted constant
+/// (e.g. `if disp == consts[201] then while true do ... end`). Resolved dynamically once any
+/// `SwitchDisp` or `init_disp` targets the unmatched runtime dispatcher ID.
+pub const UNRESOLVED_DISP_ID: u32 = u32::MAX;
+
 #[derive(Debug, Clone)]
 pub struct HandlerAst {
     pub disp_id: u32,
@@ -72,13 +77,14 @@ fn collect_dispatcher_loops(
     out: &mut HashMap<u32, DispatcherInfo>,
 ) {
     for stmt in stmts {
-        match stmt {
-            Stmt::While { cond, .. } if matches!(cond.strip_parens(), Expr::Bool(true)) => {
-                // Single-dispatcher VM (no outer `if disp == ID` wrapper!)
-                if let Some(info) = extract_single_dispatcher(0, std::slice::from_ref(stmt), roles) {
-                    out.insert(0, info);
-                }
+        if crate::stage1::infinite_vm_loop_body(stmt).is_some() {
+            // Single-dispatcher VM (no outer `if disp == ID` wrapper!)
+            if let Some(info) = extract_single_dispatcher(0, std::slice::from_ref(stmt), roles) {
+                out.insert(0, info);
             }
+            continue;
+        }
+        match stmt {
             Stmt::If {
                 cond,
                 then_body,
@@ -115,6 +121,12 @@ fn extract_disp_id(
     roles: &VmFactoryRoles,
     init_cond_map: &HashMap<String, u32>,
 ) -> Option<u32> {
+    let is_const_ref = |e: &Expr| -> bool {
+        matches!(
+            e.strip_parens(),
+            Expr::Index { base, key } if base.as_ident().is_some() && key.as_i64().is_some()
+        )
+    };
     match cond.strip_parens() {
         Expr::Ident(id) => init_cond_map.get(id).copied(),
         Expr::BinOp {
@@ -122,20 +134,30 @@ fn extract_disp_id(
             left,
             right,
         } => {
-            if let (Some(l), Some(n)) = (left.as_ident(), right.as_i64()) {
+            if let Some(l) = left.as_ident() {
                 if matches!(
                     roles.var_roles.get(l),
                     Some(VmRole::DispId | VmRole::InitDisp)
                 ) {
-                    return Some(n as u32);
+                    if let Some(n) = right.as_i64() {
+                        return Some(n as u32);
+                    }
+                    if is_const_ref(right) {
+                        return Some(UNRESOLVED_DISP_ID);
+                    }
                 }
             }
-            if let (Some(n), Some(r)) = (left.as_i64(), right.as_ident()) {
+            if let Some(r) = right.as_ident() {
                 if matches!(
                     roles.var_roles.get(r),
                     Some(VmRole::DispId | VmRole::InitDisp)
                 ) {
-                    return Some(n as u32);
+                    if let Some(n) = left.as_i64() {
+                        return Some(n as u32);
+                    }
+                    if is_const_ref(left) {
+                        return Some(UNRESOLVED_DISP_ID);
+                    }
                 }
             }
             None
@@ -149,12 +171,9 @@ fn extract_single_dispatcher(
     stmts: &[Stmt],
     roles: &VmFactoryRoles,
 ) -> Option<DispatcherInfo> {
-    let while_body = stmts.iter().find_map(|s| match s {
-        Stmt::While { cond, body } if matches!(cond.strip_parens(), Expr::Bool(true)) => {
-            Some(body.as_slice())
-        }
-        _ => None,
-    })?;
+    let while_body = stmts
+        .iter()
+        .find_map(crate::stage1::infinite_vm_loop_body)?;
 
     // First stmt: `local op = col[pc]` OR `op = col[pc]` (reusing an outer scratch variable!)
     let (op_var, op_col) = match while_body.first()? {
@@ -266,6 +285,12 @@ fn find_max_op_const(stmts: &[Stmt], op_var: &str, max_op: &mut i64) {
                 elseifs,
                 else_body,
             } => {
+                if is_nan_op_guard(cond, op_var) && elseifs.is_empty() {
+                    if let Some(eb) = else_body {
+                        find_max_op_const(eb, op_var, max_op);
+                    }
+                    continue;
+                }
                 if let Some((_, k)) = parse_op_cmp(cond, op_var) {
                     if k > *max_op {
                         *max_op = k;
@@ -284,6 +309,7 @@ fn find_max_op_const(stmts: &[Stmt], op_var: &str, max_op: &mut i64) {
                     find_max_op_const(eb, op_var, max_op);
                 }
             }
+            Stmt::Do(b) => find_max_op_const(b, op_var, max_op),
             Stmt::Assign { values, .. } => {
                 for v in values {
                     find_max_op_const_expr(v, op_var, max_op);
@@ -328,6 +354,17 @@ enum OpCmp {
     Ge,
     Eq,
     Ne,
+}
+
+pub fn is_nan_op_guard(expr: &Expr, op_var: &str) -> bool {
+    matches!(
+        expr.strip_parens(),
+        Expr::BinOp {
+            op: BinOp::Ne,
+            left,
+            right,
+        } if left.as_ident() == Some(op_var) && right.as_ident() == Some(op_var)
+    )
 }
 
 fn parse_op_cmp(expr: &Expr, op_var: &str) -> Option<(OpCmp, i64)> {
@@ -531,6 +568,13 @@ fn walk_op_tree(
     //   `T = g; if A < 120 ... end; g = T;`
     //   `if ry < 53 ... end; h, R = dy, iy;`
     let mut inner_stmts = stmts;
+    while inner_stmts.len() == 1 {
+        if let Stmt::Do(b) = &inner_stmts[0] {
+            inner_stmts = b.as_slice();
+        } else {
+            break;
+        }
+    }
     let mut rewrites = alias_rewrites.clone();
 
     if inner_stmts.len() >= 2 {
@@ -538,7 +582,11 @@ fn walk_op_tree(
             .iter()
             .enumerate()
             .filter_map(|(idx, s)| match s {
-                Stmt::If { cond, .. } if parse_op_cmp(cond, op_var).is_some() => Some(idx),
+                Stmt::If { cond, .. }
+                    if parse_op_cmp(cond, op_var).is_some() || is_nan_op_guard(cond, op_var) =>
+                {
+                    Some(idx)
+                }
                 _ => None,
             })
             .collect();
@@ -624,6 +672,12 @@ fn walk_op_tree(
             else_body,
         } = &inner_stmts[0]
         {
+            if is_nan_op_guard(cond, op_var) && elseifs.is_empty() {
+                if let Some(eb) = else_body {
+                    walk_op_tree(disp_id, op_var, eb, rng, &rewrites, out);
+                    return;
+                }
+            }
             if let Some((cmp, k)) = parse_op_cmp(cond, op_var) {
                 let (t_rng, mut cur_f) = split_range(rng, cmp, k);
                 walk_op_tree(disp_id, op_var, then_body, &t_rng, &rewrites, out);
@@ -879,4 +933,15 @@ fn rewrite_expr_idents(e: &Expr, map: &HashMap<String, String>) -> Expr {
         ),
         other => other.clone(),
     }
+}
+
+/// Doc-hidden test helper: parse a `while true do ... end` dispatcher snippet using a minimal
+/// synthetic role map (`g` = IntCol(0), `pc` = Pc) and run `extract_single_dispatcher` on it.
+#[doc(hidden)]
+pub fn test_extract_dispatcher_from_src(src: &str) -> Option<DispatcherInfo> {
+    let chunk = crate::luau::parse(src.as_bytes()).expect("test dispatcher source must parse");
+    let mut roles = crate::vm::roles::test_minimal_roles();
+    roles.var_roles.insert("g".to_string(), VmRole::IntCol(0));
+    roles.var_roles.insert("pc".to_string(), VmRole::Pc);
+    extract_single_dispatcher(0, &chunk.stmts, &roles)
 }

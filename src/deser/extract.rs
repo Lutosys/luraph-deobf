@@ -113,10 +113,11 @@ fn scan_for_vm_loop(stmts: &[Stmt], found: &mut bool) {
         return;
     }
     for s in stmts {
+        if crate::stage1::infinite_vm_loop_body(s).is_some() {
+            *found = true;
+            return;
+        }
         match s {
-            Stmt::While { cond, .. } if matches!(cond.strip_parens(), Expr::Bool(true)) => {
-                *found = true;
-            }
             Stmt::LocalFunc { body, .. } | Stmt::FuncDecl { body, .. } => {
                 scan_for_vm_loop(&body.body, found);
             }
@@ -460,5 +461,25 @@ impl Stage2Session {
                 }
             })
             .collect()
+    }
+
+    /// Deep-clones the pure-data Stage-2 session (preserving shared table/buffer/upval aliasing)
+    /// so retries, probes, and fallback CFG avoid re-running the Stage-2 deserializer.
+    pub fn deep_clone(&self) -> Self {
+        let mut cloner = super::eval::DeepCloner::new();
+        let evaluator = self.evaluator.deep_clone_with(&mut cloner);
+        let outer_table = cloner.clone_table(&self.outer_table);
+        let root_closure = self.root_closure.as_ref().map(|v| cloner.clone_val(v));
+        Self {
+            evaluator,
+            outer_table,
+            outer_roles: self.outer_roles.clone(),
+            vm_factories: self.vm_factories.clone(),
+            native_factories: self.native_factories.clone(),
+            entry_method: self.entry_method.clone(),
+            root_closure,
+            root_proto_id: self.root_proto_id,
+            eval_steps: self.eval_steps,
+        }
     }
 }

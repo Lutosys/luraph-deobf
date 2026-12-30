@@ -8,7 +8,7 @@ use std::rc::Rc;
 use crate::deser::OuterEntryRole;
 use crate::luau::ast::FuncBody;
 
-pub use dispatch::{extract_dispatchers, DispatcherInfo, HandlerAst};
+pub use dispatch::{extract_dispatchers, DispatcherInfo, HandlerAst, UNRESOLVED_DISP_ID};
 pub use lifter::{
     lift_vm_factory, DynColPatch, DynSplitMode, DynValSrc, LiftedVmFactory, SeedSource,
     TmplCallArgs, TmplCallRets, TmplCond, TmplOp, TmplReturnVals, TmplTerm, TmplVal,

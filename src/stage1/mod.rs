@@ -1,4 +1,7 @@
+pub mod consts_solver;
 pub mod lzma;
+
+pub use consts_solver::{resolve_hoisted_consts, ConstsSolveReport};
 
 use std::collections::HashMap;
 
@@ -25,6 +28,302 @@ pub enum SampleKind {
 pub enum TableKey {
     Str(String),
     Int(i64),
+}
+
+/// Matches an infinite VM dispatcher loop: either `while true do ... end` or `repeat ... until false`.
+pub fn infinite_vm_loop_body(stmt: &Stmt) -> Option<&[Stmt]> {
+    match stmt {
+        Stmt::While { cond, body } if matches!(cond.strip_parens(), Expr::Bool(true)) => {
+            Some(body.as_slice())
+        }
+        Stmt::Repeat { body, cond } if matches!(cond.strip_parens(), Expr::Bool(false)) => {
+            Some(body.as_slice())
+        }
+        _ => None,
+    }
+}
+
+/// Parse Luau source, recovering from a malformed stray leading `setmetatable({` prefix
+/// immediately preceding a statement-style Luraph outer table (`local T = {}; T[...] = ...`).
+pub fn parse_luau_with_recovery(bytes: &[u8]) -> Result<Chunk, crate::luau::parser::ParseError> {
+    match crate::luau::parse(bytes) {
+        Ok(mut chunk) => {
+            normalize_stage2_chunk(&mut chunk);
+            let _ = resolve_hoisted_consts(&mut chunk);
+            Ok(chunk)
+        }
+        Err(orig_err) => {
+            if let Some(patched) = strip_stray_setmetatable_prefix(bytes) {
+                if let Ok(mut chunk) = crate::luau::parse(&patched) {
+                    if normalize_stage2_chunk(&mut chunk) {
+                        let _ = resolve_hoisted_consts(&mut chunk);
+                        return Ok(chunk);
+                    }
+                }
+            }
+            Err(orig_err)
+        }
+    }
+}
+
+fn strip_stray_setmetatable_prefix(bytes: &[u8]) -> Option<Vec<u8>> {
+    // Skip leading UTF-8 BOM, whitespace, and single-line comments (`--...\n`).
+    let mut i = 0usize;
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let rest = &bytes[i..];
+    if !rest.starts_with(b"setmetatable") {
+        return None;
+    }
+    let mut j = i + b"setmetatable".len();
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'(' {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'{' {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    // Only strip when immediately followed by `local <ident>` (statement-style outer table).
+    if !bytes[j..].starts_with(b"local") {
+        return None;
+    }
+    let after_local = j + 5;
+    if after_local >= bytes.len() || !bytes[after_local].is_ascii_whitespace() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() - (j - i));
+    out.extend_from_slice(&bytes[..i]);
+    out.extend_from_slice(&bytes[j..]);
+    Some(out)
+}
+
+/// Normalize statement-style Luraph outer-table chunks of the form:
+///   `local T = {}; T[k] = v; ...; local z = <mt_fn>(T, {}); local f = z.<entry>; local r = f(z); return r(...)`
+/// (or `return <mt_fn>(T, {}):<entry>()(...)`)
+/// into the canonical `return setmetatable({...}, {}):<entry>()(...)` AST so downstream stages
+/// treat both layouts uniformly.
+pub fn normalize_stage2_chunk(chunk: &mut Chunk) -> bool {
+    if extract_outer_setmetatable(chunk).is_some() {
+        return false;
+    }
+    if chunk.stmts.len() < 3 {
+        return false;
+    }
+    // Skip optional leading helper alias declarations such as `local Npg = setmetatable;`
+    let mut start_idx = 0usize;
+    while start_idx < chunk.stmts.len().min(8) {
+        match &chunk.stmts[start_idx] {
+            Stmt::Local { names, values } if names.len() == 1 && values.len() == 1 => {
+                match values[0].strip_parens() {
+                    Expr::Table(_) => break,
+                    Expr::Ident(_) | Expr::Field { .. } => {
+                        start_idx += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    if start_idx + 2 >= chunk.stmts.len() {
+        return false;
+    }
+    let (tname, mut fields) = match &chunk.stmts[start_idx] {
+        Stmt::Local { names, values } if names.len() == 1 && values.len() == 1 => {
+            if let Expr::Table(init_fields) = values[0].strip_parens() {
+                (names[0].clone(), init_fields.clone())
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+
+    let mut idx = start_idx + 1;
+    while idx < chunk.stmts.len() {
+        match &chunk.stmts[idx] {
+            Stmt::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
+                match targets[0].strip_parens() {
+                    Expr::Index { base, key } if base.as_ident() == Some(tname.as_str()) => {
+                        fields.push(TableField::KeyVal((**key).clone(), values[0].clone()));
+                        idx += 1;
+                    }
+                    Expr::Field { base, field } if base.as_ident() == Some(tname.as_str()) => {
+                        fields.push(TableField::NameVal(field.clone(), values[0].clone()));
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if fields.len() < 4 || idx >= chunk.stmts.len() {
+        return false;
+    }
+
+    // Track tail locals: `local z = <fn>(T, {})`, `local f = z.<M>`, `local r = f(z)`
+    let mut mt_var: Option<String> = None;
+    let mut method_var: Option<(String, String)> = None;
+    let mut root_var: Option<(String, String)> = None;
+
+    let is_mt_wrap = |e: &Expr| -> bool {
+        if let Expr::Call { func, args } = e.strip_parens() {
+            func.as_ident().is_some()
+                && args.len() == 2
+                && args[0].as_ident() == Some(tname.as_str())
+                && matches!(args[1].strip_parens(), Expr::Table(fs) if fs.is_empty())
+        } else {
+            false
+        }
+    };
+
+    for s in &chunk.stmts[idx..chunk.stmts.len() - 1] {
+        let Stmt::Local { names, values } = s else {
+            return false;
+        };
+        if names.len() != 1 || values.len() != 1 {
+            return false;
+        }
+        let lhs = &names[0];
+        let rhs = values[0].strip_parens();
+        if mt_var.is_none() && is_mt_wrap(rhs) {
+            mt_var = Some(lhs.clone());
+            continue;
+        }
+        if let Some(ref mv) = mt_var {
+            if let Expr::Field { base, field } = rhs {
+                if base.as_ident() == Some(mv.as_str()) {
+                    method_var = Some((lhs.clone(), field.clone()));
+                    continue;
+                }
+            }
+            if let Expr::Index { base, key } = rhs {
+                if base.as_ident() == Some(mv.as_str()) {
+                    if let Expr::Str(s) = key.strip_parens() {
+                        method_var =
+                            Some((lhs.clone(), String::from_utf8_lossy(s).into_owned()));
+                        continue;
+                    }
+                }
+            }
+            if let Expr::MethodCall { base, method, args } = rhs {
+                if base.as_ident() == Some(mv.as_str()) && args.is_empty() {
+                    root_var = Some((lhs.clone(), method.clone()));
+                    continue;
+                }
+            }
+            if let Some((ref fvar, ref mname)) = method_var {
+                if let Expr::Call { func, args } = rhs {
+                    if func.as_ident() == Some(fvar.as_str())
+                        && args.len() == 1
+                        && args[0].as_ident() == Some(mv.as_str())
+                    {
+                        root_var = Some((lhs.clone(), mname.clone()));
+                        continue;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    let Some(Stmt::Return(ret_exprs)) = chunk.stmts.last() else {
+        return false;
+    };
+    if ret_exprs.len() != 1 {
+        return false;
+    }
+    let ret = ret_exprs[0].strip_parens();
+    let entry_method: String = match ret {
+        Expr::Call { func, .. } => match func.strip_parens() {
+            Expr::Ident(id) => {
+                if let Some((ref rv, ref mname)) = root_var {
+                    if id == rv {
+                        mname.clone()
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            Expr::Call { func: f2, args: a2 } => {
+                if let (Some(ref mv), Some((ref fv, ref mname))) = (&mt_var, &method_var) {
+                    if f2.as_ident() == Some(fv.as_str())
+                        && a2.len() == 1
+                        && a2[0].as_ident() == Some(mv.as_str())
+                    {
+                        mname.clone()
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            Expr::MethodCall { base, method, .. } => {
+                let base_s = base.strip_parens();
+                if is_mt_wrap(base_s)
+                    || mt_var.as_deref().is_some_and(|mv| base_s.as_ident() == Some(mv))
+                {
+                    method.clone()
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        },
+        Expr::MethodCall { base, method, .. } => {
+            let base_s = base.strip_parens();
+            if is_mt_wrap(base_s)
+                || mt_var.as_deref().is_some_and(|mv| base_s.as_ident() == Some(mv))
+            {
+                method.clone()
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+
+    let canonical = Stmt::Return(vec![Expr::Call {
+        func: Box::new(Expr::MethodCall {
+            base: Box::new(Expr::Call {
+                func: Box::new(Expr::Ident("setmetatable".to_string())),
+                args: vec![Expr::Table(fields), Expr::Table(Vec::new())],
+            }),
+            method: entry_method,
+            args: Vec::new(),
+        }),
+        args: vec![Expr::Vararg],
+    }]);
+    chunk.stmts = vec![canonical];
+    true
 }
 
 pub fn extract_outer_setmetatable<'a>(
@@ -220,12 +519,11 @@ fn check_vm_while_true(stmt: &Stmt, found: &mut bool) {
     if *found {
         return;
     }
+    if infinite_vm_loop_body(stmt).is_some() {
+        *found = true;
+        return;
+    }
     match stmt {
-        Stmt::While { cond, .. } => {
-            if matches!(cond.strip_parens(), Expr::Bool(true)) {
-                *found = true;
-            }
-        }
         Stmt::LocalFunc { body, .. } | Stmt::FuncDecl { body, .. } => {
             for s in &body.body {
                 check_vm_while_true(s, found);

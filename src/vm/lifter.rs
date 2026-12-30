@@ -335,6 +335,9 @@ pub struct DynColPatch {
     pub src: DynValSrc,
     pub const_xor: u32,
     pub shift: u32,
+    /// When a hoisted external constant table (e.g. `consts[188]`) held the 7-bit XOR salt,
+    /// records the constant index so Stage-2.5/Stage-4 can detect and solve it.
+    pub salt_const_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,13 +390,21 @@ pub enum VmHandlerSemantics {
         start_col: u8,
         start_add: i64,
         len_col: u8,
+        /// PC offset (relative to current pc) holding the block length operand.
+        len_off: i32,
+        /// PC offset (relative to current pc) holding the seed operand.
+        seed_off: i32,
         seed_source: SeedSource,
         col_shifts: Vec<(u8, u32)>,
         nop_col: u8,
         nop_val: i64,
+        /// Extra PC advance beyond the dispatcher's implicit +1 (e.g. stack VM `pc += 2`).
+        pc_extra_advance: i32,
     },
     DynamicOpUnpack {
         key_idx: u8,
+        /// Key derived directly from the InitDisp factory param (`keyfold(f)`), used by stack-VM variants.
+        key_init_disp: bool,
         packed_col: u8,
         split_mode: DynSplitMode,
         patches: Vec<DynColPatch>,
@@ -401,6 +412,8 @@ pub enum VmHandlerSemantics {
     LazyBufferXor {
         const_id_col: u8,
         key_source: SeedSource,
+        /// Stack-VM packed operand layout: `(const_id << 8) | xor_key_byte`.
+        packed_shift8: bool,
         off_slot: i64,
         buf_slot: i64,
         magic_xor: u32,
@@ -423,6 +436,9 @@ pub struct LiftedDispatcher {
     pub handlers: HashMap<u32, VmHandlerSemantics>,
     pub default_handler: Option<VmHandlerSemantics>,
     pub nop_opcodes: HashSet<u32>,
+    /// Raw stack-VM handler ASTs (populated for `roles.is_stack_vm` factories).
+    pub stack_handlers: HashMap<u32, HandlerAst>,
+    pub stack_default_handler: Option<HandlerAst>,
 }
 
 impl LiftedDispatcher {
@@ -461,12 +477,53 @@ pub fn lift_vm_factory(
     let mut lifted_handlers = 0usize;
     let mut unlifted_samples = Vec::new();
 
+    let is_stack_vm = roles.is_stack_vm;
     for (disp_id, dinfo) in raw_disps {
+        let local_roles_owned: Option<VmFactoryRoles> = roles
+            .stack_shadow_key
+            .as_ref()
+            .filter(|sh| sh.disp_id == disp_id)
+            .map(|sh| {
+                let mut r = roles.clone();
+                r.var_roles.insert(sh.shadow_name.clone(), VmRole::KeyReg(0));
+                if !sh.alias_name.is_empty() {
+                    r.var_roles.insert(sh.alias_name.clone(), VmRole::KeyReg(1));
+                }
+                if !sh.extra_name.is_empty() {
+                    r.var_roles.insert(sh.extra_name.clone(), VmRole::KeyReg(2));
+                }
+                r
+            });
+        let handler_roles: &VmFactoryRoles = local_roles_owned.as_ref().unwrap_or(&roles);
         let mut lifted_map = HashMap::new();
+        let mut stack_map = HashMap::new();
         let mut nop_opcodes = HashSet::new();
+        let stack_default = if is_stack_vm {
+            dinfo.default_handler.clone()
+        } else {
+            None
+        };
         for (op, h) in dinfo.handlers {
             total_handlers += 1;
-            let sem = lift_handler(&h, &roles);
+            if is_stack_vm {
+                // Stack-VM handlers are interpreted/translated at CFG decode time from the raw AST.
+                // Meta handlers (xorshift / dynamic unpack / lazy buffer XOR) are still lifted here
+                // into structured semantics shared with the stack CFG builder.
+                let sem = lift_handler(&h, handler_roles);
+                if matches!(
+                    sem,
+                    VmHandlerSemantics::XorshiftBlockDecrypt { .. }
+                        | VmHandlerSemantics::DynamicOpUnpack { .. }
+                        | VmHandlerSemantics::LazyBufferXor { .. }
+                ) {
+                    lifted_map.insert(op, sem);
+                } else {
+                    stack_map.insert(op, h);
+                }
+                lifted_handlers += 1;
+                continue;
+            }
+            let sem = lift_handler(&h, handler_roles);
             if let VmHandlerSemantics::XorshiftBlockDecrypt {
                 nop_col, nop_val, ..
             } = &sem
@@ -484,18 +541,26 @@ pub fn lift_vm_factory(
             }
             lifted_map.insert(op, sem);
         }
-        let default_handler = dinfo.default_handler.map(|h| {
-            total_handlers += 1;
-            let sem = lift_handler(&h, &roles);
-            if let VmHandlerSemantics::Unlifted(ref note) = sem {
-                if unlifted_samples.len() < 16 {
-                    unlifted_samples.push((disp_id, 0, note.clone()));
-                }
-            } else {
+        let default_handler = if is_stack_vm {
+            if stack_default.is_some() {
+                total_handlers += 1;
                 lifted_handlers += 1;
             }
-            sem
-        });
+            None
+        } else {
+            dinfo.default_handler.map(|h| {
+                total_handlers += 1;
+                let sem = lift_handler(&h, &roles);
+                if let VmHandlerSemantics::Unlifted(ref note) = sem {
+                    if unlifted_samples.len() < 16 {
+                        unlifted_samples.push((disp_id, 0, note.clone()));
+                    }
+                } else {
+                    lifted_handlers += 1;
+                }
+                sem
+            })
+        };
         dispatchers.insert(
             disp_id,
             LiftedDispatcher {
@@ -504,6 +569,8 @@ pub fn lift_vm_factory(
                 handlers: lifted_map,
                 default_handler,
                 nop_opcodes,
+                stack_handlers: stack_map,
+                stack_default_handler: stack_default,
             },
         );
     }
@@ -517,6 +584,7 @@ pub fn lift_vm_factory(
         unlifted_samples,
     })
 }
+
 
 fn lift_handler(h: &HandlerAst, roles: &VmFactoryRoles) -> VmHandlerSemantics {
     if h.stmts.is_empty() {
@@ -767,26 +835,35 @@ fn expr_contains_num(e: &Expr, target: f64) -> bool {
     }
 }
 
-fn extract_seed_source(expr: &Expr, roles: &VmFactoryRoles) -> Option<SeedSource> {
-    if let Some((c, 0)) = extract_int_col_at_pc(expr, roles) {
-        return Some(SeedSource::Col(c));
+fn extract_seed_source_with_off(expr: &Expr, roles: &VmFactoryRoles) -> Option<(SeedSource, i32)> {
+    if let Some((c, off)) = extract_int_col_at_pc(expr, roles) {
+        return Some((SeedSource::Col(c), off));
     }
-    // `bxor(col[pc], band(bxor(key, band(rshift(key, 29), 7)), 536870911))`
+    // `bxor(col[pc + k], band(bxor(key, band(rshift(key, 29), 7)), 536870911))`
     if let Expr::Call { args, .. } = expr.strip_parens() {
         let mut col = None;
         let mut key_idx = None;
         for a in args {
-            if let Some((c, 0)) = extract_int_col_at_pc(a, roles) {
-                col = Some(c);
+            if let Some((c, off)) = extract_int_col_at_pc(a, roles) {
+                col = Some((c, off));
             } else if let Some(k) = find_key_reg_in_expr(a, roles) {
                 key_idx = Some(k);
             }
         }
-        if let (Some(c), Some(k)) = (col, key_idx) {
-            return Some(SeedSource::ColXorKey { col: c, key_idx: k });
+        if let (Some((c, off)), Some(k)) = (col, key_idx) {
+            return Some((SeedSource::ColXorKey { col: c, key_idx: k }, off));
         }
     }
     None
+}
+
+fn extract_seed_source(expr: &Expr, roles: &VmFactoryRoles) -> Option<SeedSource> {
+    let (s, off) = extract_seed_source_with_off(expr, roles)?;
+    if off == 0 {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 fn find_key_reg_in_expr(e: &Expr, roles: &VmFactoryRoles) -> Option<u8> {
@@ -808,67 +885,56 @@ fn try_lift_xorshift_decrypt(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<V
     if !contains_num_const(stmts, 536870911.0) {
         return None;
     }
-    // Must contain a `ForNum` loop that updates all 4 int columns
-    let for_stmt = stmts.iter().find_map(|s| match s {
-        Stmt::ForNum { end, body, .. } => Some((end, body)),
-        _ => None,
-    })?;
-
-    // Extract len_col from `end` (`b[K]` or `b[s]`)
-    let len_col = match for_stmt.0.strip_parens() {
-        Expr::Index { base, .. } => match roles.var_roles.get(base.as_ident()?) {
-            Some(VmRole::IntCol(c)) => *c,
-            _ => return None,
-        },
-        _ => return None,
-    };
-
-    // Extract start_col & seed_source from initial assignment before loop
-    let mut start_col = None;
-    let mut start_add = 0i64;
-    let mut seed_source = None;
+    // Build a small map of locals bound directly to int-column cells in header assignments
+    // (stack-VM handlers store `len = col[pc + 2]` then iterate `for ... = 1, len`).
+    let mut local_col: HashMap<String, (u8, i32)> = HashMap::new();
     for s in stmts {
         match s {
-            Stmt::Assign { values, .. } | Stmt::Local { values, .. } => {
-                for v in values {
-                    if start_col.is_none() {
-                        if let Expr::BinOp {
-                            op: BinOp::Add,
-                            left,
-                            right,
-                        } = v.strip_parens()
-                        {
-                            if let (Some((c, 0)), Some(k)) =
-                                (extract_int_col_at_pc(left, roles), right.as_i64())
-                            {
-                                start_col = Some(c);
-                                start_add = k;
-                                continue;
-                            } else if let (Some(k), Some((c, 0))) =
-                                (left.as_i64(), extract_int_col_at_pc(right, roles))
-                            {
-                                start_col = Some(c);
-                                start_add = k;
-                                continue;
-                            }
-                        }
+            Stmt::Assign { targets, values } => {
+                for (t, v) in targets.iter().zip(values.iter()) {
+                    if let (Some(tn), Some((c, off))) = (t.as_ident(), extract_int_col_at_pc(v, roles)) {
+                        local_col.insert(tn.to_string(), (c, off));
                     }
-                    if seed_source.is_none() {
-                        if let Some(ss) = extract_seed_source(v, roles) {
-                            seed_source = Some(ss);
+                }
+            }
+            Stmt::Local { names, values } => {
+                for (i, n) in names.iter().enumerate() {
+                    if let Some(v) = values.get(i) {
+                        if let Some((c, off)) = extract_int_col_at_pc(v, roles) {
+                            local_col.insert(n.clone(), (c, off));
                         }
                     }
                 }
             }
-            Stmt::ForNum { .. } => break,
             _ => {}
         }
     }
+    // Must contain at least one `ForNum` loop that updates int columns.
+    let for_body = stmts.iter().find_map(|s| match s {
+        Stmt::ForNum { end, body, .. } => {
+            // len_col from `end` (`col[pc]` / `col[pc + k]`) or a local bound to one.
+            if let Some((lc, loff)) = extract_int_col_at_pc(end, roles) {
+                Some((lc, loff, body))
+            } else if let Some(en) = end.as_ident() {
+                local_col.get(en).copied().map(|(lc, loff)| (lc, loff, body))
+            } else if let Expr::Index { base, .. } = end.strip_parens() {
+                // Register-VM handlers index the length column with the loop/counter variable
+                // rather than the current PC; the column base is still the int column.
+                match base.as_ident().and_then(|n| roles.var_roles.get(n)) {
+                    Some(VmRole::IntCol(c)) => Some((*c, 0, body)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })?;
+    let (len_col, len_off, loop_body) = for_body;
 
-    // Extract per-column shift `0/7/14/21` from loop body:
-    //   `col[Y] = bxor(col[Y], band(rshift(x, SHIFT), 127))`
+    // Column shifts from loop body: `col[Y] = bxor(col[Y], band(rshift(x, SHIFT), 127))`
     let mut col_shifts = Vec::new();
-    for s in for_stmt.1 {
+    for s in loop_body {
         if let Stmt::Assign { targets, values } = s {
             if targets.len() == 1 && values.len() == 1 {
                 if let Expr::Index { base, .. } = targets[0].strip_parens() {
@@ -880,35 +946,107 @@ fn try_lift_xorshift_decrypt(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<V
             }
         }
     }
-    if col_shifts.len() != 4 {
+    if col_shifts.len() != 4 && col_shifts.len() != 2 {
         return None;
     }
 
-    // Final statement: `nop_col[pc_or_alias] = nop_val`
-    let (nop_col, nop_val) = match stmts.last()? {
-        Stmt::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
-            let c = match targets[0].strip_parens() {
-                Expr::Index { base, .. } => match base.as_ident().and_then(|n| roles.var_roles.get(n))
-                {
-                    Some(VmRole::IntCol(c)) => *c,
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            let v = values[0].as_i64()?;
-            (c, v)
+    // Extract start_col & start_add (`col[pc] + k`) and seed_source + seed_off across header values.
+    let mut start: Option<(u8, i64)> = None;
+    let mut seed: Option<(SeedSource, i32)> = None;
+    let mut nop_patch: Option<(u8, i64)> = None;
+    let mut pc_extra = 0i32;
+    for s in stmts {
+        match s {
+            Stmt::Assign { targets, values } => {
+                for (_t, v) in targets.iter().zip(values.iter()) {
+                    if let Some((c, off)) = extract_int_col_at_pc(v, roles) {
+                        if start.is_none() && off == 0 {
+                            // Plain column operand (not the `+ const` start); ignored for start.
+                            let _ = c;
+                        }
+                    }
+                    if start.is_none() {
+                        if let Expr::BinOp { op: BinOp::Add, left, right } = v.strip_parens() {
+                            if let Some((c, off)) = extract_int_col_at_pc(left, roles) {
+                                if off == 0 {
+                                    if let Some(k) = right.as_i64() { start = Some((c, k)); }
+                                }
+                            } else if let Some((c, off)) = extract_int_col_at_pc(right, roles) {
+                                if off == 0 {
+                                    if let Some(k) = left.as_i64() { start = Some((c, k)); }
+                                }
+                            }
+                        }
+                    }
+                    if seed.is_none() {
+                        if let Some((ss, off)) = extract_seed_source_with_off(v, roles) {
+                            seed = Some((ss, off));
+                        }
+                    }
+                }
+                // Self-patch: `intcol[pc] = nop_val`
+                for (i, t) in targets.iter().enumerate() {
+                    if let Expr::Index { base, key } = t.strip_parens() {
+                        if let Some(VmRole::IntCol(c)) = base.as_ident().and_then(|n| roles.var_roles.get(n)) {
+                            if extract_pc_offset(key, roles) == Some(0) {
+                                if let Some(val) = values.get(i).and_then(|v| v.as_i64()) {
+                                    // Prefer the last self-patch (patches appear after loop/header)
+                                    nop_patch = Some((*c, val));
+                                }
+                            }
+                        }
+                    }
+                    // Trailing PC advance: `pc = pc + k`
+                    if let Some(tn) = t.as_ident() {
+                        if roles.var_roles.get(tn) == Some(&VmRole::Pc) {
+                            if let Some(v) = values.get(i) {
+                                if let Expr::BinOp { op: BinOp::Add, left, right } = v.strip_parens() {
+                                    if left.as_ident() == Some(tn) {
+                                        if let Some(k) = right.as_i64() { pc_extra = k as i32; }
+                                    } else if right.as_ident() == Some(tn) {
+                                        if let Some(k) = left.as_i64() { pc_extra = k as i32; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::CompoundAssign {
+                target,
+                op: CompoundOp::Add,
+                value,
+            } => {
+                if let Some(tn) = target.as_ident() {
+                    if roles.var_roles.get(tn) == Some(&VmRole::Pc) {
+                        if let Some(k) = value.as_i64() {
+                            pc_extra += k as i32;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => return None,
-    };
-
+    }
+    let (start_col, start_add) = start?;
+    let (seed_source, seed_off) = seed?;
+    let (nop_col, nop_val) = nop_patch?;
+    // Guard against lazy-buffer XOR handlers which also contain 536870911 in keyfold but have no
+    // column update loop (col_shifts is empty / len extraction fails).
+    if col_shifts.len() == 2 && len_off == 0 && seed_off == 0 {
+        return None;
+    }
     Some(VmHandlerSemantics::XorshiftBlockDecrypt {
-        start_col: start_col?,
+        start_col,
         start_add,
         len_col,
-        seed_source: seed_source?,
+        len_off,
+        seed_off,
+        seed_source,
         col_shifts,
         nop_col,
         nop_val,
+        pc_extra_advance: pc_extra,
     })
 }
 
@@ -931,6 +1069,26 @@ fn extract_rshift_amount(e: &Expr, roles: &VmFactoryRoles) -> Option<u32> {
         }
         Expr::Paren(inner) => extract_rshift_amount(inner, roles),
         _ => None,
+    }
+}
+
+fn expr_has_role_ident(e: &Expr, roles: &VmFactoryRoles, want: VmRole) -> bool {
+    match e {
+        Expr::Ident(id) => roles.var_roles.get(id).copied() == Some(want),
+        Expr::Call { func, args } => {
+            expr_has_role_ident(func, roles, want)
+                || args.iter().any(|a| expr_has_role_ident(a, roles, want))
+        }
+        Expr::BinOp { left, right, .. } => {
+            expr_has_role_ident(left, roles, want) || expr_has_role_ident(right, roles, want)
+        }
+        Expr::Paren(inner) | Expr::UnOp { expr: inner, .. } => {
+            expr_has_role_ident(inner, roles, want)
+        }
+        Expr::Index { base, key } => {
+            expr_has_role_ident(base, roles, want) || expr_has_role_ident(key, roles, want)
+        }
+        _ => false,
     }
 }
 
@@ -968,6 +1126,7 @@ fn try_lift_dynamic_unpack(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<VmH
     let mut var_to_col: HashMap<String, u8> = HashMap::new();
     let mut var_to_src: HashMap<String, DynValSrc> = HashMap::new();
     let mut key_idx: Option<u8> = None;
+    let mut key_init_disp = false;
     let mut packed_col: Option<u8> = None;
     let mut split_mode = if contains_num_const(stmts, 16384.0) {
         DynSplitMode::ThreeWay16K2M
@@ -987,6 +1146,11 @@ fn try_lift_dynamic_unpack(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<VmH
                             var_to_src.insert(tname.to_string(), DynValSrc::OrigCol(c));
                         } else if expr_contains_num(v, 262143.0) {
                             key_idx = find_key_reg_in_expr(v, roles);
+                            if key_idx.is_none()
+                                && expr_has_role_ident(v, roles, VmRole::InitDisp)
+                            {
+                                key_init_disp = true;
+                            }
                         } else if expr_contains_num(v, 2097152.0) {
                             // `j = packed < 16384 and 7 or (packed < 2097152 and 14 or 21)`
                             if expr_contains_num(v, 16384.0) {
@@ -1018,6 +1182,7 @@ fn try_lift_dynamic_unpack(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<VmH
                             if let Expr::Call { args, .. } = v.strip_parens() {
                                 let mut src = None;
                                 let mut const_xor = None;
+                                let mut salt_const_id = None;
                                 let mut shift = 0u32;
                                 for a in args {
                                     if let Some(id) = a.as_ident() {
@@ -1028,6 +1193,13 @@ fn try_lift_dynamic_unpack(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<VmH
                                         const_xor = Some(k as u32);
                                     } else if expr_contains_num(a, 127.0) {
                                         shift = extract_rshift_amount(a, roles).unwrap_or(0);
+                                    } else if let Expr::Index { base: cb, key: ck } = a.strip_parens() {
+                                        if cb.as_ident().is_some() {
+                                            if let Some(cid) = ck.as_i64() {
+                                                const_xor = Some(0);
+                                                salt_const_id = Some(cid);
+                                            }
+                                        }
                                     }
                                 }
                                 if let (Some(src), Some(const_xor)) = (src, const_xor) {
@@ -1036,6 +1208,7 @@ fn try_lift_dynamic_unpack(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<VmH
                                         src,
                                         const_xor,
                                         shift,
+                                        salt_const_id,
                                     });
                                 }
                             }
@@ -1047,11 +1220,15 @@ fn try_lift_dynamic_unpack(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<VmH
         }
     }
 
-    if patches.len() != 4 {
+    if patches.len() != 4 && patches.len() != 2 {
+        return None;
+    }
+    if key_idx.is_none() && !key_init_disp {
         return None;
     }
     Some(VmHandlerSemantics::DynamicOpUnpack {
-        key_idx: key_idx?,
+        key_idx: key_idx.unwrap_or(0),
+        key_init_disp,
         packed_col: packed_col?,
         split_mode,
         patches,
@@ -1207,15 +1384,125 @@ fn try_lift_lazy_buf_xor(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<VmHan
     if patches.is_empty() {
         return None;
     }
+    // Stack-VM packed layout: `seed = base ^ keyfold(key)`, `shift = seed >> 8`, `xor_byte = seed & 255`.
+    // The matcher above captures `key_source` from the seed expression and (for direct-index
+    // handlers) also sets `const_id_col` from the same column.
+    let packed_shift8 = contains_seed_shift8_mask255(stmts, roles);
+    if packed_shift8 && const_id_col.is_none() {
+        if let Some(SeedSource::Col(c)) = key_source {
+            const_id_col = Some(c);
+        } else if let Some(SeedSource::ColXorKey { col: c, .. }) = key_source {
+            const_id_col = Some(c);
+        }
+    }
     Some(VmHandlerSemantics::LazyBufferXor {
         const_id_col: const_id_col?,
         key_source: key_source?,
+        packed_shift8,
         off_slot: off_slot?,
         buf_slot: buf_slot?,
         magic_xor: magic_xor?,
         varint,
         patches,
     })
+}
+
+fn contains_seed_shift8_mask255(stmts: &[Stmt], roles: &VmFactoryRoles) -> bool {
+    fn scan_expr(e: &Expr, roles: &VmFactoryRoles, saw_rshift8: &mut bool, saw_band255: &mut bool) {
+        match e {
+            Expr::Call { func, args } => {
+                if let Some(fname) = func.as_ident() {
+                    match roles.var_roles.get(fname) {
+                        Some(VmRole::Builtin(BuiltinId::Bit32Rshift))
+                            if args.len() == 2 && args[1].as_i64() == Some(8) =>
+                        {
+                            *saw_rshift8 = true;
+                        }
+                        Some(VmRole::Builtin(BuiltinId::Bit32Band))
+                            if args.len() == 2 && args[1].as_i64() == Some(255) =>
+                        {
+                            *saw_band255 = true;
+                        }
+                        _ => {}
+                    }
+                }
+                for a in args {
+                    scan_expr(a, roles, saw_rshift8, saw_band255);
+                }
+            }
+            Expr::BinOp { left, right, .. } => {
+                scan_expr(left, roles, saw_rshift8, saw_band255);
+                scan_expr(right, roles, saw_rshift8, saw_band255);
+            }
+            Expr::UnOp { expr, .. } | Expr::Paren(expr) | Expr::Field { base: expr, .. } => {
+                scan_expr(expr, roles, saw_rshift8, saw_band255);
+            }
+            Expr::Index { base, key } => {
+                scan_expr(base, roles, saw_rshift8, saw_band255);
+                scan_expr(key, roles, saw_rshift8, saw_band255);
+            }
+            Expr::IfExpr { cond, then_expr, elseifs, else_expr } => {
+                scan_expr(cond, roles, saw_rshift8, saw_band255);
+                scan_expr(then_expr, roles, saw_rshift8, saw_band255);
+                for (c, t) in elseifs {
+                    scan_expr(c, roles, saw_rshift8, saw_band255);
+                    scan_expr(t, roles, saw_rshift8, saw_band255);
+                }
+                scan_expr(else_expr, roles, saw_rshift8, saw_band255);
+            }
+            Expr::Table(fs) => {
+                for f in fs {
+                    match f {
+                        TableField::ArrayVal(v) | TableField::NameVal(_, v) => {
+                            scan_expr(v, roles, saw_rshift8, saw_band255);
+                        }
+                        TableField::KeyVal(k, v) => {
+                            scan_expr(k, roles, saw_rshift8, saw_band255);
+                            scan_expr(v, roles, saw_rshift8, saw_band255);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn scan_stmt(s: &Stmt, roles: &VmFactoryRoles, saw8: &mut bool, saw255: &mut bool) {
+        match s {
+            Stmt::Local { values, .. } | Stmt::Assign { values, .. } => {
+                for v in values { scan_expr(v, roles, saw8, saw255); }
+            }
+            Stmt::CompoundAssign { value, .. } => scan_expr(value, roles, saw8, saw255),
+            Stmt::Call(e) => scan_expr(e, roles, saw8, saw255),
+            Stmt::If { cond, then_body, elseifs, else_body } => {
+                scan_expr(cond, roles, saw8, saw255);
+                for st in then_body { scan_stmt(st, roles, saw8, saw255); }
+                for (c, body) in elseifs {
+                    scan_expr(c, roles, saw8, saw255);
+                    for st in body { scan_stmt(st, roles, saw8, saw255); }
+                }
+                if let Some(eb) = else_body { for st in eb { scan_stmt(st, roles, saw8, saw255); } }
+            }
+            Stmt::ForNum { start, end, step, body, .. } => {
+                scan_expr(start, roles, saw8, saw255);
+                scan_expr(end, roles, saw8, saw255);
+                if let Some(st) = step { scan_expr(st, roles, saw8, saw255); }
+                for st in body { scan_stmt(st, roles, saw8, saw255); }
+            }
+            Stmt::While { cond, body } | Stmt::Repeat { body, cond } => {
+                scan_expr(cond, roles, saw8, saw255);
+                for st in body { scan_stmt(st, roles, saw8, saw255); }
+            }
+            Stmt::Do(b) => for st in b { scan_stmt(st, roles, saw8, saw255); },
+            Stmt::Return(vs) => for v in vs { scan_expr(v, roles, saw8, saw255); },
+            _ => {}
+        }
+    }
+    let mut saw_rshift8 = false;
+    let mut saw_band255 = false;
+    for st in stmts {
+        scan_stmt(st, roles, &mut saw_rshift8, &mut saw_band255);
+    }
+    saw_rshift8 && saw_band255
 }
 
 fn is_buf_readu8_call(e: &Expr, roles: &VmFactoryRoles) -> bool {
@@ -1478,23 +1765,11 @@ impl<'a> SymLifter<'a> {
             self.ops.push(op);
             return Ok(());
         }
-        // 3) NewClosure (Shape A & Shape B — including fused superinstructions with trailing ops + `pc += k`)
-        if let Some((op, tail_start, dst_binding)) = self.try_lift_new_closure(stmts) {
-            self.ops.push(op);
-            if tail_start < stmts.len() {
-                if let Some((ident, col)) = dst_binding {
-                    self.locals
-                        .insert(ident, SymSlot::Val(TmplVal::IntCol(col, 0)));
-                }
-                self.lift_stmts(&stmts[tail_start..])?;
-            }
-            return Ok(());
-        }
-        // 4) ForNumPrep / ForNumStep / ForGenPrep / ForGenStep / ForPop
+        // 3) ForNumPrep / ForGenPrep / ForGenStep / ForPop
         if self.try_lift_for_idiom(stmts)? {
             return Ok(());
         }
-        // 5) Standalone CloseUpvals (`if open_uv then ... end`)
+        // 4) Standalone CloseUpvals (`if open_uv then ... end`)
         if self.try_lift_close_upvals_block(stmts) {
             return Ok(());
         }
@@ -1502,6 +1777,16 @@ impl<'a> SymLifter<'a> {
         // General statement-by-statement symbolic lifting (handles fused superinstructions!)
         let mut idx = 0;
         while idx < stmts.len() {
+            // NewClosure (Shape A & Shape B — including fused superinstructions with leading and/or trailing ops + `pc += k`)
+            if let Some((op, tail_start, dst_binding)) = self.try_lift_new_closure(&stmts[idx..]) {
+                self.ops.push(op);
+                if let Some((ident, col, pc_off)) = dst_binding {
+                    self.locals
+                        .insert(ident, SymSlot::Val(TmplVal::IntCol(col, pc_off)));
+                }
+                idx += tail_start;
+                continue;
+            }
             // Look ahead for `MethodPrep` pair: `R[Y+1] = t; R[Y] = t[key]`
             if idx + 1 < stmts.len() {
                 if let Some(mp) = self.try_lift_method_prep(&stmts[idx], &stmts[idx + 1]) {
@@ -2895,28 +3180,92 @@ impl<'a> SymLifter<'a> {
         })
     }
 
-    fn try_lift_new_closure(&self, stmts: &[Stmt]) -> Option<(TmplOp, usize, Option<(String, u8)>)> {
-        // Signature: contains `#var / 3` inside a nested `if` and writes `R[dst] = proto(...)`
-        let mut found_div3 = false;
-        scan_for_div3(stmts, &mut found_div3);
-        if !found_div3 {
+    fn try_lift_new_closure(
+        &self,
+        stmts: &[Stmt],
+    ) -> Option<(TmplOp, usize, Option<(String, u8, i32)>)> {
+        // Signature: contains `#var / 3` inside a nested `if` and writes `R[dst] = proto(...)`.
+        // Locate the top-level `if` containing `#var / 3` first; only match when `stmts[0]` is
+        // the start of this NewClosure preamble (so leading fused ops in superinstructions lift first).
+        let div3_idx = stmts.iter().position(|s| {
+            let mut has = false;
+            scan_for_div3(std::slice::from_ref(s), &mut has);
+            has
+        })?;
+        let is_nc_preamble_stmt = |s: &Stmt| -> bool {
+            match s {
+                Stmt::Local { values, .. } => {
+                    values.is_empty()
+                        || values.iter().all(|v| {
+                            extract_int_col_at_pc(v, self.roles).is_some()
+                                || extract_const_col_at_pc(v, self.roles).is_some()
+                                || matches!(
+                                    v.strip_parens(),
+                                    Expr::Ident(_) | Expr::Table(_)
+                                )
+                                || matches!(
+                                    v.strip_parens(),
+                                    Expr::Index { key, .. }
+                                        if matches!(key.as_i64(), Some(0) | Some(-1) | Some(-2))
+                                )
+                        })
+                }
+                Stmt::Assign { targets, values } => {
+                    let targets_ok = targets.iter().all(|t| match t.strip_parens() {
+                        Expr::Ident(n) => !matches!(
+                            self.role_of(n),
+                            Some(VmRole::Pc | VmRole::DispId | VmRole::KeyReg(_))
+                        ),
+                        Expr::Index { base, key } => {
+                            !base.as_ident().map_or(false, |b| self.is_reg_file(b))
+                                && matches!(key.as_i64(), Some(0) | Some(-1) | Some(-2))
+                        }
+                        _ => false,
+                    });
+                    if !targets_ok {
+                        return false;
+                    }
+                    let has_nc_source = values.iter().any(|v| {
+                        extract_int_col_at_pc(v, self.roles).is_some()
+                            || extract_const_col_at_pc(v, self.roles).is_some()
+                            || matches!(
+                                v.strip_parens(),
+                                Expr::Index { key, .. }
+                                    if matches!(key.as_i64(), Some(0) | Some(-1) | Some(-2))
+                            )
+                            || v.as_ident().and_then(|n| self.role_of(n)).map_or(false, |r| {
+                                matches!(r, VmRole::OpenUpvals | VmRole::VarargUpvals)
+                            })
+                    });
+                    let has_nc_target = targets.iter().any(|t| {
+                        matches!(
+                            t.strip_parens(),
+                            Expr::Index { key, .. }
+                                if matches!(key.as_i64(), Some(0) | Some(-1) | Some(-2))
+                        )
+                    });
+                    let is_tbl_or_nil = !values.is_empty()
+                        && values
+                            .iter()
+                            .all(|v| matches!(v.strip_parens(), Expr::Nil | Expr::Table(_)));
+                    has_nc_source || has_nc_target || is_tbl_or_nil
+                }
+                _ => false,
+            }
+        };
+        let mut head_start = div3_idx;
+        while head_start > 0 && is_nc_preamble_stmt(&stmts[head_start - 1]) {
+            head_start -= 1;
+        }
+        if head_start > 0 {
             return None;
         }
 
         // Partition `stmts` into the NewClosure prefix `stmts[..tail_start]` and any fused
         // trailing superinstruction statements `stmts[tail_start..]` (e.g. `n[i[B+1]] = {}; B += 1;`).
-        let mut seen_div3 = false;
         let mut seen_reg_write = false;
         let mut tail_start = stmts.len();
-        for (idx, s) in stmts.iter().enumerate() {
-            if !seen_div3 {
-                let mut has = false;
-                scan_for_div3(std::slice::from_ref(s), &mut has);
-                if has {
-                    seen_div3 = true;
-                }
-                continue;
-            }
+        for (idx, s) in stmts.iter().enumerate().skip(div3_idx + 1) {
             if !seen_reg_write {
                 if let Stmt::Assign { targets, .. } = s {
                     if targets.len() == 1 {
@@ -2960,28 +3309,47 @@ impl<'a> SymLifter<'a> {
         }
         let nc_stmts = &stmts[..tail_start];
 
-        // Extract `dst_col`, `proto_col`, `desc_col`, `is_args_table`, and exact `UpvalKindMap`!
+        // Extract `dst_col`, `proto_col`, `desc_col`, `pc_off`, `is_args_table`, and exact `UpvalKindMap`!
         let mut dst_col = None;
         let mut dst_ident: Option<String> = None;
         let mut proto_col = None;
         let mut desc_col = None;
+        let mut nc_pc_off: Option<i32> = None;
+        let mut record_off = |off: i32| -> bool {
+            match nc_pc_off {
+                None => {
+                    nc_pc_off = Some(off);
+                    true
+                }
+                Some(prev) => prev == off,
+            }
+        };
         let mut is_args_table = false;
         let mut kinds = UpvalKindMap::default();
 
-        // Check Shape B: `local dst, proto, desc, ... = int_col[pc], const_colA[pc], const_colB[pc], open_uv, vararg_uv`
+        // Check Shape B: `local dst, proto, desc, ... = int_col[pc+k], const_colA[pc+k], const_colB[pc+k], open_uv, vararg_uv`
         for s in nc_stmts {
             match s {
                 Stmt::Local { names, values } => {
                     for (vi, v) in values.iter().enumerate() {
-                        if let Some((c, 0)) = extract_int_col_at_pc(v, self.roles) {
+                        if let Some((c, off)) = extract_int_col_at_pc(v, self.roles) {
                             if dst_col.is_none() {
+                                if !record_off(off) {
+                                    return None;
+                                }
                                 dst_col = Some(c);
                                 dst_ident = names.get(vi).cloned();
                             }
-                        } else if let Some((c, 0)) = extract_const_col_at_pc(v, self.roles) {
+                        } else if let Some((c, off)) = extract_const_col_at_pc(v, self.roles) {
                             if proto_col.is_none() {
+                                if !record_off(off) {
+                                    return None;
+                                }
                                 proto_col = Some(c);
                             } else if desc_col.is_none() {
+                                if !record_off(off) {
+                                    return None;
+                                }
                                 desc_col = Some(c);
                             }
                         }
@@ -2995,17 +3363,26 @@ impl<'a> SymLifter<'a> {
                     }
                 }
                 Stmt::Assign { targets, values } => {
-                    // Also pick up `Q = const_col[pc]` and `Q[-1]`/`Q[-2]`/`Q[0]` when outer scratch is reused!
+                    // Also pick up `Q = const_col[pc+k]` and `Q[-1]`/`Q[-2]`/`Q[0]` when outer scratch is reused!
                     for (vi, v) in values.iter().enumerate() {
-                        if let Some((c, 0)) = extract_int_col_at_pc(v, self.roles) {
+                        if let Some((c, off)) = extract_int_col_at_pc(v, self.roles) {
                             if dst_col.is_none() {
+                                if !record_off(off) {
+                                    return None;
+                                }
                                 dst_col = Some(c);
                                 dst_ident = targets.get(vi).and_then(|t| t.as_ident()).map(str::to_string);
                             }
-                        } else if let Some((c, 0)) = extract_const_col_at_pc(v, self.roles) {
+                        } else if let Some((c, off)) = extract_const_col_at_pc(v, self.roles) {
                             if proto_col.is_none() {
+                                if !record_off(off) {
+                                    return None;
+                                }
                                 proto_col = Some(c);
                             } else if desc_col.is_none() {
+                                if !record_off(off) {
+                                    return None;
+                                }
                                 desc_col = Some(c);
                             }
                         }
@@ -3017,16 +3394,22 @@ impl<'a> SymLifter<'a> {
                             is_args_table = true;
                         }
                     }
-                    // Shape A final write: `J[z[i]] = W[i](oU)`
+                    // Shape A final write: `J[z[i+k]] = W[i+k](oU)`
                     if targets.len() == 1 && values.len() == 1 {
                         if let Expr::Index { base, key } = targets[0].strip_parens() {
                             if base.as_ident().map_or(false, |b| self.is_reg_file(b)) {
-                                if let Some((c, 0)) = extract_int_col_at_pc(key, self.roles) {
+                                if let Some((c, off)) = extract_int_col_at_pc(key, self.roles) {
+                                    if !record_off(off) {
+                                        return None;
+                                    }
                                     dst_col = Some(c);
                                 }
                                 if let Expr::Call { func, .. } = values[0].strip_parens() {
-                                    if let Some((pc, 0)) = extract_const_col_at_pc(func, self.roles)
+                                    if let Some((pc, off)) = extract_const_col_at_pc(func, self.roles)
                                     {
+                                        if !record_off(off) {
+                                            return None;
+                                        }
                                         // In Shape A, earlier `local ZU = b[i]` was mistakenly stored in `proto_col`!
                                         if proto_col.is_some() && desc_col.is_none() {
                                             desc_col = proto_col;
@@ -3046,7 +3429,8 @@ impl<'a> SymLifter<'a> {
         extract_upval_kind_map(nc_stmts, self.roles, &mut kinds);
 
         let dcol = dst_col?;
-        let dst_binding = dst_ident.map(|id| (id, dcol));
+        let pc_off = nc_pc_off.unwrap_or(0);
+        let dst_binding = dst_ident.map(|id| (id, dcol, pc_off));
         Some((
             TmplOp::NewClosure {
                 dst_col: dcol,
@@ -3054,7 +3438,7 @@ impl<'a> SymLifter<'a> {
                 desc_col: desc_col?,
                 is_args_table,
                 kinds,
-                pc_off: 0,
+                pc_off,
             },
             tail_start,
             dst_binding,
@@ -3710,4 +4094,32 @@ fn find_table_literal_field_count(stmts: &[Stmt]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Doc-hidden test helper: run the DynamicOpUnpack recognizer on a statement-block snippet
+/// with synthetic column/key/builtin roles:
+///   `g`=IntCol(0), `y`=IntCol(1), `p`=ConstCol(0), `k`=Pc, `U`=KeyReg(0),
+///   `d`=Bit32Bxor, `l`=Bit32Band, `n`=Bit32Rshift, `S`=Bit32Lshift.
+#[doc(hidden)]
+pub fn test_try_lift_dynamic_unpack_from_src(src: &str) -> Option<VmHandlerSemantics> {
+    let chunk = crate::luau::parse(src.as_bytes()).expect("test dyn-unpack source must parse");
+    let mut roles = crate::vm::roles::test_minimal_roles();
+    roles.var_roles.insert("g".to_string(), VmRole::IntCol(0));
+    roles.var_roles.insert("y".to_string(), VmRole::IntCol(1));
+    roles.var_roles.insert("p".to_string(), VmRole::ConstCol(0));
+    roles.var_roles.insert("k".to_string(), VmRole::Pc);
+    roles.var_roles.insert("U".to_string(), VmRole::KeyReg(0));
+    roles
+        .var_roles
+        .insert("d".to_string(), VmRole::Builtin(BuiltinId::Bit32Bxor));
+    roles
+        .var_roles
+        .insert("l".to_string(), VmRole::Builtin(BuiltinId::Bit32Band));
+    roles
+        .var_roles
+        .insert("n".to_string(), VmRole::Builtin(BuiltinId::Bit32Rshift));
+    roles
+        .var_roles
+        .insert("S".to_string(), VmRole::Builtin(BuiltinId::Bit32Lshift));
+    try_lift_dynamic_unpack(&chunk.stmts, &roles)
 }

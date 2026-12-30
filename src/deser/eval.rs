@@ -102,6 +102,23 @@ pub trait EvalHost {
 
     fn get_global(&mut self, ev: &mut Evaluator, name: &str) -> Option<Val>;
 
+    /// Resolve an index operation on a captured environment sentinel (e.g. `getfenv()` value
+    /// that was produced before a host was attached). `None` lets the evaluator raise its
+    /// sandbox EnvAccessAttempt error.
+    fn env_index_get(&mut self, _ev: &mut Evaluator, _key: Val) -> Option<Result<Val, EvalError>> {
+        None
+    }
+    /// Resolve an index-write on a captured environment sentinel. `None` falls through to the
+    /// evaluator's EnvAccessAttempt error.
+    fn env_index_set(
+        &mut self,
+        _ev: &mut Evaluator,
+        _key: Val,
+        _val: Val,
+    ) -> Option<Result<(), EvalError>> {
+        None
+    }
+
     fn push_native_frame(&mut self, callee: Val) -> Result<(), EvalError>;
     fn pop_native_frame(&mut self);
     fn enter_c_call(&mut self) -> Result<(), EvalError>;
@@ -211,6 +228,9 @@ pub struct Evaluator {
     pub native_factory_keys: HashMap<String, Rc<FuncBody>>,
     /// Map from `table_id` -> `chunk_id` for tracking chunks
     pub chunk_tables: Vec<Rc<RefCell<LuaTable>>>,
+    /// Outer table ID & whether it contains synthetic negative-slot `[consts[k]]` UserJitFactories.
+    pub outer_table_id: u64,
+    pub has_synth_native_factories: bool,
 }
 
 impl Evaluator {
@@ -231,6 +251,8 @@ impl Evaluator {
             vm_factory_keys: HashMap::new(),
             native_factory_keys: HashMap::new(),
             chunk_tables: Vec::new(),
+            outer_table_id: 0,
+            has_synth_native_factories: false,
         };
         ev.init_globals();
         ev
@@ -675,7 +697,7 @@ impl Evaluator {
         }
     }
 
-    fn exec_closure_body_hosted<'h>(
+    pub fn exec_closure_body_hosted<'h>(
         &mut self,
         c: &Closure,
         args: Vec<Val>,
@@ -993,9 +1015,32 @@ impl Evaluator {
             }
             Stmt::ForGen { vars, iters, body } => {
                 let ivals = self.eval_expr_list_multi_hosted(frame, iters, host.as_deref_mut())?;
-                let iter_fn = ivals.first().cloned().unwrap_or(Val::Nil);
-                let state = ivals.get(1).cloned().unwrap_or(Val::Nil);
+                let mut iter_fn = ivals.first().cloned().unwrap_or(Val::Nil);
+                let mut state = ivals.get(1).cloned().unwrap_or(Val::Nil);
                 let mut ctrl = ivals.get(2).cloned().unwrap_or(Val::Nil);
+                // Luau generalized iteration: when the generator expression evaluates to a table
+                // without a `__call` metamethod, Luau's FORGPREP ignores the extra iterator
+                // expressions and iterates the table using `next` (state=table, control=nil).
+                let general_iter_table = if let Val::Table(tbl) = &iter_fn {
+                    let has_call = tbl
+                        .borrow()
+                        .metatable
+                        .as_ref()
+                        .map(|mt| !matches!(mt.borrow().raw_get_str(b"__call"), Val::Nil))
+                        .unwrap_or(false);
+                    if has_call {
+                        None
+                    } else {
+                        Some(tbl.clone())
+                    }
+                } else {
+                    None
+                };
+                if let Some(tbl) = general_iter_table {
+                    iter_fn = Val::Builtin(BuiltinId::Next);
+                    state = Val::Table(tbl);
+                    ctrl = Val::Nil;
+                }
                 loop {
                     self.tick()?;
                     let res = self.call_val_hosted(
@@ -1058,7 +1103,46 @@ impl Evaluator {
         match expr {
             Expr::Vararg => Ok(frame.varargs.clone()),
             Expr::Call { func, args } => {
-                let f = self.eval_expr_one_hosted(frame, func, host.as_deref_mut())?;
+                let mut f = self.eval_expr_one_hosted(frame, func, host.as_deref_mut())?;
+                if matches!(f, Val::Nil) && self.has_synth_native_factories {
+                    if let Expr::Index { base, key } = func.strip_parens() {
+                        let bv = self.eval_expr_one_hosted(frame, base, host.as_deref_mut())?;
+                        let kv = self.eval_expr_one_hosted(frame, key, host.as_deref_mut())?;
+                        if let (Val::Table(t), Some(fid)) = (bv, kv.as_i64()) {
+                            if t.borrow().id == self.outer_table_id && fid > 256 {
+                                // Missing `[consts[k]] = UserJitFactory` slot invoked via `m[fid](...)`
+                                // during Chunk-2 deserialization: synthesize a harmless curried stub.
+                                let stub_key = format!("__unresolved_jit_{}", fid);
+                                let l3 = FuncBody {
+                                    params: Vec::new(),
+                                    is_vararg: true,
+                                    body: Vec::new(),
+                                };
+                                let l2 = FuncBody {
+                                    params: Vec::new(),
+                                    is_vararg: true,
+                                    body: vec![Stmt::Return(vec![Expr::Func(l3)])],
+                                };
+                                let l1 = Rc::new(FuncBody {
+                                    params: Vec::new(),
+                                    is_vararg: true,
+                                    body: vec![Stmt::Return(vec![Expr::Func(l2)])],
+                                });
+                                let cid = self.next_id();
+                                let stub_val = Val::Closure(Rc::new(Closure {
+                                    id: cid,
+                                    body: l1.clone(),
+                                    upvals: Vec::new(),
+                                    tag: Some(ClosureTag::NativeFactory(stub_key.clone())),
+                                }));
+                                self.native_factory_keys.insert(stub_key.clone(), l1);
+                                self.user_jit_keys.insert(stub_key);
+                                let _ = t.borrow_mut().raw_set(kv, stub_val.clone());
+                                f = stub_val;
+                            }
+                        }
+                    }
+                }
                 let a = self.eval_expr_list_multi_hosted(frame, args, host.as_deref_mut())?;
                 self.call_val_hosted(f, a, host).map_err(|e| match e {
                     EvalError::Runtime(msg) if msg.contains("attempt to call") => {
@@ -1329,18 +1413,27 @@ impl Evaluator {
                     Ok(Val::Nil)
                 }
             }
-            Val::EnvSentinel => Err(EvalError::EnvAccessAttempt(format!(
-                "index read on EnvSentinel with key {:?}",
-                match &key {
-                    Val::Str(b) => String::from_utf8_lossy(b).into_owned(),
-                    other => format!("{:?}", other),
+            Val::EnvSentinel => {
+                if let Some(h) = host.as_deref_mut() {
+                    if let Some(res) = h.env_index_get(self, key.clone()) {
+                        return res;
+                    }
                 }
-            ))),
-            other => Err(EvalError::Runtime(format!(
-                "[string \"luraph\"]:1: attempt to index a {} value with {:?}",
-                other.type_name(),
-                key
-            ))),
+                Err(EvalError::EnvAccessAttempt(format!(
+                    "index read on EnvSentinel with key {:?}",
+                    match &key {
+                        Val::Str(b) => String::from_utf8_lossy(b).into_owned(),
+                        other => format!("{:?}", other),
+                    }
+                )))
+            }
+            other => {
+                Err(EvalError::Runtime(format!(
+                    "[string \"luraph\"]:1: attempt to index a {} value with {:?}",
+                    other.type_name(),
+                    key
+                )))
+            }
         }
     }
 
@@ -1396,10 +1489,18 @@ impl Evaluator {
                     tbl.borrow_mut().raw_set(key, val).map_err(EvalError::Runtime)
                 }
             }
-            Val::EnvSentinel => Err(EvalError::EnvAccessAttempt(format!(
-                "index write on EnvSentinel with key {:?}",
-                key
-            ))),
+            Val::EnvSentinel => {
+                let key_desc = format!("{:?}", key);
+                if let Some(h) = host.as_deref_mut() {
+                    if let Some(res) = h.env_index_set(self, key, val) {
+                        return res;
+                    }
+                }
+                Err(EvalError::EnvAccessAttempt(format!(
+                    "index write on EnvSentinel with key {}",
+                    key_desc
+                )))
+            }
             other => Err(EvalError::Runtime(format!(
                 "[string \"luraph\"]:1: attempt to index (write) a {} value",
                 other.type_name()
@@ -1529,6 +1630,11 @@ impl Evaluator {
                         tag: Some(ClosureTag::VmFactory(key_str.clone())),
                     }));
                 } else if native_keys.contains_key(&key_str) {
+                    if let Some(knum) = key_val.as_i64() {
+                        if knum <= -1000 && knum >= -2000 {
+                            self.has_synth_native_factories = true;
+                        }
+                    }
                     val = Val::Closure(Rc::new(Closure {
                         id: c.id,
                         body: c.body.clone(),
@@ -1542,6 +1648,196 @@ impl Evaluator {
             tbl.raw_set(key_val, val).map_err(EvalError::Runtime)?;
         }
 
+        self.outer_table_id = id;
         Ok(Rc::new(RefCell::new(tbl)))
+    }
+
+    pub fn deep_clone_with(&self, cloner: &mut DeepCloner) -> Self {
+        let globals = self
+            .globals
+            .iter()
+            .map(|(k, v)| (k.clone(), cloner.clone_val(v)))
+            .collect();
+        let captured_protos = self
+            .captured_protos
+            .iter()
+            .map(|cp| RawProtoCapture {
+                id: cp.id,
+                kind: cp.kind,
+                factory_key: cp.factory_key.clone(),
+                factory_args: cp.factory_args.iter().map(|v| cloner.clone_val(v)).collect(),
+                curried_closure_id: cp.curried_closure_id,
+                curried_val: cloner.clone_val(&cp.curried_val),
+                upval_args: cp
+                    .upval_args
+                    .as_ref()
+                    .map(|vs| vs.iter().map(|v| cloner.clone_val(v)).collect()),
+                was_invoked: cp.was_invoked,
+                instance_closure_ids: cp.instance_closure_ids.clone(),
+            })
+            .collect();
+        let chunk_tables = self
+            .chunk_tables
+            .iter()
+            .map(|t| cloner.clone_table(t))
+            .collect();
+        Self {
+            globals,
+            next_obj_id: self.next_obj_id,
+            steps: self.steps,
+            max_steps: self.max_steps,
+            captured_protos,
+            closure_to_proto: self.closure_to_proto.clone(),
+            halt_on_user_proto: self.halt_on_user_proto,
+            chunk_decryptor_keys: self.chunk_decryptor_keys.clone(),
+            user_jit_keys: self.user_jit_keys.clone(),
+            chunk_decrypted: self.chunk_decrypted,
+            user_proto_ids: self.user_proto_ids.clone(),
+            trace_events: self.trace_events.clone(),
+            vm_factory_keys: self.vm_factory_keys.clone(),
+            native_factory_keys: self.native_factory_keys.clone(),
+            chunk_tables,
+            outer_table_id: self.outer_table_id,
+            has_synth_native_factories: self.has_synth_native_factories,
+        }
+    }
+}
+
+/// Cycle-safe deep cloner for Stage-2 pure-data graphs (`LuaTable`, `Val::Buf`, `Closure`, upval cells).
+#[derive(Default)]
+pub struct DeepCloner {
+    tables: HashMap<usize, Rc<RefCell<LuaTable>>>,
+    buffers: HashMap<usize, Rc<RefCell<Vec<u8>>>>,
+    upval_cells: HashMap<usize, Rc<RefCell<Val>>>,
+    closures: HashMap<usize, Rc<Closure>>,
+    for_coros: HashMap<usize, Rc<RefCell<ForCoroutine>>>,
+}
+
+impl DeepCloner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clone_table(&mut self, tbl: &Rc<RefCell<LuaTable>>) -> Rc<RefCell<LuaTable>> {
+        let ptr = Rc::as_ptr(tbl) as usize;
+        if let Some(existing) = self.tables.get(&ptr) {
+            return existing.clone();
+        }
+        let id = tbl.borrow().id;
+        let out = Rc::new(RefCell::new(LuaTable::new(id)));
+        self.tables.insert(ptr, out.clone());
+
+        let (arr_orig, entries_orig, index_orig, mt_orig) = {
+            let b = tbl.borrow();
+            (
+                b.array.clone(),
+                b.entries.clone(),
+                b.index.clone(),
+                b.metatable.clone(),
+            )
+        };
+        let array = arr_orig.iter().map(|v| self.clone_val(v)).collect();
+        let entries = entries_orig
+            .iter()
+            .map(|(hk, kv, vv)| (hk.clone(), self.clone_val(kv), self.clone_val(vv)))
+            .collect();
+        let metatable = mt_orig.as_ref().map(|m| self.clone_table(m));
+        {
+            let mut ob = out.borrow_mut();
+            ob.array = array;
+            ob.entries = entries;
+            ob.index = index_orig;
+            ob.metatable = metatable;
+        }
+        out
+    }
+
+    fn clone_upval_cell(&mut self, cell: &Rc<RefCell<Val>>) -> Rc<RefCell<Val>> {
+        let ptr = Rc::as_ptr(cell) as usize;
+        if let Some(existing) = self.upval_cells.get(&ptr) {
+            return existing.clone();
+        }
+        let out = Rc::new(RefCell::new(Val::Nil));
+        self.upval_cells.insert(ptr, out.clone());
+        let orig = cell.borrow().clone();
+        *out.borrow_mut() = self.clone_val(&orig);
+        out
+    }
+
+    fn clone_closure(&mut self, c: &Rc<Closure>) -> Rc<Closure> {
+        let ptr = Rc::as_ptr(c) as usize;
+        if let Some(existing) = self.closures.get(&ptr) {
+            return existing.clone();
+        }
+        let upvals = c
+            .upvals
+            .iter()
+            .map(|(n, cell)| (n.clone(), self.clone_upval_cell(cell)))
+            .collect();
+        let out = Rc::new(Closure {
+            id: c.id,
+            body: c.body.clone(),
+            upvals,
+            tag: c.tag.clone(),
+        });
+        self.closures.insert(ptr, out.clone());
+        out
+    }
+
+    fn clone_buf(&mut self, buf: &Rc<RefCell<Vec<u8>>>) -> Rc<RefCell<Vec<u8>>> {
+        let ptr = Rc::as_ptr(buf) as usize;
+        if let Some(existing) = self.buffers.get(&ptr) {
+            return existing.clone();
+        }
+        let out = Rc::new(RefCell::new(buf.borrow().clone()));
+        self.buffers.insert(ptr, out.clone());
+        out
+    }
+
+    fn clone_for_coro(&mut self, fc: &Rc<RefCell<ForCoroutine>>) -> Rc<RefCell<ForCoroutine>> {
+        let ptr = Rc::as_ptr(fc) as usize;
+        if let Some(existing) = self.for_coros.get(&ptr) {
+            return existing.clone();
+        }
+        let (id, is_wrapped, st) = {
+            let b = fc.borrow();
+            (b.id, b.is_wrapped, b.state.clone())
+        };
+        let out = Rc::new(RefCell::new(ForCoroutine {
+            id,
+            state: ForCoroState::Init,
+            is_wrapped,
+        }));
+        self.for_coros.insert(ptr, out.clone());
+        let new_state = match st {
+            ForCoroState::Init => ForCoroState::Init,
+            ForCoroState::Dead => ForCoroState::Dead,
+            ForCoroState::Active { iter, state, ctrl } => ForCoroState::Active {
+                iter: Box::new(self.clone_val(&iter)),
+                state: Box::new(self.clone_val(&state)),
+                ctrl: Box::new(self.clone_val(&ctrl)),
+            },
+        };
+        out.borrow_mut().state = new_state;
+        out
+    }
+
+    pub fn clone_val(&mut self, v: &Val) -> Val {
+        match v {
+            Val::Nil => Val::Nil,
+            Val::Bool(b) => Val::Bool(*b),
+            Val::Num(n) => Val::Num(*n),
+            Val::Str(s) => Val::Str(s.clone()),
+            Val::Buf(id, b) => Val::Buf(*id, self.clone_buf(b)),
+            Val::Table(t) => Val::Table(self.clone_table(t)),
+            Val::Closure(c) => Val::Closure(self.clone_closure(c)),
+            Val::Builtin(b) => Val::Builtin(*b),
+            Val::ForCoro(fc) => Val::ForCoro(self.clone_for_coro(fc)),
+            Val::Roblox(r) => Val::Roblox(r.clone()),
+            Val::HostFn(id, n) => Val::HostFn(*id, n),
+            Val::Thread(id, w) => Val::Thread(*id, *w),
+            Val::Userdata(id, ty, t) => Val::Userdata(*id, ty, self.clone_table(t)),
+            Val::EnvSentinel => Val::EnvSentinel,
+        }
     }
 }

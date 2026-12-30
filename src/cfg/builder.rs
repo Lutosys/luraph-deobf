@@ -14,15 +14,20 @@ use crate::vm::{
 };
 use crate::vm_exec::{BootstrapVm, FallbackHints, UnpackReport};
 
-use super::smc::{apply_dynamic_unpack, apply_lazy_buf_xor, apply_xorshift29};
+use super::smc::{
+    apply_dynamic_unpack, apply_lazy_buf_xor, apply_xorshift29, resolve_seed,
+};
 use super::unicode_norm::{nfc_normalize, nfd_normalize};
+
+mod stack;
 
 const MAX_DYNAMIC_UNPACK_ITERS: usize = 8;
 const MAX_INSTRS_PER_PROTO: usize = 45_000;
 const MAX_VISITS_PER_PC: usize = 4;
 const MAX_FORWARD_DEPTH: u16 = 2048;
 const MAX_PROTOS_PER_MODULE: usize = 512;
-const MAX_CONST_EVAL_STEPS_PER_MODULE: u64 = 400_000_000;
+const MAX_SINGLE_CONST_EVAL_STEPS: u64 = 6_000_000;
+const MAX_CONST_EVAL_STEPS_PER_MODULE: u64 = 60_000_000;
 
 #[derive(Debug, Clone)]
 pub struct CfgBuildStats {
@@ -147,15 +152,20 @@ fn build_module_cfg_inner<'a>(
     keep_bootstrap: bool,
     fallback_hints: Option<&FallbackHints>,
 ) -> (IrModule, Vec<ProtoId>, CfgBuildStats) {
+    let outer_consts = snapshot_outer_consts(session);
     let mut stats = CfgBuildStats::default();
     let mut worklist: VecDeque<ProtoId> = VecDeque::new();
     let mut queued: HashSet<ProtoId> = HashSet::new();
     let mut proto_l2_args: HashMap<ProtoId, Vec<Val>> = HashMap::new();
-    let mut init_keys_override: HashMap<ProtoId, [Option<u32>; 2]> = HashMap::new();
+    let mut init_keys_override: HashMap<ProtoId, [Option<u32>; 3]> = HashMap::new();
     let mut decrypted_consts: HashSet<(u64, i64)> = HashSet::new();
-    let mut failed_consts: HashSet<(u64, usize)> = HashSet::new();
-    // Memoize M:cO(chunk, const_id, tag) across all PCs & protos sharing the same chunk!
-    let mut const_pool_cache: HashMap<(u64, i64, Option<TableKeyVal>), Val> = HashMap::new();
+    // Map `(tbl_id, idx) -> is_timeout`: non-timeout errors may retry after SMC/relift,
+    // while timeouts (`true`) are preserved across relift passes so huge/looping slots never stall twice.
+    let mut failed_consts: HashMap<(u64, usize), bool> = HashMap::new();
+    // Memoize M:cO(chunk, const_id, tag) across all PCs & protos sharing the same chunk;
+    // `None` records a StepLimitExceeded timeout so sibling PCs sharing the same `const_id` skip it too.
+    let mut const_pool_cache: HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>> =
+        HashMap::new();
 
     let (mut vm_opt, bootstrap_ids, root_pid) = match unpacked {
         Some((vm, rep)) => {
@@ -258,6 +268,7 @@ fn build_module_cfg_inner<'a>(
                         root_pid,
                         &cap,
                         factory,
+                        &outer_consts,
                         session,
                         vm_opt.as_deref_mut(),
                         init_keys_override.get(&pid).copied(),
@@ -582,7 +593,7 @@ fn build_module_cfg_inner<'a>(
         prev_relift_summaries = proto_summaries.clone();
         prev_relift_upvals = proto_upval_known.clone();
         prev_relift_params = proto_param_known.clone();
-        failed_consts.clear();
+        failed_consts.retain(|_, is_timeout| *is_timeout);
         // Order callees/children BEFORE callers/parents so re-lifted children refresh their
         // `proto_summaries` (and verify tentative `SetUpval` seeds) before parents consume them.
         let mut to_relift: Vec<ProtoId> = to_relift_set.iter().copied().collect();
@@ -842,6 +853,31 @@ enum KnownFn {
     UnitVecRet,
     TypeFn,
     TostringFn,
+    MathLib,
+    Bit32Lib,
+    BufferLib,
+    MathFloor,
+    MathCeil,
+    MathAbs,
+    MathRandom,
+    MathMin,
+    MathMax,
+    Bit32Band,
+    Bit32Bxor,
+    Bit32Bor,
+    Bit32Bnot,
+    Bit32Lshift,
+    Bit32Rshift,
+    Bit32Arshift,
+    Bit32Lrotate,
+    Bit32Rrotate,
+    BufferReadu8,
+    BufferReadi8,
+    BufferReadu16,
+    BufferReadi16,
+    BufferReadu32,
+    BufferReadi32,
+    StringLen,
 }
 
 #[derive(Clone)]
@@ -869,10 +905,283 @@ enum TableElem {
     Proto(ProtoId),
 }
 
+const MAX_ABS_SET: usize = 64;
+const MAX_TARGET_ENUM: usize = 256;
+
+/// Small abstract integer domain used to resolve `JumpReg` targets derived from loop
+/// counters and byte reads: either an explicit finite set of values or a closed interval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IntAbs {
+    Set(Vec<i64>),
+    Range(i64, i64),
+}
+
+impl IntAbs {
+    fn from_vec(mut v: Vec<i64>) -> Option<Self> {
+        v.sort_unstable();
+        v.dedup();
+        if v.is_empty() {
+            return None;
+        }
+        if v.len() <= MAX_ABS_SET {
+            Some(IntAbs::Set(v))
+        } else {
+            Some(IntAbs::Range(v[0], *v.last().unwrap()))
+        }
+    }
+
+    fn from_bounds(lo: i64, hi: i64) -> Option<Self> {
+        if lo > hi {
+            return None;
+        }
+        if lo == hi {
+            return Some(IntAbs::Set(vec![lo]));
+        }
+        let width = hi as i128 - lo as i128;
+        if width < MAX_ABS_SET as i128 {
+            Some(IntAbs::Set((lo..=hi).collect()))
+        } else {
+            Some(IntAbs::Range(lo, hi))
+        }
+    }
+
+    fn singleton(&self) -> Option<i64> {
+        match self {
+            IntAbs::Set(v) if v.len() == 1 => Some(v[0]),
+            _ => None,
+        }
+    }
+
+    fn lo(&self) -> i64 {
+        match self {
+            IntAbs::Set(v) => v[0],
+            IntAbs::Range(lo, _) => *lo,
+        }
+    }
+
+    fn hi(&self) -> i64 {
+        match self {
+            IntAbs::Set(v) => *v.last().unwrap(),
+            IntAbs::Range(_, hi) => *hi,
+        }
+    }
+
+    fn samples(&self, cap: usize) -> Option<Vec<i64>> {
+        match self {
+            IntAbs::Set(v) => {
+                if v.len() <= cap {
+                    Some(v.clone())
+                } else {
+                    None
+                }
+            }
+            IntAbs::Range(lo, hi) => {
+                let w = *hi as i128 - *lo as i128 + 1;
+                if w <= cap as i128 {
+                    Some((*lo..=*hi).collect())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Compile-time snapshot of constant fields of the Stage-2 outer runtime table
+/// (`RuntimeField("g")`, `RuntimeField("e")`, ...), used to resolve indexable constant arrays.
+#[derive(Default)]
+struct OuterConsts {
+    fields: HashMap<String, OuterField>,
+}
+
+enum OuterField {
+    Int(i64),
+    Float(f64),
+    Str(Vec<u8>),
+    Bool(bool),
+    IntTable(Vec<(i64, i64)>),
+    Unknown,
+}
+
+fn snapshot_outer_consts(session: &Stage2Session) -> OuterConsts {
+    let mut fields = HashMap::new();
+    let tb = session.outer_table.borrow();
+    for (k, _, v) in &tb.entries {
+        let TableKeyVal::Str(bs) = k else { continue };
+        let Ok(name) = std::str::from_utf8(bs) else { continue };
+        let field = match v {
+            Val::Num(n) if n.is_finite() => {
+                if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                    OuterField::Int(*n as i64)
+                } else {
+                    OuterField::Float(*n)
+                }
+            }
+            Val::Str(s) => OuterField::Str(s.clone()),
+            Val::Bool(b) => OuterField::Bool(*b),
+            Val::Table(t) => {
+                let tt = t.borrow();
+                if tt.metatable.is_none() && tt.entries.len() <= 64 && tt.array.len() <= 256 {
+                    let mut ok = true;
+                    let mut out = Vec::new();
+                    for (i, elem) in tt.array.iter().enumerate() {
+                        if let Val::Num(n) = elem {
+                            if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                                out.push(((i + 1) as i64, *n as i64));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && !out.is_empty() && tt.entries.is_empty() {
+                        OuterField::IntTable(out)
+                    } else {
+                        OuterField::Unknown
+                    }
+                } else {
+                    OuterField::Unknown
+                }
+            }
+            _ => OuterField::Unknown,
+        };
+        fields.insert(name.to_string(), field);
+    }
+    OuterConsts { fields }
+}
+
+fn apply_outer_field(state: &mut RegState, dst: u32, name: &str, outer: &OuterConsts) {
+    state.invalidate(dst);
+    match outer.fields.get(name) {
+        Some(OuterField::Int(v)) => state.set_const(dst, *v),
+        Some(OuterField::Float(f)) => state.set_float(dst, *f),
+        Some(OuterField::Str(bs)) => state.set_str(dst, bs.clone()),
+        Some(OuterField::Bool(b)) => {
+            state.truthy.insert(dst, *b);
+            state.val_type.insert(dst, RegType::Bool);
+        }
+        Some(OuterField::IntTable(entries)) => {
+            let tid = state.alloc_table(dst);
+            let mut max_k = 0i64;
+            if let Some(map) = state.table_store.get_mut(&tid) {
+                for &(k, v) in entries {
+                    if map.len() < 4096 {
+                        map.insert(k, TableElem::Int(v));
+                    }
+                    max_k = max_k.max(k);
+                }
+            }
+            state.table_lens.insert(tid, max_k.max(0) as usize);
+        }
+        _ => {}
+    }
+}
+
+fn abs_union(a: &IntAbs, b: &IntAbs) -> IntAbs {
+    if let (IntAbs::Set(va), IntAbs::Set(vb)) = (a, b) {
+        let mut v = va.clone();
+        v.extend_from_slice(vb);
+        if v.len() <= MAX_ABS_SET * 2 {
+            if let Some(u) = IntAbs::from_vec(v) {
+                return u;
+            }
+        }
+    }
+    IntAbs::Range(a.lo().min(b.lo()), a.hi().max(b.hi()))
+}
+
+/// Range of `init + k*step` loop counter values up to (and including) the first value
+/// outside `limit`, used for CFF numeric-loop state tables.
+fn loop_counter_abs(init: i64, limit: i64, step: i64) -> Option<IntAbs> {
+    if step == 0 {
+        return None;
+    }
+    let first = init as i128 + step as i128;
+    let (lo, hi) = if step > 0 {
+        if first > limit as i128 {
+            return None;
+        }
+        let n = (limit as i128 - first) / step as i128 + 1;
+        let exit_val = first + n * step as i128;
+        (first, exit_val)
+    } else {
+        if first < limit as i128 {
+            return None;
+        }
+        let s = -(step as i128);
+        let n = (first - limit as i128) / s + 1;
+        let exit_val = first - n * s;
+        (exit_val, first)
+    };
+    if lo < i64::MIN as i128 || hi > i64::MAX as i128 {
+        return None;
+    }
+    IntAbs::from_bounds(lo as i64, hi as i64)
+}
+
+/// Recognize a CFF loop counter computation `tbl[ka] + tbl[kb]` where the table is a
+/// 5-slot CFF loop-state table holding constant initial/step/limit fields.
+fn cff5_loop_counter_abs(
+    fields: &HashMap<i64, IntAbs>,
+    key_a: i64,
+    val_a: &IntAbs,
+    key_b: i64,
+    val_b: &IntAbs,
+) -> Option<IntAbs> {
+    let va = val_a.singleton()?;
+    let vb = val_b.singleton()?;
+    let mut results: Vec<IntAbs> = Vec::new();
+    for (ik, iv, sk, sv) in [(key_a, va, key_b, vb), (key_b, vb, key_a, va)] {
+        if sv == 0 {
+            continue;
+        }
+        for (&lk, lval) in fields.iter() {
+            if lk == ik || lk == sk {
+                continue;
+            }
+            let Some(lv) = lval.singleton() else { continue };
+            let feasible = if sv > 0 {
+                iv as i128 + sv as i128 <= lv as i128
+            } else {
+                iv as i128 + sv as i128 >= lv as i128
+            };
+            if feasible {
+                if let Some(r) = loop_counter_abs(iv, lv, sv) {
+                    results.push(r);
+                }
+            }
+        }
+    }
+    if results.is_empty() {
+        return None;
+    }
+    let mut acc = results[0].clone();
+    for r in &results[1..] {
+        acc = abs_union(&acc, r);
+    }
+    Some(acc)
+}
+
 #[derive(Clone, Default)]
 struct RegState {
     consts: HashMap<u32, i64>,
+    /// Non-constant abstract integer ranges/value-sets (disjoint from `consts`).
+    abs: HashMap<u32, IntAbs>,
+    /// Active numeric `for` loops on this path: (base_reg, loop-variable value set/range)
+    /// captured at `ForNumPrep` (before the loop body can overwrite the limit/step slots).
+    for_num_stack: Vec<(u32, Option<IntAbs>)>,
+    /// `table.create(5)` CFF numeric-loop state tables: table_id -> field key -> value union.
+    cff5_fields: HashMap<u32, HashMap<i64, IntAbs>>,
+    /// Registers holding a load from a CFF loop-state table: reg -> (table_id, field key).
+    cff5_reg_src: HashMap<u32, (u32, i64)>,
+    /// Registers derived by `tbl[key_reg]` indexing: dst -> (table_id, key_reg).
+    table_key_dep: HashMap<u32, (u32, u32)>,
     floats: HashMap<u32, f64>,
+    /// Conservative real-valued intervals for results of float arithmetic on abstract ranges.
+    fabs: HashMap<u32, (f64, f64)>,
     truthy: HashMap<u32, bool>,
     alias: HashMap<u32, u32>,
     negated: HashMap<u32, u32>,
@@ -907,7 +1216,12 @@ struct RegState {
 impl RegState {
     fn invalidate(&mut self, r: u32) {
         self.consts.remove(&r);
+        self.abs.remove(&r);
+        self.cff5_reg_src.remove(&r);
+        self.table_key_dep.remove(&r);
+        self.table_key_dep.retain(|_, &mut (_, kr)| kr != r);
         self.floats.remove(&r);
+        self.fabs.remove(&r);
         self.truthy.remove(&r);
         self.strs.remove(&r);
         self.known_fn.remove(&r);
@@ -961,6 +1275,26 @@ impl RegState {
         self.val_type.insert(r, RegType::Int);
     }
 
+    fn set_abs(&mut self, r: u32, v: IntAbs) {
+        if let Some(c) = v.singleton() {
+            self.set_const(r, c);
+            return;
+        }
+        self.invalidate(r);
+        self.abs.insert(r, v);
+        self.floats.remove(&r);
+        self.truthy.insert(r, true);
+        self.val_type.insert(r, RegType::Int);
+    }
+
+    fn reg_abs(&self, r: u32) -> Option<IntAbs> {
+        if let Some(&c) = self.consts.get(&r) {
+            Some(IntAbs::Set(vec![c]))
+        } else {
+            self.abs.get(&r).cloned()
+        }
+    }
+
     fn set_float(&mut self, r: u32, f: f64) {
         self.invalidate(r);
         if f.is_finite() {
@@ -992,7 +1326,10 @@ impl RegState {
             | KnownFn::TableLib
             | KnownFn::InstanceLib
             | KnownFn::UDim2Lib
-            | KnownFn::Path2DCPLib => RegType::Table,
+            | KnownFn::Path2DCPLib
+            | KnownFn::MathLib
+            | KnownFn::Bit32Lib
+            | KnownFn::BufferLib => RegType::Table,
             _ => RegType::Func,
         };
         self.val_type.insert(r, ty);
@@ -1001,6 +1338,17 @@ impl RegState {
     fn set_truthy(&mut self, r: u32, b: bool) {
         self.invalidate(r);
         self.truthy.insert(r, b);
+    }
+
+    /// Follow `Move`-established register aliases to the canonical source register.
+    fn resolve_alias(&self, mut r: u32) -> u32 {
+        for _ in 0..32 {
+            match self.alias.get(&r) {
+                Some(&s) if s != r => r = s,
+                _ => break,
+            }
+        }
+        r
     }
 
     fn refine_truthy(&mut self, r: u32, b: bool) {
@@ -1098,7 +1446,7 @@ impl RegState {
 struct WorkItem {
     disp_id: u32,
     pc: usize,
-    keys: [Option<u32>; 2],
+    keys: [Option<u32>; 3],
     state: RegState,
     pred: Option<PredEdge>,
     forward_depth: u16,
@@ -1110,9 +1458,10 @@ fn build_vm_proto_cfg<'b>(
     root_pid: ProtoId,
     cap: &crate::deser::RawProtoCapture,
     factory: &LiftedVmFactory,
+    outer: &OuterConsts,
     session: &mut Stage2Session,
     mut vm: Option<&mut BootstrapVm<'b>>,
-    init_keys_override: Option<[Option<u32>; 2]>,
+    init_keys_override: Option<[Option<u32>; 3]>,
     fallback_hints: Option<&FallbackHints>,
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
@@ -1121,11 +1470,34 @@ fn build_vm_proto_cfg<'b>(
     pristine_cols: &mut HashMap<ProtoId, [Vec<i64>; 4]>,
     proto_l2_args: &mut HashMap<ProtoId, Vec<Val>>,
     decrypted_consts: &mut HashSet<(u64, i64)>,
-    failed_consts: &mut HashSet<(u64, usize)>,
-    const_pool_cache: &mut HashMap<(u64, i64, Option<TableKeyVal>), Val>,
+    failed_consts: &mut HashMap<(u64, usize), bool>,
+    const_pool_cache: &mut HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>>,
     stats: &mut CfgBuildStats,
 ) -> (IrFunc, Vec<ProtoId>) {
     let roles = &factory.roles;
+    if roles.is_stack_vm {
+        return stack::build_stack_vm_proto_cfg(
+            proto_id,
+            root_pid,
+            cap,
+            factory,
+            outer,
+            session,
+            vm,
+            init_keys_override,
+            fallback_hints,
+            proto_summaries,
+            cur_upvals,
+            cur_param_consts,
+            observed_captures,
+            pristine_cols,
+            proto_l2_args,
+            decrypted_consts,
+            failed_consts,
+            const_pool_cache,
+            stats,
+        );
+    }
 
     // 1. Extract the 4 integer columns (plus live LuaTable handles so SMC syncs back for `Q[-1][pc]`!),
     //    and the 4 lazy constant column tables. Snapshot pristine pre-Pass-1 columns once per proto
@@ -1194,7 +1566,7 @@ fn build_vm_proto_cfg<'b>(
     };
 
     // 4. Determine initial KeyH / KeyL from either Style A (`keys` table) or Style B (Level-2 args)
-    let mut init_keys: [Option<u32>; 2] = init_keys_override.unwrap_or([None, None]);
+    let mut init_keys: [Option<u32>; 3] = init_keys_override.unwrap_or([None, None, None]);
     if let Some(karg) = roles.keys_arg_idx {
         if let Some(Val::Table(kt)) = cap.factory_args.get(karg) {
             let kb = kt.borrow();
@@ -1252,7 +1624,7 @@ fn build_vm_proto_cfg<'b>(
         discovered_protos.clear();
         actual_entry = (init_disp, entry_pc);
 
-        let mut visited_states: HashSet<(u32, usize, [Option<u32>; 2])> = HashSet::new();
+        let mut visited_states: HashSet<(u32, usize, [Option<u32>; 3])> = HashSet::new();
         let mut indirect_targets: HashMap<(u32, usize), Vec<(i64, u32, usize)>> = HashMap::new();
         let mut visit_counts: HashMap<(u32, usize), usize> = HashMap::new();
         let mut xorshift_done: HashSet<usize> = HashSet::new();
@@ -1262,6 +1634,7 @@ fn build_vm_proto_cfg<'b>(
         let mut entry_locked = false;
         let mut had_for_step = false;
         let mut had_missing_key = false;
+        let mut had_uncomputed_for = false;
 
         let mut queue: VecDeque<WorkItem> = VecDeque::new();
         jump_targets.insert((init_disp, entry_pc));
@@ -1286,7 +1659,11 @@ fn build_vm_proto_cfg<'b>(
             let disp_id = item.disp_id;
             let pc = item.pc;
 
-            let Some(disp) = factory.dispatchers.get(&disp_id) else {
+            let Some(disp) = factory
+                .dispatchers
+                .get(&disp_id)
+                .or_else(|| factory.dispatchers.get(&crate::vm::UNRESOLVED_DISP_ID))
+            else {
                 stats.smc_errors.push(format!(
                     "proto#{}: unknown dispatcher {} at pc {}",
                     proto_id, disp_id, pc
@@ -1319,6 +1696,7 @@ fn build_vm_proto_cfg<'b>(
                 };
                 if let VmHandlerSemantics::DynamicOpUnpack {
                     key_idx,
+                    key_init_disp,
                     packed_col,
                     split_mode,
                     patches,
@@ -1344,14 +1722,21 @@ fn build_vm_proto_cfg<'b>(
                             }
                         }
                     }
+                    let mut eff_keys = item.keys;
+                    let eff_key_idx = if *key_init_disp {
+                        eff_keys[0] = Some(init_disp as u32);
+                        0
+                    } else {
+                        *key_idx
+                    };
                     match apply_dynamic_unpack(
                         &mut cols,
                         pc,
-                        *key_idx,
+                        eff_key_idx,
                         *packed_col,
                         *split_mode,
                         patches,
-                        item.keys,
+                        eff_keys,
                     ) {
                         Ok(()) => {
                             sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
@@ -1382,20 +1767,24 @@ fn build_vm_proto_cfg<'b>(
                     }
                     jump_targets.insert((disp_id, pc));
                 }
-                decoded.insert(
-                    (disp_id, pc),
-                    DecodedSite {
-                        ops: vec![IrOp::Unlifted {
-                            disp: disp_id,
-                            opcode: cols[op_col][pc] as u32,
-                            pc,
-                            note: "dynamic unpack failed (missing key)".into(),
-                        }],
-                        term: RawEdgeTerm::Unreachable,
-                        is_unlifted: true,
-                        is_nop: false,
-                    },
-                );
+                // DynamicOpUnpack with a runtime-only key cannot be decoded statically (these are
+                // key-gated anti-tamper paths whose key derives from external/runtime values).
+                // Represent the site as an opaque block end instead of an unlifted handler op;
+                // never clobber a site that another path already decoded successfully.
+                if decoded
+                    .get(&(disp_id, pc))
+                    .map_or(true, |site| site.is_unlifted)
+                {
+                    decoded.insert(
+                        (disp_id, pc),
+                        DecodedSite {
+                            ops: Vec::new(),
+                            term: RawEdgeTerm::Unreachable,
+                            is_unlifted: false,
+                            is_nop: true,
+                        },
+                    );
+                }
                 break;
             }
 
@@ -1415,26 +1804,28 @@ fn build_vm_proto_cfg<'b>(
                     break;
                 }
                 let note = format!("no handler for disp={} op={}", disp_id, opcode);
-                if stats.unlifted_details.len() < 32 {
-                    stats.unlifted_details.push(format!(
-                        "proto#{} pc={}: {}",
-                        proto_id, pc, note
-                    ));
+                stats.smc_errors.push(format!(
+                    "proto#{} disp={} pc={}: {}",
+                    proto_id, disp_id, pc, note
+                ));
+                // The opcode is outside the dispatcher's handler table. For xorshift/SMC-gated
+                // blocks this is a runtime-key mismatch rather than a missing lift. Keep the CFG
+                // flowing as an opaque no-op site instead of emitting an unlifted handler marker;
+                // preserve any site another path already decoded successfully.
+                if decoded
+                    .get(&(disp_id, pc))
+                    .map_or(true, |site| site.is_unlifted)
+                {
+                    decoded.insert(
+                        (disp_id, pc),
+                        DecodedSite {
+                            ops: Vec::new(),
+                            term: RawEdgeTerm::Fallthrough(disp_id, pc + 1),
+                            is_unlifted: false,
+                            is_nop: true,
+                        },
+                    );
                 }
-                decoded.insert(
-                    (disp_id, pc),
-                    DecodedSite {
-                        ops: vec![IrOp::Unlifted {
-                            disp: disp_id,
-                            opcode,
-                            pc,
-                            note,
-                        }],
-                        term: RawEdgeTerm::Fallthrough(disp_id, pc + 1),
-                        is_unlifted: true,
-                        is_nop: false,
-                    },
-                );
                 item.pred = Some(PredEdge::Fallthrough(disp_id, pc));
                 item.pc = pc + 1;
                 continue;
@@ -1462,12 +1853,23 @@ fn build_vm_proto_cfg<'b>(
                     start_col,
                     start_add,
                     len_col,
+                    len_off,
+                    seed_off,
                     seed_source,
                     col_shifts,
                     nop_col,
                     nop_val,
+                    pc_extra_advance,
                 } => {
                     if !xorshift_done.contains(&pc) {
+                        if let Err(e) = resolve_seed(*seed_source, &cols, pc, item.keys) {
+                            had_missing_key = true;
+                            stats.smc_errors.push(format!(
+                                "proto#{} disp={} pc={}: {}",
+                                proto_id, disp_id, pc, e
+                            ));
+                            break;
+                        }
                         let start_raw = cols[*start_col as usize].get(pc).copied().unwrap_or(-1);
                         let len_raw = cols[*len_col as usize].get(pc).copied().unwrap_or(-1);
                         let max_col_len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
@@ -1514,6 +1916,8 @@ fn build_vm_proto_cfg<'b>(
                                     *start_col,
                                     *start_add,
                                     *len_col,
+                                    *len_off,
+                                    *seed_off,
                                     *seed_source,
                                     col_shifts,
                                     *nop_col,
@@ -1544,6 +1948,8 @@ fn build_vm_proto_cfg<'b>(
                                     *start_col,
                                     *start_add,
                                     *len_col,
+                                    *len_off,
+                                    *seed_off,
                                     *seed_source,
                                     col_shifts,
                                     *nop_col,
@@ -1596,25 +2002,32 @@ fn build_vm_proto_cfg<'b>(
                                 }
                             }
                         } else {
-                            let orig_snap: Option<[Vec<i64>; 4]> = preview_range.and_then(|(ps, pe)| {
-                                if pe > ps {
-                                    Some(std::array::from_fn(|c| {
-                                        if pe <= cols[c].len() {
-                                            cols[c][ps..pe].to_vec()
+                            let (orig_snap, before_sc_opt): (Option<[Vec<i64>; 4]>, Option<i32>) =
+                                preview_range
+                                    .and_then(|(ps, pe)| {
+                                        if pe > ps {
+                                            let bsc = score_decrypted_slice(&cols, ps, pe, factory);
+                                            let snap = std::array::from_fn(|c| {
+                                                if pe <= cols[c].len() {
+                                                    cols[c][ps..pe].to_vec()
+                                                } else {
+                                                    Vec::new()
+                                                }
+                                            });
+                                            Some((Some(snap), Some(bsc)))
                                         } else {
-                                            Vec::new()
+                                            None
                                         }
-                                    }))
-                                } else {
-                                    None
-                                }
-                            });
+                                    })
+                                    .unwrap_or((None, None));
                             match apply_xorshift29(
                                 &mut cols,
                                 pc,
                                 *start_col,
                                 *start_add,
                                 *len_col,
+                                *len_off,
+                                *seed_off,
                                 *seed_source,
                                 col_shifts,
                                 *nop_col,
@@ -1623,47 +2036,75 @@ fn build_vm_proto_cfg<'b>(
                             ) {
                                 Ok((s, e)) => {
                                     xorshift_done.insert(pc);
-                                    sync_int_cols_to_tables(&cols, &int_col_tables, s, e);
-                                    sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
-                                    stats.smc_xorshifts += 1;
-                                    if e > s {
-                                        let sc = score_decrypted_slice(&cols, s, e, factory);
-                                        if let Some(snap) = orig_snap {
-                                            xorshift_orig.entry((s, e)).or_insert(snap);
-                                        }
-                                        xorshift_ranges.push((s, e, pc, sc));
-                                        // Clear any stale cached lazy primitives decoded prior to Xorshift
-                                        // decryption (NEVER wipe pre-populated Val::Closure / Val::Table!)
-                                        for ctbl in const_cols.iter().flatten() {
-                                            let mut tb = ctbl.borrow_mut();
-                                            let tbl_id = tb.id;
-                                            let is_lazy = tb.metatable.is_some()
-                                                && matches!(tb.raw_get_int(-1), Val::Table(_));
-                                            for target_pc in s..e {
-                                                failed_consts.remove(&(tbl_id, target_pc));
-                                                if is_lazy
-                                                    && !matches!(
-                                                        tb.raw_get_int(target_pc as i64),
-                                                        Val::Nil | Val::Closure(_) | Val::Table(_)
-                                                    )
-                                                {
-                                                    let _ = tb.raw_set(Val::Num(target_pc as f64), Val::Nil);
+                                    // Guard against anti-dump re-encryptors / self-wipers or wrong-key
+                                    // XorshiftBlockDecrypt overwriting already-decoded valid code
+                                    // (e.g. a late Junkie anti-dump wipe XORing over `actual_entry`!).
+                                    let already_valid_decoded = decoded
+                                        .iter()
+                                        .any(|(&(_, p), site)| p >= s && p < e && !site.is_unlifted);
+                                    let after_sc = if e > s {
+                                        score_decrypted_slice(&cols, s, e, factory)
+                                    } else {
+                                        0
+                                    };
+                                    if e > s
+                                        && already_valid_decoded
+                                        && before_sc_opt.map_or(false, |bsc| after_sc < bsc)
+                                    {
+                                        if let Some(ref snap) = orig_snap {
+                                            for c in 0..4 {
+                                                if e <= cols[c].len() && snap[c].len() == e - s {
+                                                    cols[c][s..e].copy_from_slice(&snap[c]);
                                                 }
                                             }
                                         }
-                                        let mut any_prev = false;
-                                        let keys_to_drop: Vec<(u32, usize)> = decoded
-                                            .keys()
-                                            .copied()
-                                            .filter(|&(_, p)| p >= s && p < e)
-                                            .collect();
-                                        for k in keys_to_drop {
-                                            decoded.remove(&k);
-                                            visit_counts.remove(&k);
-                                            any_prev = true;
-                                        }
-                                        if any_prev {
-                                            visited_states.retain(|&(_, p, _)| !(p >= s && p < e));
+                                        sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
+                                    } else {
+                                        sync_int_cols_to_tables(&cols, &int_col_tables, s, e);
+                                        sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
+                                        stats.smc_xorshifts += 1;
+                                        if e > s {
+                                            if let Some(snap) = orig_snap {
+                                                xorshift_orig.entry((s, e)).or_insert(snap);
+                                            }
+                                            xorshift_ranges.push((s, e, pc, after_sc));
+                                            // Clear any stale cached lazy primitives decoded prior to Xorshift
+                                            // decryption (NEVER wipe pre-populated Val::Closure / Val::Table!)
+                                            for ctbl in const_cols.iter().flatten() {
+                                                let mut tb = ctbl.borrow_mut();
+                                                let tbl_id = tb.id;
+                                                let is_lazy = tb.metatable.is_some()
+                                                    && matches!(tb.raw_get_int(-1), Val::Table(_));
+                                                for target_pc in s..e {
+                                                    failed_consts.remove(&(tbl_id, target_pc));
+                                                    if is_lazy
+                                                        && !matches!(
+                                                            tb.raw_get_int(target_pc as i64),
+                                                            Val::Nil | Val::Closure(_) | Val::Table(_)
+                                                        )
+                                                    {
+                                                        let _ = tb.raw_set(
+                                                            Val::Num(target_pc as f64),
+                                                            Val::Nil,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            let mut any_prev = false;
+                                            let keys_to_drop: Vec<(u32, usize)> = decoded
+                                                .keys()
+                                                .copied()
+                                                .filter(|&(_, p)| p >= s && p < e)
+                                                .collect();
+                                            for k in keys_to_drop {
+                                                decoded.remove(&k);
+                                                visit_counts.remove(&k);
+                                                any_prev = true;
+                                            }
+                                            if any_prev {
+                                                visited_states
+                                                    .retain(|&(_, p, _)| !(p >= s && p < e));
+                                            }
                                         }
                                     }
                                 }
@@ -1689,11 +2130,12 @@ fn build_vm_proto_cfg<'b>(
                         }
                     }
                     item.forward_depth += 1;
-                    item.pc = pc + 1;
+                    item.pc = ((pc as i64) + 1 + (*pc_extra_advance as i64)).max(0) as usize;
                 }
                 VmHandlerSemantics::LazyBufferXor {
                     const_id_col,
                     key_source,
+                    packed_shift8,
                     off_slot,
                     buf_slot,
                     magic_xor,
@@ -1706,6 +2148,7 @@ fn build_vm_proto_cfg<'b>(
                         chunk_tbl.as_ref(),
                         *const_id_col,
                         *key_source,
+                        *packed_shift8,
                         *off_slot,
                         *buf_slot,
                         *magic_xor,
@@ -1818,11 +2261,15 @@ fn build_vm_proto_cfg<'b>(
                                 };
                                 c2.eval_u32(r_tv)
                             };
-                            if let Some(&tgt_raw) = item.state.consts.get(&reg) {
-                                let tgt_pc = (tgt_raw + 1).max(0) as usize;
-                                item.forward_depth += 1;
-                                item.pc = tgt_pc;
-                                continue;
+                            if let Some(tgts) =
+                                resolve_jump_reg_targets(reg, &item.state, &item.keys)
+                            {
+                                if tgts.len() == 1 {
+                                    let tgt_pc = (tgts[0] + 1).max(0) as usize;
+                                    item.forward_depth += 1;
+                                    item.pc = tgt_pc;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -1935,6 +2382,7 @@ fn build_vm_proto_cfg<'b>(
                                     cur_upvals,
                                     cur_param_consts,
                                     observed_captures,
+                                    outer,
                                 );
                             }
                             let reg = {
@@ -1956,14 +2404,21 @@ fn build_vm_proto_cfg<'b>(
                                 };
                                 c2.eval_u32(r_tv)
                             };
-                            if let Some(&tgt_raw) = item.state.consts.get(&reg) {
-                                let tgt_pc = (tgt_raw + 1).max(0) as usize;
-                                let ent = indirect_targets.entry((disp_id, pc)).or_default();
-                                if !ent
-                                    .iter()
-                                    .any(|&(k, d, p)| k == tgt_raw && d == disp_id && p == tgt_pc)
-                                    && ent.len() < 128
-                                {
+                            if let Some(tgts) =
+                                resolve_jump_reg_targets(reg, &item.state, &item.keys)
+                            {
+                                for tgt_raw in tgts {
+                                    let tgt_pc = (tgt_raw + 1).max(0) as usize;
+                                    let ent = indirect_targets.entry((disp_id, pc)).or_default();
+                                    if ent.len() >= 512 {
+                                        break;
+                                    }
+                                    if ent
+                                        .iter()
+                                        .any(|&(k, d, p)| k == tgt_raw && d == disp_id && p == tgt_pc)
+                                    {
+                                        continue;
+                                    }
                                     ent.push((tgt_raw, disp_id, tgt_pc));
                                     let targets_snapshot = ent.clone();
                                     if let Some(site) = decoded.get_mut(&(disp_id, pc)) {
@@ -1981,7 +2436,7 @@ fn build_vm_proto_cfg<'b>(
                                         disp_id,
                                         pc: tgt_pc,
                                         keys: item.keys,
-                                        state: item.state,
+                                        state: item.state.clone(),
                                         pred: Some(PredEdge::Jump(disp_id, pc)),
                                         forward_depth: 0,
                                     });
@@ -2020,6 +2475,7 @@ fn build_vm_proto_cfg<'b>(
                                         let merged_keys = [
                                             hint_keys[0].or(item.keys[0]),
                                             hint_keys[1].or(item.keys[1]),
+                                            hint_keys[2].or(item.keys[2]),
                                         ];
                                         queue.push_back(WorkItem {
                                             disp_id,
@@ -2052,6 +2508,7 @@ fn build_vm_proto_cfg<'b>(
                                         cur_upvals,
                                         cur_param_consts,
                                         observed_captures,
+                                        outer,
                                     );
                                 }
                                 let new_choice = eval_const_cond(cond, &item.state, &item.keys);
@@ -2111,6 +2568,7 @@ fn build_vm_proto_cfg<'b>(
                             cur_upvals,
                             cur_param_consts,
                             observed_captures,
+                            outer,
                         );
                     }
 
@@ -2135,38 +2593,71 @@ fn build_vm_proto_cfg<'b>(
                             };
                             c2.eval_u32(r_tv)
                         };
-                        if let Some(&tgt_raw) = item.state.consts.get(&reg) {
-                            let tgt_pc = (tgt_raw + 1).max(0) as usize;
-                            let ent = indirect_targets.entry((disp_id, pc)).or_default();
-                            if !ent.iter().any(|&(k, d, p)| k == tgt_raw && d == disp_id && p == tgt_pc) {
-                                ent.push((tgt_raw, disp_id, tgt_pc));
+                        if let Some(tgts) =
+                            resolve_jump_reg_targets(reg, &item.state, &item.keys)
+                        {
+                            {
+                                let ent = indirect_targets.entry((disp_id, pc)).or_default();
+                                for tgt_raw in tgts {
+                                    let tgt_pc = (tgt_raw + 1).max(0) as usize;
+                                    if ent.len() >= 512 {
+                                        break;
+                                    }
+                                    if !ent
+                                        .iter()
+                                        .any(|&(k, d, p)| k == tgt_raw && d == disp_id && p == tgt_pc)
+                                    {
+                                        ent.push((tgt_raw, disp_id, tgt_pc));
+                                    }
+                                }
                             }
-                            let targets_snapshot = ent.clone();
-                            decoded.insert(
-                                (disp_id, pc),
-                                DecodedSite {
-                                    ops: out_ops,
-                                    term: if targets_snapshot.len() == 1 {
-                                        RawEdgeTerm::Jump(disp_id, tgt_pc)
-                                    } else {
-                                        RawEdgeTerm::IndirectJump {
+                            let targets_snapshot =
+                                indirect_targets.get(&(disp_id, pc)).cloned().unwrap_or_default();
+                            if targets_snapshot.len() == 1 {
+                                let tgt_pc = targets_snapshot[0].2;
+                                decoded.insert(
+                                    (disp_id, pc),
+                                    DecodedSite {
+                                        ops: out_ops,
+                                        term: RawEdgeTerm::Jump(disp_id, tgt_pc),
+                                        is_unlifted: false,
+                                        is_nop: false,
+                                    },
+                                );
+                                jump_targets.insert((disp_id, tgt_pc));
+                                queue.push_back(WorkItem {
+                                    disp_id,
+                                    pc: tgt_pc,
+                                    keys: item.keys,
+                                    state: item.state,
+                                    pred: Some(PredEdge::Jump(disp_id, pc)),
+                                    forward_depth: 0,
+                                });
+                            } else {
+                                for &(_, _, tgt_pc) in &targets_snapshot {
+                                    jump_targets.insert((disp_id, tgt_pc));
+                                    queue.push_back(WorkItem {
+                                        disp_id,
+                                        pc: tgt_pc,
+                                        keys: item.keys,
+                                        state: item.state.clone(),
+                                        pred: Some(PredEdge::Jump(disp_id, pc)),
+                                        forward_depth: 0,
+                                    });
+                                }
+                                decoded.insert(
+                                    (disp_id, pc),
+                                    DecodedSite {
+                                        ops: out_ops,
+                                        term: RawEdgeTerm::IndirectJump {
                                             reg,
                                             targets: targets_snapshot,
-                                        }
+                                        },
+                                        is_unlifted: false,
+                                        is_nop: false,
                                     },
-                                    is_unlifted: false,
-                                    is_nop: false,
-                                },
-                            );
-                            jump_targets.insert((disp_id, tgt_pc));
-                            queue.push_back(WorkItem {
-                                disp_id,
-                                pc: tgt_pc,
-                                keys: item.keys,
-                                state: item.state,
-                                pred: Some(PredEdge::Jump(disp_id, pc)),
-                                forward_depth: 0,
-                            });
+                                );
+                            }
                             break;
                         } else if let Some(hints) = fallback_hints
                             .and_then(|h| h.jump_regs.get(&(proto_id, disp_id, pc)))
@@ -2185,6 +2676,7 @@ fn build_vm_proto_cfg<'b>(
                                 let merged_keys = [
                                     hint_keys[0].or(item.keys[0]),
                                     hint_keys[1].or(item.keys[1]),
+                                    hint_keys[2].or(item.keys[2]),
                                 ];
                                 queue.push_back(WorkItem {
                                     disp_id,
@@ -2314,7 +2806,7 @@ fn build_vm_proto_cfg<'b>(
                             had_for_step = true;
                             jump_targets.insert(body_target);
                             jump_targets.insert(exit_target);
-                            let next_state = if let Some((written, has_tbl_write)) =
+                            let mut body_state = if let Some((written, has_tbl_write)) =
                                 for_loop_written.get(&(disp_id, pc))
                             {
                                 let mut s = item.state.clone();
@@ -2335,6 +2827,7 @@ fn build_vm_proto_cfg<'b>(
                                                 proto_summaries,
                                                 cur_upvals,
                                                 cur_param_consts,
+                                                outer,
                                             ) {
                                                 continue;
                                             }
@@ -2350,13 +2843,44 @@ fn build_vm_proto_cfg<'b>(
                                 }
                                 s
                             } else {
+                                let st = &item.state;
+                                if !st.consts.is_empty()
+                                    || !st.abs.is_empty()
+                                    || !st.cff5_fields.is_empty()
+                                    || !st.floats.is_empty()
+                                    || !st.fabs.is_empty()
+                                    || !st.strs.is_empty()
+                                    || !st.truthy.is_empty()
+                                    || !st.known_fn.is_empty()
+                                    || !st.known_builtin.is_empty()
+                                    || !st.proto_ref.is_empty()
+                                    || !st.table_store.is_empty()
+                                    || !st.table_id.is_empty()
+                                    || !st.obj_store.is_empty()
+                                    || !st.closure_open_upvals.is_empty()
+                                    || !st.table_key_dep.is_empty()
+                                    || !st.for_num_stack.is_empty()
+                                {
+                                    had_uncomputed_for = true;
+                                }
                                 RegState::default()
                             };
+                            // Propagate the numeric loop variable's value set/range (captured at
+                            // `ForNumPrep`) into the body so computed-jump targets like
+                            // `(base + band(i // D, 16383)) % M` resolve.
+                            if let Some((_, Some(la))) = item.state.for_num_stack.last() {
+                                body_state.set_abs(var_reg, la.clone());
+                            } else {
+                                body_state.invalidate(var_reg);
+                            }
+                            let mut exit_state = body_state.clone();
+                            exit_state.invalidate(var_reg);
+                            exit_state.for_num_stack.pop();
                             queue.push_back(WorkItem {
                                 disp_id: body_target.0,
                                 pc: body_target.1,
                                 keys: item.keys,
-                                state: next_state.clone(),
+                                state: body_state,
                                 pred: Some(PredEdge::ForBody(disp_id, pc)),
                                 forward_depth: 0,
                             });
@@ -2364,7 +2888,7 @@ fn build_vm_proto_cfg<'b>(
                                 disp_id: exit_target.0,
                                 pc: exit_target.1,
                                 keys: item.keys,
-                                state: next_state,
+                                state: exit_state,
                                 pred: Some(PredEdge::ForExit(disp_id, pc)),
                                 forward_depth: 0,
                             });
@@ -2404,6 +2928,7 @@ fn build_vm_proto_cfg<'b>(
                                                 proto_summaries,
                                                 cur_upvals,
                                                 cur_param_consts,
+                                                outer,
                                             ) {
                                                 continue;
                                             }
@@ -2419,6 +2944,26 @@ fn build_vm_proto_cfg<'b>(
                                 }
                                 s
                             } else {
+                                let st = &item.state;
+                                if !st.consts.is_empty()
+                                    || !st.abs.is_empty()
+                                    || !st.cff5_fields.is_empty()
+                                    || !st.floats.is_empty()
+                                    || !st.fabs.is_empty()
+                                    || !st.strs.is_empty()
+                                    || !st.truthy.is_empty()
+                                    || !st.known_fn.is_empty()
+                                    || !st.known_builtin.is_empty()
+                                    || !st.proto_ref.is_empty()
+                                    || !st.table_store.is_empty()
+                                    || !st.table_id.is_empty()
+                                    || !st.obj_store.is_empty()
+                                    || !st.closure_open_upvals.is_empty()
+                                    || !st.table_key_dep.is_empty()
+                                    || !st.for_num_stack.is_empty()
+                                {
+                                    had_uncomputed_for = true;
+                                }
                                 RegState::default()
                             };
                             queue.push_back(WorkItem {
@@ -2492,13 +3037,19 @@ fn build_vm_proto_cfg<'b>(
             }
         }
         }
-
         let had_unlifted = decoded
             .values()
             .any(|s| s.ops.iter().any(|op| matches!(op, IrOp::Unlifted { .. })));
+        let had_unresolved_jump = decoded.values().any(|s| {
+            matches!(&s.term, RawEdgeTerm::IndirectJump { targets, .. } if targets.is_empty())
+        });
         if local_pass + 1 < 5
             && had_for_step
-            && (had_missing_key || observed_captures.had_unknown_setkey || had_unlifted)
+            && (had_uncomputed_for
+                || had_missing_key
+                || observed_captures.had_unknown_setkey
+                || had_unlifted
+                || had_unresolved_jump)
         {
             let next_written = compute_for_loop_written(&decoded);
             if !next_written.is_empty() && next_written != for_loop_written {
@@ -2709,8 +3260,8 @@ struct InstCtx<'a, 'b> {
     session: &'a mut Stage2Session,
     vm: Option<&'a mut BootstrapVm<'b>>,
     proto_l2_args: &'a mut HashMap<ProtoId, Vec<Val>>,
-    failed_consts: &'a mut HashSet<(u64, usize)>,
-    const_pool_cache: &'a mut HashMap<(u64, i64, Option<TableKeyVal>), Val>,
+    failed_consts: &'a mut HashMap<(u64, usize), bool>,
+    const_pool_cache: &'a mut HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>>,
     stats: &'a mut CfgBuildStats,
     discovered_protos: &'a mut Vec<ProtoId>,
     next_temp_reg: &'a mut u32,
@@ -2735,65 +3286,94 @@ impl<'a, 'b> InstCtx<'a, 'b> {
             return Val::Nil;
         };
         let tbl_clone = tbl.clone();
-        let (tbl_id, existing, pool_key) = {
+        let (tbl_id, existing, pool_key, missing_id_slot) = {
             let tb = tbl_clone.borrow();
             let ex = tb.raw_get_int(idx as i64);
+            let mut missing_slot = false;
             let pk = if matches!(ex, Val::Nil) && self.chunk_id != 0 {
-                if let Val::Table(id_tbl) = tb.raw_get_int(-1) {
-                    id_tbl.borrow().raw_get_int(idx as i64).as_i64().map(|cid| {
-                        let tag = tb.raw_get_int(-2).to_table_key();
-                        (self.chunk_id, cid, tag)
-                    })
+                // Luraph stores the `pc -> const_id` map in either `tbl[-1]` or `tbl[-2]`
+                // and the per-column tag in the other negative slot.
+                let (id_tbl_opt, tag_val) = match (tb.raw_get_int(-1), tb.raw_get_int(-2)) {
+                    (Val::Table(t), other) => (Some(t), other),
+                    (other, Val::Table(t)) => (Some(t), other),
+                    _ => (None, Val::Nil),
+                };
+                if let Some(id_tbl) = id_tbl_opt {
+                    let raw_cid = id_tbl.borrow().raw_get_int(idx as i64);
+                    if matches!(raw_cid, Val::Nil) {
+                        missing_slot = true;
+                        None
+                    } else {
+                        raw_cid
+                            .as_i64()
+                            .map(|cid| (self.chunk_id, cid, tag_val.to_table_key()))
+                    }
                 } else {
                     None
                 }
             } else {
                 None
             };
-            (tb.id, ex, pk)
+            (tb.id, ex, pk, missing_slot)
         };
         if !matches!(existing, Val::Nil) {
             self.stats.const_ok += 1;
             return existing;
         }
+        // Note: a nil `pc -> const_id` entry is NOT a reason to bail out. For protos unpacked from
+        // Chunk #2, `tbl[-1]` is an empty shared runtime cache table (not a const-id map), and
+        // constants are populated through the VM `__index` decoder via `decode_const_hosted`.
+        let _ = missing_id_slot;
         if let Some(ref pk) = pool_key {
-            if let Some(cached) = self.const_pool_cache.get(pk) {
-                self.stats.const_ok += 1;
-                return cached.clone();
+            if let Some(cached_opt) = self.const_pool_cache.get(pk) {
+                match cached_opt {
+                    Some(v) => {
+                        self.stats.const_ok += 1;
+                        return v.clone();
+                    }
+                    None => {
+                        self.stats.const_timeout += 1;
+                        return Val::Nil;
+                    }
+                }
             }
         }
-        if self.failed_consts.contains(&(tbl_id, idx))
+        if self.failed_consts.contains_key(&(tbl_id, idx))
             || self.stats.const_eval_steps >= MAX_CONST_EVAL_STEPS_PER_MODULE
         {
             return Val::Nil;
         }
-        // Cap per-constant decode steps so a corrupt/undecrypted offset cannot stall!
+        // Cap per-constant decode steps so a corrupt/huge payload cannot stall!
         let before = self.session.evaluator.steps;
         let saved_max = self.session.evaluator.max_steps;
-        self.session.evaluator.max_steps = before.saturating_add(40_000_000);
+        self.session.evaluator.max_steps = before.saturating_add(MAX_SINGLE_CONST_EVAL_STEPS);
         let res = if let Some(ref mut vm) = self.vm {
             vm.decode_const_hosted(&mut self.session.evaluator, &tbl_clone, idx)
         } else {
             self.session.decode_const_at(&tbl_clone, idx)
         };
         self.session.evaluator.max_steps = saved_max;
-        self.stats.const_eval_steps += self.session.evaluator.steps - before;
+        let dt_ev = self.session.evaluator.steps - before;
+        self.stats.const_eval_steps += dt_ev;
         match res {
             Ok(v) => {
                 self.stats.const_ok += 1;
                 if let Some(pk) = pool_key {
-                    self.const_pool_cache.insert(pk, v.clone());
+                    self.const_pool_cache.insert(pk, Some(v.clone()));
                 }
                 v
             }
             Err(crate::deser::EvalError::StepLimitExceeded) => {
                 self.stats.const_timeout += 1;
-                self.failed_consts.insert((tbl_id, idx));
+                self.failed_consts.insert((tbl_id, idx), true);
+                if let Some(pk) = pool_key {
+                    self.const_pool_cache.insert(pk, None);
+                }
                 Val::Nil
             }
             Err(_) => {
                 self.stats.const_err += 1;
-                self.failed_consts.insert((tbl_id, idx));
+                self.failed_consts.insert((tbl_id, idx), false);
                 Val::Nil
             }
         }
@@ -3551,7 +4131,69 @@ fn parse_upval_specs(desc: &Val, kinds: UpvalKindMap) -> Vec<UpvalCaptureSpec> {
 // Lightweight per-block constant propagation for KeyReg & JumpReg resolution
 // ============================================================================
 
-fn resolve_i64(val: &IrVal, regs: &HashMap<u32, i64>, keys: &[Option<u32>; 2]) -> Option<i64> {
+fn resolve_jump_reg_targets(
+    reg: u32,
+    state: &RegState,
+    keys: &[Option<u32>; 3],
+) -> Option<Vec<i64>> {
+    if let Some(&c) = state.consts.get(&reg) {
+        return Some(vec![c]);
+    }
+    if let Some(ab) = state.abs.get(&reg) {
+        return ab.samples(MAX_TARGET_ENUM);
+    }
+    let _ = keys;
+    None
+}
+
+/// Compute the exact value set (or conservative range for huge loops) of a numeric `for`
+/// loop variable from the `start`, `limit` and `step` values captured at `ForNumPrep`.
+fn for_num_values_abs(start: &IntAbs, limit: &IntAbs, step: &IntAbs) -> Option<IntAbs> {
+    let s0 = start.singleton()?;
+    let l0 = limit.singleton()?;
+    let st0 = step.singleton()?;
+    if st0 == 0 {
+        return if s0 >= l0 {
+            IntAbs::from_bounds(s0, s0)
+        } else {
+            None
+        };
+    }
+    if st0 > 0 {
+        if s0 > l0 {
+            return None;
+        }
+        let count = (l0 as i128 - s0 as i128) / st0 as i128 + 1;
+        let last = (s0 as i128 + (count - 1) * st0 as i128) as i64;
+        if count <= MAX_ABS_SET as i128 {
+            let mut vals = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                vals.push((s0 as i128 + k * st0 as i128) as i64);
+            }
+            IntAbs::from_vec(vals)
+        } else {
+            IntAbs::from_bounds(s0, last)
+        }
+    } else {
+        if s0 < l0 {
+            return None;
+        }
+        let nstep = -(st0 as i128);
+        let count = (s0 as i128 - l0 as i128) / nstep + 1;
+        let last = (s0 as i128 - (count - 1) * nstep) as i64;
+        if count <= MAX_ABS_SET as i128 {
+            let mut vals = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                vals.push((s0 as i128 - k * nstep) as i64);
+            }
+            IntAbs::from_vec(vals)
+        } else {
+            IntAbs::from_bounds(last, s0)
+        }
+    }
+}
+
+fn resolve_i64(val: &IrVal, regs: &HashMap<u32, i64>, keys: &[Option<u32>; 3]) -> Option<i64> {
     match val {
         IrVal::Const(c) => c.as_i64(),
         IrVal::Reg(r) => regs.get(r).copied(),
@@ -3614,7 +4256,631 @@ fn eval_binop_i64(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
     })
 }
 
-fn eval_val_truthy(val: &IrVal, state: &RegState, keys: &[Option<u32>; 2]) -> Option<bool> {
+fn resolve_abs(
+    val: &IrVal,
+    state: &RegState,
+    keys: &[Option<u32>; 3],
+) -> Option<IntAbs> {
+    match val {
+        IrVal::Const(ConstVal::Num(n)) if n.is_finite() && n.fract() == 0.0 => {
+            if *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                Some(IntAbs::Set(vec![*n as i64]))
+            } else {
+                None
+            }
+        }
+        IrVal::Reg(r) => state.reg_abs(*r),
+        IrVal::KeyReg(k) => keys[*k as usize].map(|v| IntAbs::Set(vec![v as i64])),
+        _ => None,
+    }
+}
+
+fn resolve_f64_range(
+    val: &IrVal,
+    state: &RegState,
+    keys: &[Option<u32>; 3],
+) -> Option<(f64, f64)> {
+    match val {
+        IrVal::Const(ConstVal::Num(n)) if n.is_finite() => Some((*n, *n)),
+        IrVal::Reg(r) => {
+            if let Some(&f) = state.floats.get(r) {
+                Some((f, f))
+            } else if let Some(&(a, b)) = state.fabs.get(r) {
+                Some((a, b))
+            } else if let Some(ab) = state.reg_abs(*r) {
+                Some((ab.lo() as f64, ab.hi() as f64))
+            } else {
+                None
+            }
+        }
+        IrVal::KeyReg(k) => keys[*k as usize].map(|v| {
+            let f = v as f64;
+            (f, f)
+        }),
+        _ => None,
+    }
+}
+
+/// Conservative bounds of `floor(a / b)` for real intervals `a ∈ [al, ah]`, `b ∈ [bl, bh]`.
+fn floor_div_interval(al: f64, ah: f64, bl: f64, bh: f64) -> Option<(f64, f64)> {
+    let (ql, qh) = if bl > 0.0 {
+        (al / bh, ah / bl)
+    } else if bh < 0.0 {
+        (ah / bh, al / bl)
+    } else {
+        return None;
+    };
+    if !ql.is_finite() || !qh.is_finite() {
+        return None;
+    }
+    // Widen exact-integer quotients by one to stay robust against rounding at the boundary.
+    let mut lo = ql.floor();
+    if ql == lo {
+        lo -= 1.0;
+    }
+    let mut hi = qh.floor();
+    if qh == hi {
+        hi += 1.0;
+    }
+    Some((lo, hi))
+}
+
+fn abs_binop(op: IrBinOp, a: &IntAbs, b: &IntAbs) -> Option<IntAbs> {
+    // Exact finite-set evaluation when the Cartesian product stays tiny.
+    if let (Some(sa), Some(sb)) = (a.samples(64), b.samples(64)) {
+        if sa.len().saturating_mul(sb.len()) <= 512 {
+            let mut out = Vec::with_capacity(sa.len().saturating_mul(sb.len()));
+            for &x in &sa {
+                for &y in &sb {
+                    out.push(eval_binop_i64(op, x, y)?);
+                }
+            }
+            return IntAbs::from_vec(out);
+        }
+    }
+    let (alo, ahi, blo, bhi) = (a.lo(), a.hi(), b.lo(), b.hi());
+    match op {
+        IrBinOp::Add => {
+            let lo = alo as i128 + blo as i128;
+            let hi = ahi as i128 + bhi as i128;
+            if lo < i64::MIN as i128 || hi > i64::MAX as i128 {
+                return None;
+            }
+            IntAbs::from_bounds(lo as i64, hi as i64)
+        }
+        IrBinOp::Sub => {
+            let lo = alo as i128 - bhi as i128;
+            let hi = ahi as i128 - blo as i128;
+            if lo < i64::MIN as i128 || hi > i64::MAX as i128 {
+                return None;
+            }
+            IntAbs::from_bounds(lo as i64, hi as i64)
+        }
+        IrBinOp::Mul => {
+            let ps = [
+                alo as i128 * blo as i128,
+                alo as i128 * bhi as i128,
+                ahi as i128 * blo as i128,
+                ahi as i128 * bhi as i128,
+            ];
+            let lo = ps.iter().min().copied().unwrap_or(0);
+            let hi = ps.iter().max().copied().unwrap_or(0);
+            if lo < i64::MIN as i128 || hi > i64::MAX as i128 {
+                return None;
+            }
+            IntAbs::from_bounds(lo as i64, hi as i64)
+        }
+        IrBinOp::FloorDiv => {
+            if blo == bhi && blo != 0 {
+                let f = |x: i64| -> i64 {
+                    if blo > 0 {
+                        x.div_euclid(blo)
+                    } else {
+                        ((x as f64) / (blo as f64)).floor() as i64
+                    }
+                };
+                let (x1, x2) = (f(alo), f(ahi));
+                let (lo, hi) = if blo > 0 { (x1, x2) } else { (x2, x1) };
+                IntAbs::from_bounds(lo, hi)
+            } else if alo >= 0 && blo > 0 {
+                let f = |x: i64, d: i64| x.div_euclid(d);
+                IntAbs::from_bounds(f(alo, bhi), f(ahi, blo))
+            } else {
+                None
+            }
+        }
+        IrBinOp::Mod => {
+            if blo == bhi && blo != 0 {
+                if blo == 1 || blo == -1 {
+                    return IntAbs::from_bounds(0, 0);
+                }
+                if blo > 0 {
+                    if alo >= 0 && ahi < blo {
+                        return IntAbs::from_bounds(alo, ahi);
+                    }
+                    let hi = if alo >= 0 && ahi < blo * 2 {
+                        (blo - 1).min(ahi)
+                    } else {
+                        blo - 1
+                    };
+                    return IntAbs::from_bounds(0, hi);
+                }
+                IntAbs::from_bounds(blo + 1, 0)
+            } else {
+                None
+            }
+        }
+        IrBinOp::BitAnd => {
+            if blo == bhi && blo >= 0 && alo >= 0 {
+                let mask = blo as u32;
+                if mask == 0 {
+                    return IntAbs::from_bounds(0, 0);
+                }
+                if mask & mask.wrapping_add(1) == 0 && ahi <= mask as i64 {
+                    return IntAbs::from_bounds(alo, ahi);
+                }
+                if ahi <= u32::MAX as i64 && mask != 0 {
+                    let hi = ahi.min(mask as i64);
+                    return IntAbs::from_bounds(0, hi);
+                }
+            }
+            if alo == blo && alo >= 0 && bhi >= 0 {
+                let mask = alo as u32;
+                if mask == 0 {
+                    return IntAbs::from_bounds(0, 0);
+                }
+                if mask & mask.wrapping_add(1) == 0 && bhi <= mask as i64 {
+                    return IntAbs::from_bounds(blo, bhi);
+                }
+                if bhi <= u32::MAX as i64 {
+                    return IntAbs::from_bounds(0, bhi.min(mask as i64));
+                }
+            }
+            None
+        }
+        IrBinOp::BitOr | IrBinOp::BitXor => {
+            if alo >= 0 && blo >= 0 && ahi <= u32::MAX as i64 && bhi <= u32::MAX as i64 {
+                let max_bits = (ahi as u64 | bhi as u64).leading_zeros();
+                let bits = 64 - max_bits.max(1);
+                if bits <= 32 {
+                    let hi = ((1u64 << bits) - 1) as i64;
+                    return IntAbs::from_bounds(0, hi);
+                }
+            }
+            None
+        }
+        IrBinOp::BitRshift | IrBinOp::BitArshift => {
+            if blo == bhi && (0..32).contains(&blo) && alo >= 0 {
+                return IntAbs::from_bounds(alo >> (blo as u32), ahi >> (blo as u32));
+            }
+            None
+        }
+        IrBinOp::BitLshift => {
+            if blo == bhi && (0..32).contains(&blo) && alo >= 0 {
+                let s = blo as u32;
+                let lo = (alo as u64).checked_shl(s)?;
+                let hi = (ahi as u64).checked_shl(s)?;
+                if hi <= u32::MAX as u64 && lo <= hi {
+                    return IntAbs::from_bounds(lo as i64, hi as i64);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn abs_unop(op: IrUnOp, a: &IntAbs) -> Option<IntAbs> {
+    if let Some(vals) = a.samples(64) {
+        let mut out = Vec::with_capacity(vals.len());
+        for x in vals {
+            let r = match op {
+                IrUnOp::Neg => x.checked_neg()?,
+                IrUnOp::BitNot => (!(x as u32)) as i64,
+                IrUnOp::ToU32 => (x as u32) as i64,
+                _ => return None,
+            };
+            out.push(r);
+        }
+        return IntAbs::from_vec(out);
+    }
+    let (lo, hi) = (a.lo(), a.hi());
+    match op {
+        IrUnOp::Neg => {
+            if lo == i64::MIN {
+                None
+            } else {
+                IntAbs::from_bounds(-hi, -lo)
+            }
+        }
+        IrUnOp::BitNot => {
+            if lo >= 0 && hi <= u32::MAX as i64 {
+                IntAbs::from_bounds(
+                    (!(hi as u32)) as i64,
+                    (!(lo as u32)) as i64,
+                )
+            } else {
+                None
+            }
+        }
+        IrUnOp::ToU32 => {
+            if lo >= 0 && hi <= u32::MAX as i64 {
+                IntAbs::from_bounds(lo, hi)
+            } else if lo >= i32::MIN as i64 && hi < 0 {
+                IntAbs::from_bounds(lo + (1i64 << 32), hi + (1i64 << 32))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_builtin_i64_values(builtin: BuiltinId, vals: &[i64]) -> Option<i64> {
+    let v = |i: usize| vals.get(i).copied();
+    match builtin {
+        BuiltinId::Bit32Band => {
+            if vals.is_empty() {
+                return None;
+            }
+            let mut acc = u32::MAX;
+            for &x in vals {
+                acc &= x as u32;
+            }
+            Some(acc as i64)
+        }
+        BuiltinId::Bit32Bor => {
+            if vals.is_empty() {
+                return None;
+            }
+            let mut acc = 0u32;
+            for &x in vals {
+                acc |= x as u32;
+            }
+            Some(acc as i64)
+        }
+        BuiltinId::Bit32Bxor => {
+            if vals.is_empty() {
+                return None;
+            }
+            let mut acc = 0u32;
+            for &x in vals {
+                acc ^= x as u32;
+            }
+            Some(acc as i64)
+        }
+        BuiltinId::Bit32Bnot => Some((!(v(0)? as u32)) as i64),
+        BuiltinId::Bit32Lshift => {
+            let a = v(0)? as u32;
+            let b = v(1)?;
+            if b >= 32 || b <= -32 {
+                Some(0)
+            } else if b < 0 {
+                Some((a >> ((-b) as u32)) as i64)
+            } else {
+                Some((a.wrapping_shl(b as u32)) as i64)
+            }
+        }
+        BuiltinId::Bit32Rshift => {
+            let a = v(0)? as u32;
+            let b = v(1)?;
+            if b >= 32 || b <= -32 {
+                Some(0)
+            } else if b < 0 {
+                Some(a.wrapping_shl((-b) as u32) as i64)
+            } else {
+                Some((a >> (b as u32)) as i64)
+            }
+        }
+        BuiltinId::Bit32Arshift => {
+            let a = v(0)? as i32;
+            let b = v(1)?;
+            if b < 0 {
+                return None;
+            }
+            if b >= 32 {
+                Some(if a < 0 { -1 } else { 0 })
+            } else {
+                Some((a >> (b as u32)) as i64)
+            }
+        }
+        BuiltinId::Bit32Lrotate => {
+            let a = v(0)? as u32;
+            let b = v(1)?;
+            Some(a.rotate_left(b.rem_euclid(32) as u32) as i64)
+        }
+        BuiltinId::Bit32Rrotate => {
+            let a = v(0)? as u32;
+            let b = v(1)?;
+            Some(a.rotate_right(b.rem_euclid(32) as u32) as i64)
+        }
+        BuiltinId::Bit32Countlz => Some((v(0)? as u32).leading_zeros() as i64),
+        BuiltinId::Bit32Countrz => Some((v(0)? as u32).trailing_zeros() as i64),
+        BuiltinId::Bit32Byteswap => Some((v(0)? as u32).swap_bytes() as i64),
+        BuiltinId::Bit32Extract => {
+            let n = v(0)? as u32;
+            let f = v(1)?;
+            let w = v(2).unwrap_or(1);
+            if f < 0 || w <= 0 || f + w > 32 {
+                return None;
+            }
+            let mask = if w >= 32 { u32::MAX } else { (1u32 << (w as u32)) - 1 };
+            Some(((n >> (f as u32)) & mask) as i64)
+        }
+        BuiltinId::MathFloor | BuiltinId::MathCeil => v(0),
+        BuiltinId::MathAbs => v(0)?.checked_abs(),
+        BuiltinId::MathMin => {
+            if vals.is_empty() {
+                return None;
+            }
+            Some(*vals.iter().min().unwrap())
+        }
+        BuiltinId::MathMax => {
+            if vals.is_empty() {
+                return None;
+            }
+            Some(*vals.iter().max().unwrap())
+        }
+        BuiltinId::MathSign => Some(v(0)?.signum()),
+        _ => None,
+    }
+}
+
+fn collect_call_arg_i64s(
+    args: &CallArgs,
+    state: &RegState,
+    keys: &[Option<u32>; 3],
+    max: usize,
+) -> Option<Vec<i64>> {
+    match args {
+        CallArgs::Fixed(vs) => {
+            if vs.len() > max {
+                return None;
+            }
+            let mut out = Vec::with_capacity(vs.len());
+            for v in vs {
+                out.push(resolve_i64(v, &state.consts, keys)?);
+            }
+            Some(out)
+        }
+        CallArgs::Range { base, count } => {
+            let c = (*count).min(max as u32);
+            let mut out = Vec::with_capacity(c as usize);
+            for i in 0..c {
+                out.push(*state.consts.get(&base.saturating_add(i))?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn builtin_abs(
+    builtin: BuiltinId,
+    args: &[IrVal],
+    state: &RegState,
+    keys: &[Option<u32>; 3],
+) -> Option<IntAbs> {
+    let a = |i: usize| args.get(i).and_then(|v| resolve_abs(v, state, keys));
+    let bit = |op: IrBinOp| -> Option<IntAbs> { abs_binop(op, &a(0)?, &a(1)?) };
+    match builtin {
+        BuiltinId::Bit32Band => bit(IrBinOp::BitAnd),
+        BuiltinId::Bit32Bxor => bit(IrBinOp::BitXor),
+        BuiltinId::Bit32Bor => bit(IrBinOp::BitOr),
+        BuiltinId::Bit32Bnot => abs_unop(IrUnOp::BitNot, &a(0)?),
+        BuiltinId::Bit32Lshift => bit(IrBinOp::BitLshift),
+        BuiltinId::Bit32Rshift => bit(IrBinOp::BitRshift),
+        BuiltinId::Bit32Arshift => bit(IrBinOp::BitArshift),
+        BuiltinId::Bit32Lrotate => bit(IrBinOp::BitLrotate),
+        BuiltinId::Bit32Rrotate => bit(IrBinOp::BitRrotate),
+        BuiltinId::MathAbs => match a(0) {
+            Some(x) => {
+                let m = x.lo().unsigned_abs().max(x.hi().unsigned_abs());
+                if m > i64::MAX as u64 {
+                    None
+                } else {
+                    IntAbs::from_bounds(0, m as i64)
+                }
+            }
+            None => Some(IntAbs::Range(0, 9_007_199_254_740_992)),
+        },
+        BuiltinId::MathFloor | BuiltinId::MathCeil => a(0),
+        BuiltinId::BufferReadu8 | BuiltinId::StringByte => IntAbs::from_bounds(0, 255),
+        BuiltinId::BufferReadi8 => IntAbs::from_bounds(-128, 127),
+        BuiltinId::BufferReadu16 => IntAbs::from_bounds(0, 65535),
+        BuiltinId::BufferReadi16 => IntAbs::from_bounds(-32768, 32767),
+        BuiltinId::BufferReadu32 => IntAbs::from_bounds(0, u32::MAX as i64),
+        BuiltinId::BufferReadi32 => IntAbs::from_bounds(i32::MIN as i64, i32::MAX as i64),
+        BuiltinId::MathMin => {
+            if args.is_empty() {
+                return None;
+            }
+            let mut lo = i64::MAX;
+            let mut hi = i64::MAX;
+            for i in 0..args.len() {
+                let x = a(i)?;
+                lo = lo.min(x.lo());
+                hi = hi.min(x.hi());
+            }
+            IntAbs::from_bounds(lo, hi)
+        }
+        BuiltinId::MathMax => {
+            if args.is_empty() {
+                return None;
+            }
+            let mut lo = i64::MIN;
+            let mut hi = i64::MIN;
+            for i in 0..args.len() {
+                let x = a(i)?;
+                lo = lo.max(x.lo());
+                hi = hi.max(x.hi());
+            }
+            IntAbs::from_bounds(lo, hi)
+        }
+        _ => None,
+    }
+}
+
+fn known_fn_abs_call(
+    kf: KnownFn,
+    args: &CallArgs,
+    state: &RegState,
+    keys: &[Option<u32>; 3],
+) -> Option<IntAbs> {
+    let a = |i: usize| {
+        resolve_call_arg_val(args, i).and_then(|v| resolve_abs(&v, state, keys))
+    };
+    let bit = |op: IrBinOp| -> Option<IntAbs> { abs_binop(op, &a(0)?, &a(1)?) };
+    match kf {
+        KnownFn::MathFloor | KnownFn::MathCeil => a(0),
+        KnownFn::MathAbs => match a(0) {
+            Some(x) => {
+                let m = x.lo().unsigned_abs().max(x.hi().unsigned_abs());
+                if m > i64::MAX as u64 {
+                    None
+                } else {
+                    IntAbs::from_bounds(0, m as i64)
+                }
+            }
+            None => Some(IntAbs::Range(0, 9_007_199_254_740_992)),
+        },
+        KnownFn::MathRandom => match (a(0), a(1)) {
+            (Some(x), Some(y)) => {
+                let lo = x.lo();
+                let hi = y.hi();
+                if lo <= hi {
+                    IntAbs::from_bounds(lo, hi)
+                } else {
+                    None
+                }
+            }
+            (Some(x), None) => {
+                if x.hi() >= 1 {
+                    IntAbs::from_bounds(1, x.hi())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        KnownFn::MathMin => {
+            if let CallArgs::Fixed(vs) = args {
+                if vs.is_empty() {
+                    return None;
+                }
+                let mut lo = i64::MAX;
+                let mut hi = i64::MAX;
+                for v in vs {
+                    let x = resolve_abs(v, state, keys)?;
+                    lo = lo.min(x.lo());
+                    hi = hi.min(x.hi());
+                }
+                IntAbs::from_bounds(lo, hi)
+            } else {
+                None
+            }
+        }
+        KnownFn::MathMax => {
+            if let CallArgs::Fixed(vs) = args {
+                if vs.is_empty() {
+                    return None;
+                }
+                let mut lo = i64::MIN;
+                let mut hi = i64::MIN;
+                for v in vs {
+                    let x = resolve_abs(v, state, keys)?;
+                    lo = lo.max(x.lo());
+                    hi = hi.max(x.hi());
+                }
+                IntAbs::from_bounds(lo, hi)
+            } else {
+                None
+            }
+        }
+        KnownFn::Bit32Band => bit(IrBinOp::BitAnd),
+        KnownFn::Bit32Bxor => bit(IrBinOp::BitXor),
+        KnownFn::Bit32Bor => bit(IrBinOp::BitOr),
+        KnownFn::Bit32Bnot => abs_unop(IrUnOp::BitNot, &a(0)?),
+        KnownFn::Bit32Lshift => bit(IrBinOp::BitLshift),
+        KnownFn::Bit32Rshift => bit(IrBinOp::BitRshift),
+        KnownFn::Bit32Arshift => bit(IrBinOp::BitArshift),
+        KnownFn::Bit32Lrotate => bit(IrBinOp::BitLrotate),
+        KnownFn::Bit32Rrotate => bit(IrBinOp::BitRrotate),
+        KnownFn::BufferReadu8 => IntAbs::from_bounds(0, 255),
+        KnownFn::BufferReadi8 => IntAbs::from_bounds(-128, 127),
+        KnownFn::BufferReadu16 => IntAbs::from_bounds(0, 65535),
+        KnownFn::BufferReadi16 => IntAbs::from_bounds(-32768, 32767),
+        KnownFn::BufferReadu32 => IntAbs::from_bounds(0, u32::MAX as i64),
+        KnownFn::BufferReadi32 => IntAbs::from_bounds(i32::MIN as i64, i32::MAX as i64),
+        KnownFn::StringByte => IntAbs::from_bounds(0, 255),
+        KnownFn::StringLen => {
+            if let Some(bs) =
+                resolve_call_arg_val(args, 0).and_then(|v| resolve_bytes(&v, state))
+            {
+                IntAbs::from_bounds(bs.len() as i64, bs.len() as i64)
+            } else {
+                IntAbs::from_bounds(0, 0x7fff_ffff)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_abs_cmp(op: IrBinOp, a: &IntAbs, b: &IntAbs) -> Option<bool> {
+    let (alo, ahi, blo, bhi) = (a.lo(), a.hi(), b.lo(), b.hi());
+    match op {
+        IrBinOp::Lt => {
+            if ahi < blo {
+                Some(true)
+            } else if alo >= bhi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IrBinOp::Le => {
+            if ahi <= blo {
+                Some(true)
+            } else if alo > bhi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IrBinOp::Gt => {
+            if alo > bhi {
+                Some(true)
+            } else if ahi <= blo {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IrBinOp::Ge => {
+            if alo >= bhi {
+                Some(true)
+            } else if ahi < blo {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IrBinOp::Eq | IrBinOp::Ne => {
+            let disjoint = ahi < blo || bhi < alo;
+            let eq = if disjoint {
+                false
+            } else if let (Some(x), Some(y)) = (a.singleton(), b.singleton()) {
+                x == y
+            } else {
+                return None;
+            };
+            Some(if op == IrBinOp::Eq { eq } else { !eq })
+        }
+        _ => None,
+    }
+}
+
+fn eval_val_truthy(val: &IrVal, state: &RegState, keys: &[Option<u32>; 3]) -> Option<bool> {
     match val {
         IrVal::Const(ConstVal::Nil) | IrVal::Const(ConstVal::Bool(false)) => Some(false),
         IrVal::Const(ConstVal::Bool(true))
@@ -3630,7 +4896,7 @@ fn eval_val_truthy(val: &IrVal, state: &RegState, keys: &[Option<u32>; 2]) -> Op
     }
 }
 
-fn resolve_f64(val: &IrVal, state: &RegState, keys: &[Option<u32>; 2]) -> Option<f64> {
+fn resolve_f64(val: &IrVal, state: &RegState, keys: &[Option<u32>; 3]) -> Option<f64> {
     match val {
         IrVal::Const(ConstVal::Num(n)) if n.is_finite() => Some(*n),
         IrVal::Reg(r) => state
@@ -4491,11 +5757,12 @@ fn is_for_loop_inductive_const(
     written: &HashSet<u32>,
     has_tbl_write: bool,
     entry_state: &RegState,
-    entry_keys: &[Option<u32>; 2],
+    entry_keys: &[Option<u32>; 3],
     prev_decoded: &HashMap<(u32, usize), DecodedSite>,
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
     cur_param_consts: Option<&HashMap<usize, i64>>,
+    outer: &OuterConsts,
 ) -> bool {
     if prev_decoded.is_empty() || body_target == exit_target || body_target == hdr {
         return false;
@@ -4514,8 +5781,8 @@ fn is_for_loop_inductive_const(
     }
     seed.set_const(target_reg, expected_const);
 
-    let mut visited: HashSet<((u32, usize), Option<i64>, [Option<u32>; 2])> = HashSet::new();
-    let mut work: VecDeque<((u32, usize), RegState, [Option<u32>; 2])> = VecDeque::new();
+    let mut visited: HashSet<((u32, usize), Option<i64>, [Option<u32>; 3])> = HashSet::new();
+    let mut work: VecDeque<((u32, usize), RegState, [Option<u32>; 3])> = VecDeque::new();
     work.push_back((body_target, seed, *entry_keys));
     visited.insert((body_target, Some(expected_const), *entry_keys));
 
@@ -4553,6 +5820,7 @@ fn is_for_loop_inductive_const(
                 cur_upvals,
                 cur_param_consts,
                 &mut dummy_obs,
+                outer,
             );
         }
         match &site.term {
@@ -4616,11 +5884,12 @@ fn is_for_loop_inductive_const(
 fn step_const_prop(
     op: &IrOp,
     state: &mut RegState,
-    keys: &mut [Option<u32>; 2],
+    keys: &mut [Option<u32>; 3],
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
     cur_param_consts: Option<&HashMap<usize, i64>>,
     observed_captures: &mut CaptureObs,
+    outer: &OuterConsts,
 ) {
     apply_op_to_state_inner(
         op,
@@ -4630,6 +5899,7 @@ fn step_const_prop(
         cur_upvals,
         cur_param_consts,
         observed_captures,
+        outer,
     );
     let new_closure_self = match op {
         IrOp::NewClosure { proto_id, .. } => Some(*proto_id),
@@ -4659,14 +5929,19 @@ fn step_const_prop(
 fn apply_op_to_state_inner(
     op: &IrOp,
     state: &mut RegState,
-    keys: &mut [Option<u32>; 2],
+    keys: &mut [Option<u32>; 3],
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
     cur_param_consts: Option<&HashMap<usize, i64>>,
     observed_captures: &mut CaptureObs,
+    outer: &OuterConsts,
 ) {
     match op {
         IrOp::Move { dst, src } => {
+            if let IrVal::RuntimeField(name) = src {
+                apply_outer_field(state, *dst, name, outer);
+                return;
+            }
             if let Some(v) = resolve_i64(src, &state.consts, keys) {
                 state.set_const(*dst, v);
             } else if let Some(f) = resolve_f64(src, state, keys) {
@@ -4699,6 +5974,10 @@ fn apply_op_to_state_inner(
                     let nn = state.non_nan.contains(s);
                     let eqc = state.cmp_eq_const.get(s).cloned();
                     let cou = state.closure_open_upvals.get(s).cloned();
+                    let ab = state.abs.get(s).cloned();
+                    let fab = state.fabs.get(s).copied();
+                    let c5 = state.cff5_reg_src.get(s).copied();
+                    let tkd = state.table_key_dep.get(s).copied();
                     state.invalidate(*dst);
                     if let Some(t) = tid {
                         state.table_id.insert(*dst, t);
@@ -4726,6 +6005,18 @@ fn apply_op_to_state_inner(
                     }
                     if let Some(u) = cou {
                         state.closure_open_upvals.insert(*dst, u);
+                    }
+                    if let Some(a) = ab {
+                        state.abs.insert(*dst, a);
+                    }
+                    if let Some(f) = fab {
+                        state.fabs.insert(*dst, f);
+                    }
+                    if let Some(c5) = c5 {
+                        state.cff5_reg_src.insert(*dst, c5);
+                    }
+                    if let Some(tkd) = tkd {
+                        state.table_key_dep.insert(*dst, tkd);
                     }
                     state.alias.insert(*dst, *s);
                 }
@@ -4773,7 +6064,19 @@ fn apply_op_to_state_inner(
                         state.set_fn(*dst, KnownFn::TostringFn);
                         return;
                     }
-                    b"bit32" | b"math" | b"os" | b"coroutine" | b"debug" | b"buffer" | b"task" => {
+                    b"math" => {
+                        state.set_fn(*dst, KnownFn::MathLib);
+                        return;
+                    }
+                    b"bit32" => {
+                        state.set_fn(*dst, KnownFn::Bit32Lib);
+                        return;
+                    }
+                    b"buffer" => {
+                        state.set_fn(*dst, KnownFn::BufferLib);
+                        return;
+                    }
+                    b"os" | b"coroutine" | b"debug" | b"task" => {
                         state.set_truthy(*dst, true);
                         state.val_type.insert(*dst, RegType::Table);
                         return;
@@ -4816,6 +6119,28 @@ fn apply_op_to_state_inner(
                     }
                 }
                 if let Some(&tid) = state.table_id.get(tr) {
+                    if state.cff5_fields.contains_key(&tid) {
+                        let k_opt = resolve_i64(key, &state.consts, keys);
+                        let v_abs = resolve_abs(val, state, keys);
+                        if let Some(fields) = state.cff5_fields.get_mut(&tid) {
+                            match (k_opt, v_abs) {
+                                (Some(k), Some(ab)) => {
+                                    let merged = match fields.get(&k) {
+                                        Some(prev) => abs_union(prev, &ab),
+                                        None => ab,
+                                    };
+                                    fields.insert(k, merged);
+                                }
+                                (Some(k), None) => {
+                                    fields.remove(&k);
+                                }
+                                (None, _) => {
+                                    fields.clear();
+                                }
+                            }
+                        }
+                        return;
+                    }
                     if let Some(k) = resolve_i64(key, &state.consts, keys) {
                         // Track sequential array length `#t` even when inserted values are closures/tables!
                         if let Some(cur_len) = state.table_lens.get_mut(&tid) {
@@ -4891,6 +6216,31 @@ fn apply_op_to_state_inner(
         } => {
             if let Some(&dst_tid) = state.table_id.get(tbl_reg) {
                 let c = (*count).min(256);
+                if state.cff5_fields.contains_key(&dst_tid) {
+                    let mut updates: Vec<(i64, Option<IntAbs>)> = Vec::with_capacity(c as usize);
+                    for k in 0..c {
+                        let sr = start_reg.saturating_add(k);
+                        let ab = resolve_abs(&IrVal::Reg(sr), state, keys);
+                        updates.push(((*offset + k + 1) as i64, ab));
+                    }
+                    if let Some(fields) = state.cff5_fields.get_mut(&dst_tid) {
+                        for (k, ab_opt) in updates {
+                            match ab_opt {
+                                Some(ab) => {
+                                    let merged = match fields.get(&k) {
+                                        Some(prev) => abs_union(prev, &ab),
+                                        None => ab,
+                                    };
+                                    fields.insert(k, merged);
+                                }
+                                None => {
+                                    fields.remove(&k);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 let mut writes: Vec<(i64, TableElem)> = Vec::new();
                 for k in 0..c {
                     let sr = start_reg.saturating_add(k);
@@ -4938,6 +6288,28 @@ fn apply_op_to_state_inner(
                 // Surviving `tbl[key]` guarantees `tbl` is non-nil/truthy in Luau!
                 state.truthy.insert(*tr, true);
             }
+            if let IrVal::Reg(tr) = tbl {
+                if let Some(&tid) = state.table_id.get(tr) {
+                    if state.cff5_fields.contains_key(&tid) {
+                        let k_opt = resolve_i64(key, &state.consts, keys);
+                        if let Some(k) = k_opt {
+                            let ab = state
+                                .cff5_fields
+                                .get(&tid)
+                                .and_then(|f| f.get(&k).cloned());
+                            if let Some(ab) = ab {
+                                state.set_abs(*dst, ab);
+                            } else {
+                                state.invalidate(*dst);
+                            }
+                            state.cff5_reg_src.insert(*dst, (tid, k));
+                        } else {
+                            state.invalidate(*dst);
+                        }
+                        return;
+                    }
+                }
+            }
             if let IrVal::Const(ConstVal::Str(bs)) = key {
                 match (resolve_known_fn(tbl, state), bs.as_slice()) {
                     (Some(KnownFn::Utf8Lib), b"nfdnormalize") => {
@@ -4974,6 +6346,94 @@ fn apply_op_to_state_inner(
                     }
                     (Some(KnownFn::Path2DCPLib), b"new") => {
                         state.set_fn(*dst, KnownFn::Path2DCPNew);
+                        return;
+                    }
+                    (Some(KnownFn::MathLib), b"floor") => {
+                        state.set_fn(*dst, KnownFn::MathFloor);
+                        return;
+                    }
+                    (Some(KnownFn::MathLib), b"ceil") => {
+                        state.set_fn(*dst, KnownFn::MathCeil);
+                        return;
+                    }
+                    (Some(KnownFn::MathLib), b"abs") => {
+                        state.set_fn(*dst, KnownFn::MathAbs);
+                        return;
+                    }
+                    (Some(KnownFn::MathLib), b"random") => {
+                        state.set_fn(*dst, KnownFn::MathRandom);
+                        return;
+                    }
+                    (Some(KnownFn::MathLib), b"min") => {
+                        state.set_fn(*dst, KnownFn::MathMin);
+                        return;
+                    }
+                    (Some(KnownFn::MathLib), b"max") => {
+                        state.set_fn(*dst, KnownFn::MathMax);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"band") => {
+                        state.set_fn(*dst, KnownFn::Bit32Band);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"bxor") => {
+                        state.set_fn(*dst, KnownFn::Bit32Bxor);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"bor") => {
+                        state.set_fn(*dst, KnownFn::Bit32Bor);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"bnot") => {
+                        state.set_fn(*dst, KnownFn::Bit32Bnot);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"lshift") => {
+                        state.set_fn(*dst, KnownFn::Bit32Lshift);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"rshift") => {
+                        state.set_fn(*dst, KnownFn::Bit32Rshift);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"arshift") => {
+                        state.set_fn(*dst, KnownFn::Bit32Arshift);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"lrotate") => {
+                        state.set_fn(*dst, KnownFn::Bit32Lrotate);
+                        return;
+                    }
+                    (Some(KnownFn::Bit32Lib), b"rrotate") => {
+                        state.set_fn(*dst, KnownFn::Bit32Rrotate);
+                        return;
+                    }
+                    (Some(KnownFn::BufferLib), b"readu8") => {
+                        state.set_fn(*dst, KnownFn::BufferReadu8);
+                        return;
+                    }
+                    (Some(KnownFn::BufferLib), b"readi8") => {
+                        state.set_fn(*dst, KnownFn::BufferReadi8);
+                        return;
+                    }
+                    (Some(KnownFn::BufferLib), b"readu16") => {
+                        state.set_fn(*dst, KnownFn::BufferReadu16);
+                        return;
+                    }
+                    (Some(KnownFn::BufferLib), b"readi16") => {
+                        state.set_fn(*dst, KnownFn::BufferReadi16);
+                        return;
+                    }
+                    (Some(KnownFn::BufferLib), b"readu32") => {
+                        state.set_fn(*dst, KnownFn::BufferReadu32);
+                        return;
+                    }
+                    (Some(KnownFn::BufferLib), b"readi32") => {
+                        state.set_fn(*dst, KnownFn::BufferReadi32);
+                        return;
+                    }
+                    (Some(KnownFn::StringLib), b"len") => {
+                        state.set_fn(*dst, KnownFn::StringLen);
                         return;
                     }
                     _ => {}
@@ -5017,6 +6477,34 @@ fn apply_op_to_state_inner(
                                     state.val_type.insert(*dst, RegType::Obj);
                                 }
                             }
+                            return;
+                        }
+                    } else if let IrVal::Reg(kr) = key {
+                        // Dynamic numeric index into a known constant table.
+                        if let Some(kabs) = state.abs.get(kr).cloned() {
+                            if let Some(samples) = kabs.samples(64) {
+                                let mut out = Vec::new();
+                                let mut ok = true;
+                                for k in &samples {
+                                    match state.table_store.get(&tid).and_then(|m| m.get(k)) {
+                                        Some(TableElem::Int(v)) => out.push(*v),
+                                        _ => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok && !out.is_empty() {
+                                    if let Some(ab) = IntAbs::from_vec(out) {
+                                        state.set_abs(*dst, ab);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        if state.table_store.get(&tid).map_or(false, |m| !m.is_empty()) {
+                            state.invalidate(*dst);
+                            state.table_key_dep.insert(*dst, (tid, *kr));
                             return;
                         }
                     }
@@ -5071,6 +6559,30 @@ fn apply_op_to_state_inner(
             }
         }
         IrOp::BinOp { dst, op, lhs, rhs } => {
+            if *op == IrBinOp::Add {
+                if let (IrVal::Reg(la), IrVal::Reg(rb)) = (lhs, rhs) {
+                    if let (Some((ta, ka)), Some((tb, kb))) = (
+                        state.cff5_reg_src.get(la).copied(),
+                        state.cff5_reg_src.get(rb).copied(),
+                    ) {
+                        if ta == tb && ka != kb {
+                            let fields_opt = state.cff5_fields.get(&ta).cloned();
+                            if let Some(fields) = fields_opt {
+                                if let (Some(va), Some(vb)) =
+                                    (fields.get(&ka).cloned(), fields.get(&kb).cloned())
+                                {
+                                    if let Some(counter) =
+                                        cff5_loop_counter_abs(&fields, ka, &va, kb, &vb)
+                                    {
+                                        state.set_abs(*dst, counter);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let (Some(a), Some(b)) = (
                 resolve_i64(lhs, &state.consts, keys),
                 resolve_i64(rhs, &state.consts, keys),
@@ -5113,6 +6625,67 @@ fn apply_op_to_state_inner(
                     return;
                 }
             }
+            // Float-interval arithmetic: real-valued results feeding `// D` (e.g. Luraph's
+            // `(byte + -36.7568359375) // 64` computed-jump states).
+            if !op.is_cmp() && !matches!(op, IrBinOp::Concat) {
+                let is_floaty = matches!(lhs, IrVal::Const(ConstVal::Num(n)) if n.is_finite() && n.fract() != 0.0)
+                    || matches!(rhs, IrVal::Const(ConstVal::Num(n)) if n.is_finite() && n.fract() != 0.0)
+                    || matches!(lhs, IrVal::Reg(r) if state.fabs.contains_key(r) || (state.floats.contains_key(r) && !state.consts.contains_key(r)))
+                    || matches!(rhs, IrVal::Reg(r) if state.fabs.contains_key(r) || (state.floats.contains_key(r) && !state.consts.contains_key(r)));
+                if is_floaty {
+                    if let (Some((al, ah)), Some((bl, bh))) = (
+                        resolve_f64_range(lhs, state, keys),
+                        resolve_f64_range(rhs, state, keys),
+                    ) {
+                        match op {
+                            IrBinOp::Add => {
+                                state.invalidate(*dst);
+                                state.fabs.insert(*dst, (al + bl, ah + bh));
+                                return;
+                            }
+                            IrBinOp::Sub => {
+                                state.invalidate(*dst);
+                                state.fabs.insert(*dst, (al - bh, ah - bl));
+                                return;
+                            }
+                            IrBinOp::Mul => {
+                                let vals = [al * bl, al * bh, ah * bl, ah * bh];
+                                let lo = vals.iter().cloned().fold(f64::INFINITY, f64::min);
+                                let hi = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                                state.invalidate(*dst);
+                                state.fabs.insert(*dst, (lo, hi));
+                                return;
+                            }
+                            IrBinOp::Div => {
+                                let (lo, hi) = if bl > 0.0 {
+                                    (al / bh, ah / bl)
+                                } else if bh < 0.0 {
+                                    (ah / bh, al / bl)
+                                } else {
+                                    (f64::NAN, f64::NAN)
+                                };
+                                if lo.is_finite() && hi.is_finite() {
+                                    state.invalidate(*dst);
+                                    state.fabs.insert(*dst, (lo, hi));
+                                    return;
+                                }
+                            }
+                            IrBinOp::FloorDiv => {
+                                if let Some((lo, hi)) = floor_div_interval(al, ah, bl, bh) {
+                                    if lo >= (i64::MIN as f64) && hi <= (i64::MAX as f64) {
+                                        if let Some(ab) = IntAbs::from_bounds(lo as i64, hi as i64) {
+                                            state.invalidate(*dst);
+                                            state.set_abs(*dst, ab);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
                 if let (Some(sa), Some(sb)) =
                     (resolve_bytes(lhs, state), resolve_bytes(rhs, state))
@@ -5143,19 +6716,45 @@ fn apply_op_to_state_inner(
                     return;
                 }
             }
+            if op.is_cmp() {
+                if let (Some(la), Some(rb)) =
+                    (resolve_abs(lhs, state, keys), resolve_abs(rhs, state, keys))
+                {
+                    if let Some(res) = eval_abs_cmp(*op, &la, &rb) {
+                        state.invalidate(*dst);
+                        state.truthy.insert(*dst, res);
+                        state.val_type.insert(*dst, RegType::Bool);
+                        return;
+                    }
+                }
+            }
+            let abs_res = if !op.is_cmp() && !matches!(op, IrBinOp::Concat) {
+                match (resolve_abs(lhs, state, keys), resolve_abs(rhs, state, keys)) {
+                    (Some(la), Some(rb)) => abs_binop(*op, &la, &rb),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let both_int = matches!(op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul)
                 && val_reg_type(lhs, state) == Some(RegType::Int)
                 && val_reg_type(rhs, state) == Some(RegType::Int);
             let eq_fact = if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
                 match (lhs, rhs) {
                     (IrVal::Reg(r), IrVal::Const(c)) | (IrVal::Const(c), IrVal::Reg(r))
-                        if *r != *dst
-                            && matches!(
-                                c,
-                                ConstVal::Num(_) | ConstVal::Str(_) | ConstVal::Bool(_)
-                            ) =>
+                        if matches!(
+                            c,
+                            ConstVal::Num(_) | ConstVal::Str(_) | ConstVal::Bool(_)
+                        ) =>
                     {
-                        Some((*r, c.clone(), *op == IrBinOp::Eq))
+                        // Resolve aliases (`Move dst, src`) so `dst = (dst == K)` written in
+                        // place after a Move can still refine the aliased source register.
+                        let src_r = state.resolve_alias(*r);
+                        if src_r != *dst {
+                            Some((src_r, c.clone(), *op == IrBinOp::Eq))
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 }
@@ -5163,6 +6762,10 @@ fn apply_op_to_state_inner(
                 None
             };
             state.invalidate(*dst);
+            if let Some(ab) = abs_res {
+                state.set_abs(*dst, ab);
+                return;
+            }
             if let Some(ef) = eq_fact {
                 state.cmp_eq_const.insert(*dst, ef);
             }
@@ -5236,7 +6839,16 @@ fn apply_op_to_state_inner(
                 }
             }
             let src_ty = val_reg_type(val, state);
+            let abs_res = if *op == IrUnOp::Len {
+                Some(IntAbs::Range(0, 0x7fff_ffff))
+            } else {
+                resolve_abs(val, state, keys).and_then(|a| abs_unop(*op, &a))
+            };
             state.invalidate(*dst);
+            if let Some(ab) = abs_res {
+                state.set_abs(*dst, ab);
+                return;
+            }
             // `#x`, `-x`, `bnot(x)`, `toU32(x)` always yield a number (truthy in Luau).
             state.truthy.insert(*dst, true);
             if matches!(op, IrUnOp::BitNot | IrUnOp::ToU32)
@@ -5249,13 +6861,12 @@ fn apply_op_to_state_inner(
         IrOp::BuiltinCall { dst, builtin, args } => {
             if *builtin == BuiltinId::TableCreate {
                 if let Some(d) = dst {
-                    // Never track Luraph's 5-slot numeric-for loop state table (`table.create(5)`)
-                    // in `table_store`, or iteration-0 constant folding would fold away the loop exit!
+                    // 5-slot tables are Luraph CFF numeric-loop state tables; tracked abstractly in
+                    // `cff5_fields` (with loop-counter ranges, never first-iteration constants).
                     let sz = args.first().and_then(|a| resolve_i64(a, &state.consts, keys));
+                    let tid = state.alloc_table(*d);
                     if sz == Some(5) {
-                        state.invalidate(*d);
-                    } else {
-                        state.alloc_table(*d);
+                        state.cff5_fields.insert(tid, HashMap::new());
                     }
                 }
                 return;
@@ -5325,11 +6936,21 @@ fn apply_op_to_state_inner(
                     }
                     _ => None,
                 };
+                let folded = folded.or_else(|| {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        vals.push(resolve_i64(a, &state.consts, keys)?);
+                    }
+                    eval_builtin_i64_values(*builtin, &vals)
+                });
                 if let Some(v) = folded {
                     state.set_const(*d, v);
                 } else {
+                    let abs_opt = builtin_abs(*builtin, args, state, keys);
                     state.invalidate(*d);
-                    if let Some(ty) = builtin_ret_type(*builtin) {
+                    if let Some(ab) = abs_opt {
+                        state.set_abs(*d, ab);
+                    } else if let Some(ty) = builtin_ret_type(*builtin) {
                         state.val_type.insert(*d, ty);
                         if ty != RegType::Bool {
                             state.truthy.insert(*d, true);
@@ -5803,6 +7424,14 @@ fn apply_op_to_state_inner(
                     }
                 }
             }
+            if let Some(kf) = kf {
+                if let Some(ab) = known_fn_abs_call(kf, args, state, keys) {
+                    if let Some(d) = take_first_call_ret_reg(rets, state) {
+                        state.set_abs(d, ab);
+                        return;
+                    }
+                }
+            }
             // Interprocedural VM key-weaving summary evaluation + constant call-arg observation
             let callee_pid = match func {
                 IrVal::Const(ConstVal::ProtoRef(pid)) => Some(*pid),
@@ -5899,6 +7528,14 @@ fn apply_op_to_state_inner(
                 _ => None,
             };
             if let Some(bi) = builtin_opt {
+                if let Some(vals) = collect_call_arg_i64s(args, state, keys, 32) {
+                    if let Some(v) = eval_builtin_i64_values(bi, &vals) {
+                        if let Some(d) = take_first_call_ret_reg(rets, state) {
+                            state.set_const(d, v);
+                            return;
+                        }
+                    }
+                }
                 let ret_ty = if bi == BuiltinId::StringUnpack {
                     resolve_call_arg_val(args, 0)
                         .and_then(|v| resolve_bytes(&v, state))
@@ -6084,6 +7721,19 @@ fn apply_op_to_state_inner(
                 }
             }
         }
+        IrOp::ForNumPrep { base_reg } => {
+            let start = resolve_abs(&IrVal::Reg(*base_reg), state, &[None, None, None]);
+            let limit = resolve_abs(&IrVal::Reg(base_reg.saturating_add(1)), state, &[None, None, None]);
+            let step = resolve_abs(&IrVal::Reg(base_reg.saturating_add(2)), state, &[None, None, None]);
+            let vals = match (start, limit, step) {
+                (Some(a), Some(b), Some(c)) => for_num_values_abs(&a, &b, &c),
+                _ => None,
+            };
+            if state.for_num_stack.len() >= 8 {
+                state.for_num_stack.remove(0);
+            }
+            state.for_num_stack.push((*base_reg, vals));
+        }
         _ => {}
     }
 }
@@ -6092,29 +7742,206 @@ fn refine_branch_cond(state: &mut RegState, cond: &IrCond, taken: bool) {
     match cond {
         IrCond::Truthy(IrVal::Reg(r)) => state.refine_truthy(*r, taken),
         IrCond::Falsy(IrVal::Reg(r)) => state.refine_truthy(*r, !taken),
-        IrCond::Cmp {
-            op: IrBinOp::Eq,
-            lhs: IrVal::Reg(r),
-            rhs: IrVal::Const(c),
+        IrCond::Cmp { op, lhs, rhs } => {
+            let no_keys = [None, None, None];
+            let numeric_handled = match (lhs, rhs) {
+                (IrVal::Reg(_), _) => resolve_abs(rhs, state, &no_keys).is_some(),
+                (_, IrVal::Reg(_)) => resolve_abs(lhs, state, &no_keys).is_some(),
+                _ => false,
+            };
+            if !numeric_handled {
+                match (lhs, rhs) {
+                    (IrVal::Reg(r), IrVal::Const(c)) | (IrVal::Const(c), IrVal::Reg(r)) => {
+                        let is_eq =
+                            (*op == IrBinOp::Eq && taken) || (*op == IrBinOp::Ne && !taken);
+                        if is_eq {
+                            state.refine_const_val(*r, c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (IrVal::Reg(r), Some(c)) = (lhs, resolve_abs(rhs, state, &no_keys)) {
+                refine_reg_cmp(state, *r, *op, &c, taken);
+            } else if let (Some(c), IrVal::Reg(r)) = (resolve_abs(lhs, state, &no_keys), rhs) {
+                refine_reg_cmp(state, *r, flip_cmp_op(*op), &c, taken);
+            }
         }
-        | IrCond::Cmp {
-            op: IrBinOp::Eq,
-            lhs: IrVal::Const(c),
-            rhs: IrVal::Reg(r),
-        } if taken => {
-            state.refine_const_val(*r, c);
+        _ => {}
+    }
+}
+
+fn flip_cmp_op(op: IrBinOp) -> IrBinOp {
+    match op {
+        IrBinOp::Lt => IrBinOp::Gt,
+        IrBinOp::Le => IrBinOp::Ge,
+        IrBinOp::Gt => IrBinOp::Lt,
+        IrBinOp::Ge => IrBinOp::Le,
+        other => other,
+    }
+}
+
+fn apply_refined_abs(state: &mut RegState, r: u32, ab: IntAbs) {
+    apply_refined_abs_depth(state, r, ab, 0);
+}
+
+fn apply_refined_abs_depth(state: &mut RegState, r: u32, ab: IntAbs, depth: usize) {
+    let deps: Vec<(u32, u32, u32)> = if depth < 8 {
+        state
+            .table_key_dep
+            .iter()
+            .filter(|(_, &(_, kr))| kr == r)
+            .map(|(&d, &(tid, kr))| (d, tid, kr))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(c) = ab.singleton() {
+        state.set_const(r, c);
+    } else {
+        state.set_abs(r, ab);
+    }
+    for (d, tid, kr) in deps {
+        state.table_key_dep.insert(d, (tid, kr));
+        if d == r {
+            continue;
         }
-        IrCond::Cmp {
-            op: IrBinOp::Ne,
-            lhs: IrVal::Reg(r),
-            rhs: IrVal::Const(c),
+        if let Some(key_abs) = state.reg_abs(r) {
+            if let Some(samples) = key_abs.samples(64) {
+                let mut out = Vec::new();
+                let mut ok = true;
+                for k in &samples {
+                    match state.table_store.get(&tid).and_then(|m| m.get(k)) {
+                        Some(TableElem::Int(v)) => out.push(*v),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !out.is_empty() {
+                    if let Some(vals_ab) = IntAbs::from_vec(out) {
+                        apply_refined_abs_depth(state, d, vals_ab, depth + 1);
+                    }
+                }
+            }
         }
-        | IrCond::Cmp {
-            op: IrBinOp::Ne,
-            lhs: IrVal::Const(c),
-            rhs: IrVal::Reg(r),
-        } if !taken => {
-            state.refine_const_val(*r, c);
+    }
+}
+
+fn refine_reg_cmp(state: &mut RegState, r: u32, op: IrBinOp, c: &IntAbs, truth: bool) {
+    let op = if truth {
+        op
+    } else {
+        match op {
+            IrBinOp::Eq => IrBinOp::Ne,
+            IrBinOp::Ne => IrBinOp::Eq,
+            IrBinOp::Lt => IrBinOp::Ge,
+            IrBinOp::Le => IrBinOp::Gt,
+            IrBinOp::Gt => IrBinOp::Le,
+            IrBinOp::Ge => IrBinOp::Lt,
+            _ => return,
+        }
+    };
+    let cur = state.reg_abs(r);
+    match op {
+        IrBinOp::Eq => {
+            let new = match cur {
+                Some(IntAbs::Set(v)) => {
+                    let vals: Vec<i64> = v
+                        .into_iter()
+                        .filter(|x| {
+                            (c.lo()..=c.hi()).contains(x)
+                        })
+                        .collect();
+                    if vals.is_empty() {
+                        return;
+                    }
+                    IntAbs::Set(vals)
+                }
+                Some(IntAbs::Range(lo, hi)) => {
+                    let l = lo.max(c.lo());
+                    let h = hi.min(c.hi());
+                    if l > h {
+                        return;
+                    }
+                    match IntAbs::from_bounds(l, h) {
+                        Some(ab) => ab,
+                        None => return,
+                    }
+                }
+                None => c.clone(),
+            };
+            apply_refined_abs(state, r, new);
+        }
+        IrBinOp::Ne => {
+            let Some(cv) = c.singleton() else { return };
+            match cur {
+                Some(IntAbs::Set(vals)) => {
+                    let nv: Vec<i64> = vals.into_iter().filter(|x| *x != cv).collect();
+                    if nv.is_empty() {
+                        return;
+                    }
+                    if let Some(ab) = IntAbs::from_vec(nv) {
+                        apply_refined_abs(state, r, ab);
+                    }
+                }
+                Some(IntAbs::Range(lo, hi)) => {
+                    if hi <= lo {
+                        return;
+                    }
+                    if lo == cv {
+                        if let Some(ab) = IntAbs::from_bounds(lo.saturating_add(1), hi) {
+                            apply_refined_abs(state, r, ab);
+                        }
+                    } else if hi == cv {
+                        if let Some(ab) = IntAbs::from_bounds(lo, hi.saturating_sub(1)) {
+                            apply_refined_abs(state, r, ab);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
+            let (new_lo, new_hi) = match op {
+                IrBinOp::Lt => (i64::MIN, c.hi().saturating_sub(1)),
+                IrBinOp::Le => (i64::MIN, c.hi()),
+                IrBinOp::Gt => (c.lo().saturating_add(1), i64::MAX),
+                IrBinOp::Ge => (c.lo(), i64::MAX),
+                _ => unreachable!(),
+            };
+            match cur {
+                Some(IntAbs::Set(vals)) => {
+                    let nv: Vec<i64> = vals
+                        .into_iter()
+                        .filter(|x| *x >= new_lo && *x <= new_hi)
+                        .collect();
+                    if nv.is_empty() {
+                        return;
+                    }
+                    if let Some(ab) = IntAbs::from_vec(nv) {
+                        apply_refined_abs(state, r, ab);
+                    }
+                }
+                Some(IntAbs::Range(lo, hi)) => {
+                    let l = lo.max(new_lo);
+                    let h = hi.min(new_hi);
+                    if l > h {
+                        return;
+                    }
+                    if let Some(ab) = IntAbs::from_bounds(l, h) {
+                        apply_refined_abs(state, r, ab);
+                    }
+                }
+                None => {
+                    if new_lo <= new_hi && (new_lo > i64::MIN || new_hi < i64::MAX) {
+                        if let Some(ab) = IntAbs::from_bounds(new_lo, new_hi) {
+                            apply_refined_abs(state, r, ab);
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -6123,7 +7950,7 @@ fn refine_branch_cond(state: &mut RegState, cond: &IrCond, taken: bool) {
 fn eval_const_cond(
     cond: &IrCond,
     state: &RegState,
-    keys: &[Option<u32>; 2],
+    keys: &[Option<u32>; 3],
 ) -> Option<bool> {
     match cond {
         IrCond::Truthy(v) => eval_val_truthy(v, state, keys),
@@ -6142,6 +7969,13 @@ fn eval_const_cond(
                     IrBinOp::Ge => a >= b,
                     _ => return None,
                 });
+            }
+            if let (Some(la), Some(rb)) =
+                (resolve_abs(lhs, state, keys), resolve_abs(rhs, state, keys))
+            {
+                if let Some(res) = eval_abs_cmp(*op, &la, &rb) {
+                    return Some(res);
+                }
             }
             if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
                 if let (Some(sa), Some(sb)) =
@@ -6299,4 +8133,15 @@ fn retarget_pred_edge(
             }
         }
     }
+}
+
+/// Doc-hidden test helper exposing the anti-wipe heuristic score for a column slice [start..end).
+#[doc(hidden)]
+pub fn test_score_decrypted_slice(
+    cols: &[Vec<i64>; 4],
+    start: usize,
+    end: usize,
+    factory: &LiftedVmFactory,
+) -> i32 {
+    score_decrypted_slice(cols, start, end, factory)
 }

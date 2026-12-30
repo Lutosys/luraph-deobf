@@ -2226,10 +2226,10 @@ fn make_unique_ident(base: &str, used: &mut HashSet<String>) -> String {
         return sanitized;
     }
     for i in 2..100_000 {
-        let cand = format!("{}_{}", sanitized, i);
+        let cand = format!("{}{}", sanitized, i);
         if used.insert(cand.clone()) {
             return cand;
         }
     }
-    format!("{}_x", sanitized)
+    format!("{}X", sanitized)
 }

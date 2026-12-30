@@ -13,9 +13,12 @@ use luraph_deobf::cfg::{
 use luraph_deobf::codegen::{emit_module_luau, format_vm_isa_report, CodegenOptions};
 use luraph_deobf::deser::deserialize_stage2;
 use luraph_deobf::deser::extract::classify_outer_table;
-use luraph_deobf::stage1::{classify_and_unpack, extract_outer_setmetatable, SampleKind};
+use luraph_deobf::stage1::{
+    classify_and_unpack, extract_outer_setmetatable, normalize_stage2_chunk,
+    parse_luau_with_recovery, SampleKind,
+};
 use luraph_deobf::vm::analyze_all_vm_factories;
-use luraph_deobf::vm_exec::unpack_user_chunk_detailed;
+use luraph_deobf::vm_exec::{resolve_unknown_dyn_salts_and_disps, unpack_user_chunk_detailed};
 
 struct CliArgs {
     input: PathBuf,
@@ -191,7 +194,7 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
         }
     };
 
-    let chunk = match luraph_deobf::luau::parse(&bytes) {
+    let chunk = match parse_luau_with_recovery(&bytes) {
         Ok(c) => c,
         Err(e) => {
             res.diag = format!("Luau parse error: {}", e);
@@ -206,7 +209,10 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
             bytecode,
             ..
         }) => match luraph_deobf::luau::parse(&stage2_source) {
-            Ok(c2) => (c2, Some(bytecode), Some(stage2_source), false),
+            Ok(mut c2) => {
+                normalize_stage2_chunk(&mut c2);
+                (c2, Some(bytecode), Some(stage2_source), false)
+            }
             Err(e) => {
                 res.diag = format!("Stage-2 Luau parse error: {}", e);
                 res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -312,33 +318,56 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
     };
 
     // Stage 3: AST-to-IR VM Handler Lifting
-    let lifted_factories = analyze_all_vm_factories(&session.vm_factories, &session.outer_roles);
-
+    let mut lifted_factories = analyze_all_vm_factories(&session.vm_factories, &session.outer_roles);
+    let pristine_session = if !cli.no_unpack {
+        let mut p = session.deep_clone();
+        resolve_unknown_dyn_salts_and_disps(&mut p, &mut lifted_factories);
+        // Copy any resolved deferred outer-table builtins back into the active session too!
+        session = p.deep_clone();
+        Some(p)
+    } else {
+        None
+    };
+    
     // Stage 2.5 + Stage 4: Static Chunk-1 Unpacking (strictly halting before Chunk-2 user entry)
     // followed by Key-Aware Multi-Dispatcher CFG & Static SMC Resolution
     let (mut ir_module, native_pids, cfg_stats) = if cli.no_unpack {
         build_module_cfg(&mut session, &lifted_factories)
     } else {
         match unpack_user_chunk_detailed(&mut session, &lifted_factories, false) {
-            Ok((mut vm, report)) => build_module_cfg_with_vm(
-                &mut session,
-                &lifted_factories,
-                Some((&mut vm, &report)),
-                cli.keep_bootstrap,
-            ),
+            Ok((mut vm, report)) => {
+                build_module_cfg_with_vm(
+                    &mut session,
+                    &lifted_factories,
+                    Some((&mut vm, &report)),
+                    cli.keep_bootstrap,
+                )
+            }
             Err((unpack_err, mut fallback_hints)) => {
                 // If bootstrap failed because the script unconditionally calls an executor global
                 // (e.g. `getgenv()`), retry once on a pristine Stage-2 session with executor globals enabled.
                 let err_str = format!("{}", unpack_err);
-                let retry_with_exec = err_str.contains("attempt to call a nil value")
+                let retry_with_exec = (err_str.contains("attempt to call a nil value")
+                    || err_str.contains("assertion failed")
+                    || err_str.contains("G[identifyexecutor]"))
                     && (err_str.contains("G[getgenv]")
+                        || err_str.contains("G[getrenv]")
+                        || err_str.contains("G[identifyexecutor]")
                         || err_str.contains("G[clonefunction]")
+                        || err_str.contains("G[newcclosure]")
                         || err_str.contains("G[getrawmetatable]")
+                        || err_str.contains("G[islclosure]")
+                        || err_str.contains("G[iscclosure]")
                         || err_str.contains("G[request]"));
                 let mut final_err = err_str.clone();
                 let mut retry_ok = None;
                 if retry_with_exec {
-                    if let Ok(mut fresh) = deserialize_stage2(&stage2_chunk, ext_bc.as_deref()) {
+                    let fresh_res = if let Some(ref p) = pristine_session {
+                        Ok(p.deep_clone())
+                    } else {
+                        deserialize_stage2(&stage2_chunk, ext_bc.as_deref())
+                    };
+                    if let Ok(mut fresh) = fresh_res {
                         match unpack_user_chunk_detailed(&mut fresh, &lifted_factories, true) {
                             Ok((mut vm, report)) => {
                                 session = fresh;
@@ -359,9 +388,11 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
                 if let Some(res_tuple) = retry_ok {
                     res_tuple
                 } else {
-                    // Re-deserialize a pristine Stage-2 session before falling back to Chunk #1,
+                    // Restore pristine Stage-2 session before falling back to Chunk #1,
                     // passing Stage-2.5's runtime-resolved JumpReg targets so CFG continues past Path2D!
-                    if let Ok(fresh) = deserialize_stage2(&stage2_chunk, ext_bc.as_deref()) {
+                    if let Some(p) = pristine_session {
+                        session = p;
+                    } else if let Ok(fresh) = deserialize_stage2(&stage2_chunk, ext_bc.as_deref()) {
                         session = fresh;
                     }
                     let hints_ref = if fallback_hints.is_empty() {
@@ -380,7 +411,7 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
 
     // Stage 5: Native / LPH_JIT CFF Unflattening
     let native_funcs = lift_native_protos(&session, &native_pids);
-    res.native_lifted = native_funcs.len();
+        res.native_lifted = native_funcs.len();
     ir_module.funcs.extend(native_funcs);
 
     if cli.dump_disasm {

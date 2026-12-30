@@ -1115,6 +1115,28 @@ fn invalidate_reg(env: &mut HashMap<u32, KnownVal>, r: u32) {
     env.retain(|_, v| !matches!(v, KnownVal::Copy(s) if *s == r));
 }
 
+/// Loop terminators write their loop variables at the end of the block (on the back-edge).
+/// Kill those registers from the forward known-value environment so the entry-nil seed does not
+/// leak into loop-body reads that are only defined by the loop step (`ForNumStep`/`ForGenStep`).
+fn kill_term_writes(term: &Terminator, env: &mut HashMap<u32, KnownVal>) {
+    match term {
+        Terminator::ForNumStep { var_reg, .. } => invalidate_reg(env, *var_reg),
+        Terminator::ForGenStep {
+            base_reg,
+            var_regs,
+            ..
+        } => {
+            invalidate_reg(env, *base_reg);
+            invalidate_reg(env, base_reg.saturating_add(1));
+            invalidate_reg(env, base_reg.saturating_add(2));
+            for &r in var_regs {
+                invalidate_reg(env, r);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn invalidate_captured_open(env: &mut HashMap<u32, KnownVal>, captured_open: &HashSet<u32>) {
     if captured_open.is_empty() {
         return;
@@ -1209,7 +1231,7 @@ fn compute_forward_states(
             for (_, op) in &func.blocks[b].ops {
                 transfer_op(op, &mut cur, gmut, captured_open);
             }
-            // Strip any loop-header written var from `cur`? Handled naturally by intersection on back-edge!
+            kill_term_writes(&func.blocks[b].term, &mut cur);
             let changed = match &out_states[b] {
                 None => true,
                 Some(prev) => !maps_equal(prev, &cur),
@@ -1237,6 +1259,7 @@ fn compute_forward_states(
             for (_, op) in &func.blocks[b].ops {
                 transfer_op(op, &mut cur, gmut, captured_open);
             }
+            kill_term_writes(&func.blocks[b].term, &mut cur);
             fallback_out[b] = cur;
         }
         return (empty_in, fallback_out);
@@ -1460,6 +1483,7 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
             changed = true;
         }
 
+        kill_term_writes(&bb.term, &mut env);
         let term_before = bb.term.clone();
         subst_term_reads(&mut bb.term, &env);
         if let Terminator::CondJump {

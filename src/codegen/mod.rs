@@ -12,6 +12,8 @@ use crate::opt::{
 use crate::structurer::{is_vm_bootstrap_func, structure_func, StructuredFunc};
 use crate::vm::LiftedVmFactory;
 
+mod rename;
+
 #[derive(Debug, Clone)]
 pub struct CodegenOptions {
     pub keep_bootstrap: bool,
@@ -164,6 +166,36 @@ pub fn emit_module_luau(
 
     let mut hoisted_pids: Vec<ProtoId> = hoisted_set.into_iter().collect();
     hoisted_pids.sort_unstable();
+    rename::apply_reconstructor_names(&mut root_func, &mut sf_by_pid, &hoisted_pids);
+    // Determine which hoisted helpers are referenced by an earlier-emitted helper (or a closure
+    // nested inside one); only those need a forward `local a, b` declaration. Everything else can
+    // be emitted in the friendlier `local function name(...)` form.
+    let hoisted_index: HashMap<ProtoId, usize> = hoisted_pids
+        .iter()
+        .enumerate()
+        .map(|(i, &pid)| (pid, i))
+        .collect();
+    let mut forward_needed: HashSet<ProtoId> = HashSet::new();
+    for (i, &pid) in hoisted_pids.iter().enumerate() {
+        let Some(sf) = sf_by_pid.get(&pid) else {
+            continue;
+        };
+        let mut seen_closures: HashSet<ProtoId> = HashSet::new();
+        let mut refs: HashSet<ProtoId> = HashSet::new();
+        collect_hoisted_refs_in_func(
+            sf,
+            &sf_by_pid,
+            &mut seen_closures,
+            &mut refs,
+        );
+        for r in refs {
+            if let Some(&j) = hoisted_index.get(&r) {
+                if j > i {
+                    forward_needed.insert(r);
+                }
+            }
+        }
+    }
     let hoisted_names: HashSet<String> = hoisted_pids
         .iter()
         .filter_map(|pid| sf_by_pid.get(pid).map(|sf| sf.name.clone()))
@@ -208,10 +240,11 @@ pub fn emit_module_luau(
     );
     let _ = writeln!(out);
 
-    // Forward-declare hoisted helper functions so mutual/out-of-order references always resolve
-    if !hoisted_pids.is_empty() {
+    // Forward-declare only helpers referenced by an earlier-emitted helper.
+    if !forward_needed.is_empty() {
         let names: Vec<&str> = hoisted_pids
             .iter()
+            .filter(|pid| forward_needed.contains(pid))
             .filter_map(|pid| sf_by_pid.get(pid).map(|f| f.name.as_str()))
             .collect();
         for chunk in names.chunks(20) {
@@ -224,8 +257,9 @@ pub fn emit_module_luau(
     let empty_env: HashMap<u32, String> = HashMap::new();
     for pid in &hoisted_pids {
         if let Some(sf) = sf_by_pid.get(pid) {
+            let as_local_fn = !forward_needed.contains(pid);
             ctx.active_stack.push(*pid);
-            emit_helper_function(&mut out, sf, &empty_env, &mut ctx);
+            emit_helper_function(&mut out, sf, &empty_env, &mut ctx, as_local_fn);
             ctx.active_stack.pop();
             let _ = writeln!(out);
         }
@@ -437,23 +471,163 @@ pub fn format_vm_isa_report(
     out
 }
 
+fn collect_hoisted_refs_in_func(
+    sf: &StructuredFunc,
+    sf_by_pid: &HashMap<ProtoId, StructuredFunc>,
+    seen_closures: &mut HashSet<ProtoId>,
+    refs: &mut HashSet<ProtoId>,
+) {
+    collect_hoisted_refs_in_stmts(&sf.body, sf_by_pid, seen_closures, refs);
+}
+
+fn collect_hoisted_refs_in_stmts(
+    stmts: &[OutStmt],
+    sf_by_pid: &HashMap<ProtoId, StructuredFunc>,
+    seen_closures: &mut HashSet<ProtoId>,
+    refs: &mut HashSet<ProtoId>,
+) {
+    for s in stmts {
+        match s {
+            OutStmt::LocalDecl(_) | OutStmt::Break | OutStmt::Continue | OutStmt::Comment(_) => {}
+            OutStmt::LocalAssign { values, .. } | OutStmt::Return(values) => {
+                for v in values {
+                    collect_hoisted_refs_in_expr(v, sf_by_pid, seen_closures, refs);
+                }
+            }
+            OutStmt::Assign { targets, values } => {
+                for t in targets {
+                    if let OutLhs::Index(b, k) = t {
+                        collect_hoisted_refs_in_expr(b, sf_by_pid, seen_closures, refs);
+                        collect_hoisted_refs_in_expr(k, sf_by_pid, seen_closures, refs);
+                    }
+                }
+                for v in values {
+                    collect_hoisted_refs_in_expr(v, sf_by_pid, seen_closures, refs);
+                }
+            }
+            OutStmt::ExprCall(e) => {
+                collect_hoisted_refs_in_expr(e, sf_by_pid, seen_closures, refs)
+            }
+            OutStmt::If {
+                cond,
+                then_body,
+                elseifs,
+                else_body,
+            } => {
+                collect_hoisted_refs_in_expr(cond, sf_by_pid, seen_closures, refs);
+                collect_hoisted_refs_in_stmts(then_body, sf_by_pid, seen_closures, refs);
+                for (ec, eb) in elseifs {
+                    collect_hoisted_refs_in_expr(ec, sf_by_pid, seen_closures, refs);
+                    collect_hoisted_refs_in_stmts(eb, sf_by_pid, seen_closures, refs);
+                }
+                collect_hoisted_refs_in_stmts(else_body, sf_by_pid, seen_closures, refs);
+            }
+            OutStmt::While { cond, body } | OutStmt::Repeat { body, cond } => {
+                collect_hoisted_refs_in_expr(cond, sf_by_pid, seen_closures, refs);
+                collect_hoisted_refs_in_stmts(body, sf_by_pid, seen_closures, refs);
+            }
+            OutStmt::ForNum {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                collect_hoisted_refs_in_expr(start, sf_by_pid, seen_closures, refs);
+                collect_hoisted_refs_in_expr(limit, sf_by_pid, seen_closures, refs);
+                collect_hoisted_refs_in_expr(step, sf_by_pid, seen_closures, refs);
+                collect_hoisted_refs_in_stmts(body, sf_by_pid, seen_closures, refs);
+            }
+            OutStmt::ForGen { iters, body, .. } => {
+                for it in iters {
+                    collect_hoisted_refs_in_expr(it, sf_by_pid, seen_closures, refs);
+                }
+                collect_hoisted_refs_in_stmts(body, sf_by_pid, seen_closures, refs);
+            }
+            OutStmt::Irreducible { cases, .. } => {
+                for (_, cb) in cases {
+                    collect_hoisted_refs_in_stmts(cb, sf_by_pid, seen_closures, refs);
+                }
+            }
+        }
+    }
+}
+
+fn collect_hoisted_refs_in_expr(
+    e: &OutExpr,
+    sf_by_pid: &HashMap<ProtoId, StructuredFunc>,
+    seen_closures: &mut HashSet<ProtoId>,
+    refs: &mut HashSet<ProtoId>,
+) {
+    match e {
+        OutExpr::FnRef(pid, _) => {
+            refs.insert(*pid);
+        }
+        OutExpr::Closure { proto_id, .. } => {
+            if seen_closures.insert(*proto_id) {
+                if let Some(child) = sf_by_pid.get(proto_id) {
+                    collect_hoisted_refs_in_stmts(
+                        &child.body,
+                        sf_by_pid,
+                        seen_closures,
+                        refs,
+                    );
+                }
+            }
+        }
+        OutExpr::BinOp { lhs, rhs, .. } => {
+            collect_hoisted_refs_in_expr(lhs, sf_by_pid, seen_closures, refs);
+            collect_hoisted_refs_in_expr(rhs, sf_by_pid, seen_closures, refs);
+        }
+        OutExpr::UnOp { val, .. }
+        | OutExpr::UnpackPack(val)
+        | OutExpr::UnpackSlice(val, _) => {
+            collect_hoisted_refs_in_expr(val, sf_by_pid, seen_closures, refs)
+        }
+        OutExpr::Index { base, key } => {
+            collect_hoisted_refs_in_expr(base, sf_by_pid, seen_closures, refs);
+            collect_hoisted_refs_in_expr(key, sf_by_pid, seen_closures, refs);
+        }
+        OutExpr::Call { func, args } => {
+            collect_hoisted_refs_in_expr(func, sf_by_pid, seen_closures, refs);
+            for a in args {
+                collect_hoisted_refs_in_expr(a, sf_by_pid, seen_closures, refs);
+            }
+        }
+        OutExpr::MethodCall { obj, args, .. } => {
+            collect_hoisted_refs_in_expr(obj, sf_by_pid, seen_closures, refs);
+            for a in args {
+                collect_hoisted_refs_in_expr(a, sf_by_pid, seen_closures, refs);
+            }
+        }
+        OutExpr::Table(fs) => {
+            for (k, v) in fs {
+                if let Some(ke) = k {
+                    collect_hoisted_refs_in_expr(ke, sf_by_pid, seen_closures, refs);
+                }
+                collect_hoisted_refs_in_expr(v, sf_by_pid, seen_closures, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn emit_helper_function(
     out: &mut String,
     sf: &StructuredFunc,
     upval_env: &HashMap<u32, String>,
     ctx: &mut EmitCtx<'_>,
+    as_local_function: bool,
 ) {
     let mut sig_parts = sf.params.clone();
     if sf.is_vararg {
         sig_parts.push("...".to_string());
     }
-    let kind_tag = if sf.is_native_jit {
-        "native JIT"
+    if as_local_function {
+        let _ = writeln!(out, "local function {}({})", sf.name, sig_parts.join(", "));
     } else {
-        "VM proto"
-    };
-    let _ = writeln!(out, "-- {} #{}", kind_tag, sf.proto_id);
-    let _ = writeln!(out, "{} = function({})", sf.name, sig_parts.join(", "));
+        let _ = writeln!(out, "{} = function({})", sf.name, sig_parts.join(", "));
+    }
     emit_top_level_decls(out, sf, 1, upval_env, &[]);
     emit_stmt_list(out, &sf.body, 1, upval_env, ctx);
     let _ = writeln!(out, "end");
@@ -502,7 +676,52 @@ fn emit_top_level_decls(
 
 fn write_indent(out: &mut String, indent: usize) {
     for _ in 0..indent {
-        out.push_str("    ");
+        out.push('\t');
+    }
+}
+
+fn stmt_is_section_break(stmt: &OutStmt) -> bool {
+    match stmt {
+        OutStmt::If { .. }
+        | OutStmt::While { .. }
+        | OutStmt::Repeat { .. }
+        | OutStmt::ForNum { .. }
+        | OutStmt::ForGen { .. }
+        | OutStmt::Irreducible { .. }
+        | OutStmt::Return(_) => true,
+        OutStmt::LocalAssign { values, .. } | OutStmt::Assign { values, .. } => {
+            values.iter().any(expr_needs_block_spacing)
+        }
+        OutStmt::ExprCall(e) => expr_needs_block_spacing(e),
+        _ => false,
+    }
+}
+
+fn expr_needs_block_spacing(e: &OutExpr) -> bool {
+    match e {
+        OutExpr::Closure { .. } => true,
+        OutExpr::Table(fs) => {
+            table_is_multiline(fs)
+                || fs
+                    .iter()
+                    .any(|(k, v)| k.as_ref().is_some_and(expr_needs_block_spacing) || expr_needs_block_spacing(v))
+        }
+        OutExpr::Call { func, args } => {
+            expr_needs_block_spacing(func) || args.iter().any(expr_needs_block_spacing)
+        }
+        OutExpr::MethodCall { obj, args, .. } => {
+            expr_needs_block_spacing(obj) || args.iter().any(expr_needs_block_spacing)
+        }
+        OutExpr::BinOp { lhs, rhs, .. } => {
+            expr_needs_block_spacing(lhs) || expr_needs_block_spacing(rhs)
+        }
+        OutExpr::UnOp { val, .. }
+        | OutExpr::UnpackPack(val)
+        | OutExpr::UnpackSlice(val, _) => expr_needs_block_spacing(val),
+        OutExpr::Index { base, key } => {
+            expr_needs_block_spacing(base) || expr_needs_block_spacing(key)
+        }
+        _ => false,
     }
 }
 
@@ -513,7 +732,15 @@ fn emit_stmt_list(
     upval_env: &HashMap<u32, String>,
     ctx: &mut EmitCtx<'_>,
 ) {
+    let mut prev: Option<&OutStmt> = None;
     for stmt in stmts {
+        if let Some(p) = prev {
+            if (stmt_is_section_break(p) || stmt_is_section_break(stmt))
+                && !out.ends_with("\n\n")
+            {
+                out.push('\n');
+            }
+        }
         let is_terminal = matches!(
             stmt,
             OutStmt::Return(_) | OutStmt::Break | OutStmt::Continue
@@ -523,6 +750,7 @@ fn emit_stmt_list(
             // Luau strictly forbids any statement after `return`/`break`/`continue` in the same block!
             break;
         }
+        prev = Some(stmt);
     }
 }
 
@@ -546,6 +774,30 @@ fn emit_stmt(
         OutStmt::LocalAssign { names, values } => {
             if names.is_empty() {
                 return;
+            }
+            if names.len() == 1 && values.len() == 1 {
+                if let OutExpr::Closure {
+                    proto_id, captures, ..
+                } = &values[0]
+                {
+                    if let Some(orig_sf) = ctx.sf_by_pid.get(proto_id) {
+                        if !ctx.active_stack.contains(proto_id) {
+                            write_indent(out, indent);
+                            out.push_str("local ");
+                            emit_inline_closure(
+                                out,
+                                orig_sf,
+                                captures,
+                                Some(names[0].as_str()),
+                                indent,
+                                upval_env,
+                                ctx,
+                            );
+                            out.push('\n');
+                            return;
+                        }
+                    }
+                }
             }
             write_indent(out, indent);
             out.push_str("local ");
@@ -862,6 +1114,113 @@ fn binop_prec(op: IrBinOp) -> Option<(u8, u8, &'static str)> {
     })
 }
 
+fn expr_inline_len(e: &OutExpr) -> usize {
+    match e {
+        OutExpr::Nil => 3,
+        OutExpr::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        OutExpr::Num(n) => fmt_num(*n).len(),
+        OutExpr::Str(bs) => bs.len() + 2,
+        OutExpr::Roblox(r) => r.luau_expr().len(),
+        OutExpr::Builtin(b) => b.luau_name().len(),
+        OutExpr::GlobalPath(parts) => {
+            parts.iter().map(|x| x.len()).sum::<usize>() + parts.len().saturating_sub(1)
+        }
+        OutExpr::Var(n) | OutExpr::Global(n) => n.len(),
+        OutExpr::Upval(_) => 4,
+        OutExpr::Env => 4,
+        OutExpr::Vararg => 3,
+        OutExpr::FnRef(_, name) => name.len(),
+        OutExpr::Closure { .. } => 10,
+        OutExpr::BinOp { lhs, rhs, .. } => expr_inline_len(lhs) + expr_inline_len(rhs) + 3,
+        OutExpr::UnOp { val, .. } => expr_inline_len(val) + 4,
+        OutExpr::Index { base, key } => expr_inline_len(base) + expr_inline_len(key) + 1,
+        OutExpr::Call { func, args } => {
+            expr_inline_len(func)
+                + 2
+                + args.iter().map(expr_inline_len).sum::<usize>()
+                + args.len().saturating_sub(1) * 2
+        }
+        OutExpr::MethodCall { obj, method, args } => {
+            expr_inline_len(obj)
+                + method.len()
+                + 3
+                + args.iter().map(expr_inline_len).sum::<usize>()
+                + args.len().saturating_sub(1) * 2
+        }
+        OutExpr::Table(fields) => {
+            let mut len = 4usize;
+            for (i, (k, v)) in fields.iter().enumerate() {
+                if i > 0 {
+                    len += 2;
+                }
+                if let Some(ke) = k {
+                    if let OutExpr::Str(bs) = ke {
+                        if is_valid_luau_ident_bytes(bs) {
+                            len += bs.len();
+                        } else {
+                            len += expr_inline_len(ke);
+                        }
+                    } else {
+                        len += expr_inline_len(ke);
+                    }
+                    len += 3;
+                }
+                len += expr_inline_len(v);
+            }
+            len
+        }
+        OutExpr::UnpackPack(p) => expr_inline_len(p) * 2 + 22,
+        OutExpr::UnpackSlice(p, _) => expr_inline_len(p) * 2 + 26,
+    }
+}
+
+fn table_is_multiline(fields: &[(Option<OutExpr>, OutExpr)]) -> bool {
+    if fields.len() > 3 {
+        return true;
+    }
+    if fields.iter().any(|(k, v)| {
+        matches!(v, OutExpr::Closure { .. })
+            || k.as_ref().is_some_and(|ke| matches!(ke, OutExpr::Closure { .. }))
+    }) {
+        return true;
+    }
+    if fields
+        .iter()
+        .any(|(_, v)| matches!(v, OutExpr::Table(inner) if table_is_multiline(inner)))
+    {
+        return true;
+    }
+    let mut len = 4usize;
+    for (i, (k, v)) in fields.iter().enumerate() {
+        if i > 0 {
+            len += 2;
+        }
+        if let Some(ke) = k {
+            if let OutExpr::Str(bs) = ke {
+                if is_valid_luau_ident_bytes(bs) {
+                    len += bs.len();
+                } else {
+                    len += expr_inline_len(ke);
+                }
+            } else {
+                len += expr_inline_len(ke);
+            }
+            len += 3;
+        }
+        len += expr_inline_len(v);
+        if len > 78 {
+            return true;
+        }
+    }
+    len > 78
+}
+
 fn emit_expr(
     out: &mut String,
     expr: &OutExpr,
@@ -906,7 +1265,7 @@ fn emit_expr(
         } => {
             if let Some(orig_sf) = ctx.sf_by_pid.get(proto_id) {
                 if !ctx.active_stack.contains(proto_id) {
-                    emit_inline_closure(out, orig_sf, captures, indent, upval_env, ctx);
+                    emit_inline_closure(out, orig_sf, captures, None, indent, upval_env, ctx);
                     return;
                 }
             }
@@ -1076,6 +1435,29 @@ fn emit_expr(
         OutExpr::Table(fields) => {
             if fields.is_empty() {
                 out.push_str("{}");
+            } else if table_is_multiline(fields) {
+                out.push_str("{\n");
+                for (k, v) in fields.iter() {
+                    write_indent(out, indent + 1);
+                    if let Some(ke) = k {
+                        if let OutExpr::Str(bs) = ke {
+                            if is_valid_luau_ident_bytes(bs) {
+                                out.push_str(&String::from_utf8_lossy(bs));
+                                out.push_str(" = ");
+                                emit_expr(out, v, 0, indent + 1, upval_env, ctx);
+                                out.push_str(",\n");
+                                continue;
+                            }
+                        }
+                        out.push('[');
+                        emit_expr(out, ke, 0, indent + 1, upval_env, ctx);
+                        out.push_str("] = ");
+                    }
+                    emit_expr(out, v, 0, indent + 1, upval_env, ctx);
+                    out.push_str(",\n");
+                }
+                write_indent(out, indent);
+                out.push('}');
             } else {
                 out.push_str("{ ");
                 for (i, (k, v)) in fields.iter().enumerate() {
@@ -1124,6 +1506,7 @@ fn emit_inline_closure(
     out: &mut String,
     orig_sf: &StructuredFunc,
     captures: &[OutCapture],
+    local_fn_name: Option<&str>,
     indent: usize,
     parent_upval_env: &HashMap<u32, String>,
     ctx: &mut EmitCtx<'_>,
@@ -1188,7 +1571,7 @@ fn emit_inline_closure(
         for old in collisions {
             let mut k = 2usize;
             let fresh = loop {
-                let cand = format!("{}_{}", old, k);
+                let cand = format!("{}{}", old, k);
                 if all_used_in_child.insert(cand.clone()) {
                     break cand;
                 }
@@ -1216,7 +1599,11 @@ fn emit_inline_closure(
     if sf.is_vararg {
         sig_parts.push("...".to_string());
     }
-    let _ = write!(out, "function({})\n", sig_parts.join(", "));
+    if let Some(fname) = local_fn_name {
+        let _ = write!(out, "function {}({})\n", fname, sig_parts.join(", "));
+    } else {
+        let _ = write!(out, "function({})\n", sig_parts.join(", "));
+    }
     ctx.active_stack.push(sf.proto_id);
     emit_top_level_decls(out, sf, indent + 1, &child_upval_env, &vararg_decls);
     emit_stmt_list(out, &sf.body, indent + 1, &child_upval_env, ctx);
@@ -1381,7 +1768,7 @@ fn collect_expr_names(e: &OutExpr, used: &mut HashSet<String>) {
     }
 }
 
-fn rename_stmt_list_vars(stmts: &mut [OutStmt], map: &HashMap<String, String>) {
+pub(crate) fn rename_stmt_list_vars(stmts: &mut [OutStmt], map: &HashMap<String, String>) {
     for s in stmts {
         match s {
             OutStmt::LocalDecl(names) => {

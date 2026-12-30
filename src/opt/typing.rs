@@ -797,10 +797,10 @@ fn make_unique_param(base: &str, used: &mut HashSet<String>) -> String {
         return base.to_string();
     }
     for i in 2..1000 {
-        let cand = format!("{}_{}", base, i);
+        let cand = format!("{}{}", base, i);
         if used.insert(cand.clone()) {
             return cand;
         }
     }
-    format!("{}_p", base)
+    format!("{}P", base)
 }

@@ -1217,6 +1217,9 @@ impl<'a> NativeLiftCtx<'a> {
         if k1.as_i64().is_none() || k2.as_i64().is_none() {
             return None;
         }
+        if self.lookup_var(name).is_some() {
+            return None;
+        }
         self.upval_vars.get(name).copied()
     }
 
@@ -1298,9 +1301,9 @@ impl<'a> NativeLiftCtx<'a> {
             Expr::Str(s) => IrVal::Const(ConstVal::Str(s.clone())),
             Expr::Vararg => IrVal::Vararg,
             Expr::Ident(name) => {
-                if name == &self.rt_name {
-                    return IrVal::RuntimeTable;
-                }
+                // Lua lexical shadowing: Level-3 params/locals shadow Level-2 upvalue locals,
+                // which in turn shadow the Level-1 runtime-table parameter (all levels often
+                // reuse the same short names like `v`).
                 if let Some(r) = self.lookup_var(name) {
                     return IrVal::Reg(r);
                 }
@@ -1309,6 +1312,9 @@ impl<'a> NativeLiftCtx<'a> {
                         idx: uv_idx,
                         is_cell: false,
                     };
+                }
+                if name == &self.rt_name {
+                    return IrVal::RuntimeTable;
                 }
                 if let Some(bid) = BuiltinId::from_name(name) {
                     return IrVal::Const(ConstVal::Builtin(bid));
@@ -1322,7 +1328,9 @@ impl<'a> NativeLiftCtx<'a> {
             }
             Expr::Index { base, key } => {
                 // Runtime table builtin resolution: `M[39]` -> `bit32.band`
-                if base.as_ident() == Some(self.rt_name.as_str()) {
+                // (only when `base` actually resolves to the unshadowed runtime table).
+                let tbl = self.lower_expr(base);
+                if matches!(tbl, IrVal::RuntimeTable) {
                     let kstr = if let Some(k) = key.as_i64() {
                         Some(format!("{}", k))
                     } else if let Expr::Str(s) = key.strip_parens() {
@@ -1340,7 +1348,6 @@ impl<'a> NativeLiftCtx<'a> {
                         };
                     }
                 }
-                let tbl = self.lower_expr(base);
                 let k = self.lower_expr(key);
                 let dst = self.alloc_reg();
                 if matches!(tbl, IrVal::Env) {
@@ -1351,7 +1358,8 @@ impl<'a> NativeLiftCtx<'a> {
                 IrVal::Reg(dst)
             }
             Expr::Field { base, field } => {
-                if base.as_ident() == Some(self.rt_name.as_str()) {
+                let tbl = self.lower_expr(base);
+                if matches!(tbl, IrVal::RuntimeTable) {
                     return match self.outer_roles.get(field) {
                         Some(OuterEntryRole::Builtin(BuiltinId::Getfenv)) => IrVal::Env,
                         Some(OuterEntryRole::Builtin(bid)) => {
@@ -1360,7 +1368,6 @@ impl<'a> NativeLiftCtx<'a> {
                         _ => IrVal::RuntimeField(field.clone()),
                     };
                 }
-                let tbl = self.lower_expr(base);
                 let k = IrVal::Const(ConstVal::Str(field.as_bytes().to_vec()));
                 let dst = self.alloc_reg();
                 if matches!(tbl, IrVal::Env) {

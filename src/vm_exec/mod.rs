@@ -58,13 +58,13 @@ fn is_buffer_write_builtin(bid: BuiltinId) -> bool {
 
 /// Runtime-observed `JumpReg` target PCs and decryption keys recorded during Stage-2.5 execution:
 /// `(proto_id, disp_id, pc) -> Vec<(raw_target_int, [key0, key1])>` where `next_pc = raw_target_int + 1`.
-pub type JumpRegHints = HashMap<(ProtoId, u32, usize), Vec<(i64, [Option<u32>; 2])>>;
+pub type JumpRegHints = HashMap<(ProtoId, u32, usize), Vec<(i64, [Option<u32>; 3])>>;
 
 /// Runtime hints harvested from Stage-2.5 Chunk-1 execution to guide Stage-4 CFG recovery on fallback.
 #[derive(Debug, Default, Clone)]
 pub struct FallbackHints {
     pub jump_regs: JumpRegHints,
-    pub dyn_keys: HashMap<(ProtoId, usize), [Option<u32>; 2]>,
+    pub dyn_keys: HashMap<(ProtoId, usize), [Option<u32>; 3]>,
 }
 
 impl FallbackHints {
@@ -137,7 +137,7 @@ struct VmProtoRuntime {
     entry_pc: usize,
     init_disp: u32,
     stack_size: usize,
-    init_keys: [Option<u32>; 2],
+    init_keys: [Option<u32>; 3],
 }
 
 #[derive(Clone)]
@@ -160,7 +160,7 @@ struct VmFrame {
     factory_key: String,
     disp_id: u32,
     pc: usize,
-    keys: [Option<u32>; 2],
+    keys: [Option<u32>; 3],
     regs: Rc<RefCell<LuaTable>>,
     upvals: Val,
     varargs: Vec<Val>,
@@ -177,6 +177,20 @@ enum CoroStatus {
     Dead,
 }
 
+/// State for a coroutine whose entry is a plain (non-VM) interpreter closure.
+/// The AST evaluator is not resumable, so we run such a body eagerly once,
+/// capturing every `coroutine.yield(...)` call (which returns no values to the
+/// body), and then replay the captured yields on successive resumes.
+#[derive(Default)]
+struct AstCoroState {
+    yields: Vec<Vec<Val>>,
+    final_vals: Vec<Val>,
+    next_yield: usize,
+    captured: bool,
+    finished: bool,
+    deferred_err: Option<EvalError>,
+}
+
 struct LuaCoro {
     status: CoroStatus,
     entry_func: Val,
@@ -186,6 +200,7 @@ struct LuaCoro {
     call_depth: usize,
     c_call_depth: usize,
     max_calls: usize,
+    ast_eager: Option<AstCoroState>,
 }
 
 pub struct BootstrapVm<'a> {
@@ -219,11 +234,23 @@ pub struct BootstrapVm<'a> {
     pub recent_nil_lookups: Vec<String>,
     /// Runtime-resolved `JumpReg` targets & dynamic unpack keys observed during Chunk-1 execution
     pub observed_jump_regs: JumpRegHints,
-    pub observed_dyn_keys: HashMap<(ProtoId, usize), [Option<u32>; 2]>,
+    pub observed_dyn_keys: HashMap<(ProtoId, usize), [Option<u32>; 3]>,
     /// Anti-dump self-destruct wiper tracking (VM int-column tables & Chunk-1 buffers)
     int_col_table_ids: HashSet<u64>,
     chunk1_buf_ids: HashSet<u64>,
     self_wipe_writes: u32,
+    /// When true, halt immediately with `__PROBE_DYN_SALT__:<cid>` if a `DynamicOpUnpack`
+    /// unpacks an unknown `salt_const_id` that is actually consumed (opcode col or read operand col).
+    pub probe_unknown_salt: bool,
+    /// Records runtime `disp_id` targets that matched `UNRESOLVED_DISP_ID` (per factory_key).
+    pub observed_disp_aliases: HashMap<String, u32>,
+    /// Optional distinct `(proto_id, disp_id, pc)` tracker for salt candidate scoring.
+    pub visited_pcs: Option<HashSet<(ProtoId, u32, usize)>>,
+    /// Builtins parked at synthetic negative slots (`-2000..-1000`) when an external hoisted
+    /// `consts` table obscured their real outer-table integer keys.
+    unassigned_rt_builtins: Vec<BuiltinId>,
+    deferred_rt_slots: HashMap<u64, i64>,
+    pub resolved_rt_builtins: HashMap<i64, BuiltinId>,
 }
 
 impl<'a> BootstrapVm<'a> {
@@ -246,8 +273,38 @@ impl<'a> BootstrapVm<'a> {
                 call_depth: 0,
                 c_call_depth: 0,
                 max_calls: LUAI_MAXCALLS,
+                ast_eager: None,
             },
         );
+        let mut unassigned_rt_builtins = Vec::new();
+        {
+            let ob = session.outer_table.borrow();
+            let mut assigned_pos: HashSet<BuiltinId> = HashSet::new();
+            for (idx, val) in ob.array.iter().enumerate() {
+                let _ = idx;
+                if let Val::Builtin(bid) = val {
+                    assigned_pos.insert(*bid);
+                }
+            }
+            for (hk, _, val) in &ob.entries {
+                if let (TableKeyVal::Int(k), Val::Builtin(bid)) = (hk, val) {
+                    if *k > 0 {
+                        assigned_pos.insert(*bid);
+                    }
+                }
+            }
+            for (hk, _, val) in &ob.entries {
+                if let (TableKeyVal::Int(k), Val::Builtin(bid)) = (hk, val) {
+                    if *k <= -1000
+                        && *k >= -2000
+                        && !assigned_pos.contains(bid)
+                        && !unassigned_rt_builtins.contains(bid)
+                    {
+                        unassigned_rt_builtins.push(*bid);
+                    }
+                }
+            }
+        }
         Self {
             lifted_factories,
             outer_table: session.outer_table.clone(),
@@ -277,13 +334,19 @@ impl<'a> BootstrapVm<'a> {
             int_col_table_ids: HashSet::new(),
             chunk1_buf_ids: HashSet::new(),
             self_wipe_writes: 0,
+            probe_unknown_salt: false,
+            observed_disp_aliases: HashMap::new(),
+            visited_pcs: None,
+            unassigned_rt_builtins,
+            deferred_rt_slots: HashMap::new(),
+            resolved_rt_builtins: HashMap::new(),
         }
     }
 
-    fn record_self_wipe_write(&mut self) -> Result<(), EvalError> {
+    fn record_self_wipe_write(&mut self, _kind: &str, _k: &Val, _old_v: &Val, _new_v: &Val) -> Result<(), EvalError> {
         self.self_wipe_writes = self.self_wipe_writes.saturating_add(1);
-        if self.self_wipe_writes >= SELF_WIPE_THRESHOLD {
-            let key_globals: Vec<String> = self
+                if self.self_wipe_writes >= SELF_WIPE_THRESHOLD {
+                        let key_globals: Vec<String> = self
                 .recent_nil_lookups
                 .iter()
                 .filter_map(|entry| {
@@ -456,7 +519,7 @@ impl<'a> BootstrapVm<'a> {
             .map(|n| (n.clamp(16, 4096)) as usize)
             .unwrap_or(256);
 
-        let mut init_keys = [None, None];
+        let mut init_keys = [None, None, None];
         if let Some(karg) = roles.keys_arg_idx {
             if let Some(Val::Table(kt)) = cap.factory_args.get(karg) {
                 let kb = kt.borrow();
@@ -511,7 +574,7 @@ impl<'a> BootstrapVm<'a> {
         closure: &Closure,
         pid: ProtoId,
         rt: &VmProtoRuntime,
-    ) -> (Val, [Option<u32>; 2]) {
+    ) -> (Val, [Option<u32>; 3]) {
         let Some(fac) = self.lifted_factories.get(&rt.factory_key) else {
             return (Val::Nil, rt.init_keys);
         };
@@ -608,7 +671,7 @@ impl<'a> BootstrapVm<'a> {
         _barrier_depth: usize,
     ) -> Result<(), EvalError> {
         // STRICT SAFETY GATE: NEVER execute a single instruction of Chunk #2 (user code)!
-        if self.enforce_user_halt {
+                if self.enforce_user_halt {
             let cid = self.chunk_id_of_proto(ev, pid);
             if cid != Some(self.chunk1_id) {
                 self.user_root_captured = Some((pid, Val::Closure(closure.clone()), cid));
@@ -703,9 +766,19 @@ impl<'a> BootstrapVm<'a> {
             // 1. Resolve DynamicOpUnpack in-place at `pc`
             let mut unpack_iters = 0usize;
             loop {
-                let disp = fac.dispatchers.get(&disp_id).ok_or_else(|| {
-                    EvalError::Runtime(format!("proto#{}: unknown disp {}", pid, disp_id))
-                })?;
+                let disp = if let Some(d) = fac.dispatchers.get(&disp_id) {
+                    d
+                } else if let Some(d) = fac.dispatchers.get(&crate::vm::UNRESOLVED_DISP_ID) {
+                    self.observed_disp_aliases
+                        .entry(fkey.clone())
+                        .or_insert(disp_id);
+                    d
+                } else {
+                    return Err(EvalError::Runtime(format!(
+                        "proto#{}: unknown disp {}",
+                        pid, disp_id
+                    )));
+                };
                 let op_col = disp.op_col as usize;
                 let raw_op = {
                     let rtb = rt.borrow();
@@ -722,6 +795,7 @@ impl<'a> BootstrapVm<'a> {
                 };
                 if let Some(VmHandlerSemantics::DynamicOpUnpack {
                     key_idx,
+                    key_init_disp,
                     packed_col,
                     split_mode,
                     patches,
@@ -733,19 +807,45 @@ impl<'a> BootstrapVm<'a> {
                             pid, pc
                         )));
                     }
+                    let mut probe_cid: Option<i64> = None;
                     {
                         let mut rtb = rt.borrow_mut();
+                        let mut eff_keys = keys;
+                        let eff_key_idx = if *key_init_disp {
+                            eff_keys[0] = Some(205);
+                            0
+                        } else {
+                            *key_idx
+                        };
                         apply_dynamic_unpack(
                             &mut rtb.cols,
                             pc,
-                            *key_idx,
+                            eff_key_idx,
                             *packed_col,
                             *split_mode,
                             patches,
-                            keys,
+                            eff_keys,
                         )
                         .map_err(EvalError::Runtime)?;
+                        if self.probe_unknown_salt {
+                            let unpacked_op = rtb.cols[op_col][pc] as u32;
+                            for p in patches {
+                                if let Some(cid) = p.salt_const_id {
+                                    let needed = (p.target_col as usize) == op_col
+                                        || disp
+                                            .get_handler(unpacked_op)
+                                            .map_or(true, |h| semantics_reads_col(h, p.target_col));
+                                    if needed {
+                                        probe_cid = Some(cid);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         sync_cols_to_tables(&rtb.cols, &rtb.int_col_tables, pc, pc + 1);
+                    }
+                    if let Some(cid) = probe_cid {
+                        return Err(EvalError::Runtime(format!("__PROBE_DYN_SALT__:{}", cid)));
                     }
                     self.observed_dyn_keys.entry((pid, pc)).or_insert(keys);
                     unpack_iters += 1;
@@ -755,11 +855,24 @@ impl<'a> BootstrapVm<'a> {
             }
 
             // 2. Fetch handler semantics for current opcode
-            let disp = fac.dispatchers.get(&disp_id).ok_or_else(|| {
-                EvalError::Runtime(format!("proto#{}: unknown disp {}", pid, disp_id))
-            })?;
+            let disp = if let Some(d) = fac.dispatchers.get(&disp_id) {
+                d
+            } else if let Some(d) = fac.dispatchers.get(&crate::vm::UNRESOLVED_DISP_ID) {
+                self.observed_disp_aliases
+                    .entry(fkey.clone())
+                    .or_insert(disp_id);
+                d
+            } else {
+                return Err(EvalError::Runtime(format!(
+                    "proto#{}: unknown disp {}",
+                    pid, disp_id
+                )));
+            };
             let op_col = disp.op_col as usize;
             let opcode = rt.borrow().cols[op_col][pc] as u32;
+            if let Some(ref mut vpcs) = self.visited_pcs {
+                vpcs.insert((pid, disp_id, pc));
+            }
             if self.recent_pcs.len() >= 32 {
                 self.recent_pcs.remove(0);
             }
@@ -770,7 +883,7 @@ impl<'a> BootstrapVm<'a> {
                     pid, disp_id, pc, opcode
                 ))
             })?;
-
+            
             match sem {
                 VmHandlerSemantics::Nop => {
                     self.top_frame_mut()?.pc = pc + 1;
@@ -795,10 +908,13 @@ impl<'a> BootstrapVm<'a> {
                     start_col,
                     start_add,
                     len_col,
+                    len_off,
+                    seed_off,
                     seed_source,
                     col_shifts,
                     nop_col,
                     nop_val,
+                    pc_extra_advance,
                 } => {
                     if self.xorshift_done.insert((pid, pc)) {
                         let mut rtb = rt.borrow_mut();
@@ -808,6 +924,8 @@ impl<'a> BootstrapVm<'a> {
                             *start_col,
                             *start_add,
                             *len_col,
+                            *len_off,
+                            *seed_off,
                             *seed_source,
                             col_shifts,
                             *nop_col,
@@ -817,11 +935,12 @@ impl<'a> BootstrapVm<'a> {
                         .map_err(EvalError::Runtime)?;
                         sync_cols_to_tables(&rtb.cols, &rtb.int_col_tables, s, e);
                     }
-                    self.top_frame_mut()?.pc = pc + 1;
+                    self.top_frame_mut()?.pc = ((pc as i64) + 1 + *pc_extra_advance as i64).max(0) as usize;
                 }
                 VmHandlerSemantics::LazyBufferXor {
                     const_id_col,
                     key_source,
+                    packed_shift8,
                     off_slot,
                     buf_slot,
                     magic_xor,
@@ -837,6 +956,7 @@ impl<'a> BootstrapVm<'a> {
                             ctbl.as_ref(),
                             *const_id_col,
                             *key_source,
+                            *packed_shift8,
                             *off_slot,
                             *buf_slot,
                             *magic_xor,
@@ -857,7 +977,7 @@ impl<'a> BootstrapVm<'a> {
                     )));
                 }
                 VmHandlerSemantics::Unlifted(msg) => {
-                    return Err(EvalError::Runtime(format!(
+                                        return Err(EvalError::Runtime(format!(
                         "proto#{} disp={} pc={}: {}",
                         pid, disp_id, pc, msg
                     )));
@@ -878,8 +998,10 @@ impl<'a> BootstrapVm<'a> {
                             let avals = self.eval_tmpl_call_args(ev, &rt, pc, args)?;
                             if let Val::Closure(ref c) = fval {
                                 if let Some(ClosureTag::ProtoInstance(child_pid)) = c.tag {
-                                    // Can push stacklessly if this is the LAST op and term is simple!
-                                    if op_idx + 1 == ops.len()
+                                    // Can push stacklessly if this is the LAST op and term is simple
+                                    // (and the child's VM factory is cleanly lifted, not a Stack VM)!
+                                    if !self.proto_needs_ast_fallback(ev, child_pid)
+                                        && op_idx + 1 == ops.len()
                                         && matches!(term, TmplTerm::Fallthrough | TmplTerm::Jump(_))
                                     {
                                         let next_pc = match term {
@@ -1172,25 +1294,27 @@ impl<'a> BootstrapVm<'a> {
                             let fval = self.eval_tmpl_val(ev, &rt, pc, func)?;
                             let avals = self.eval_tmpl_call_args(ev, &rt, pc, args)?;
 
-                            // Check if tail-calling another VM closure -> true tail call!
+                            // Check if tail-calling another lifted VM closure -> true tail call!
                             if let Val::Closure(ref c) = fval {
                                 if let Some(ClosureTag::ProtoInstance(child_pid)) = c.tag {
-                                    // Pop current frame first (keeping caller's pending_call!)
-                                    let mut popped = self.pop_frame()?;
-                                    {
-                                        let co = self.cur_coro_mut()?;
-                                        co.call_depth = co.call_depth.saturating_sub(1);
-                                        co.debug_stack.pop();
+                                    if !self.proto_needs_ast_fallback(ev, child_pid) {
+                                        // Pop current frame first (keeping caller's pending_call!)
+                                        let mut popped = self.pop_frame()?;
+                                        {
+                                            let co = self.cur_coro_mut()?;
+                                            co.call_depth = co.call_depth.saturating_sub(1);
+                                            co.debug_stack.pop();
+                                        }
+                                        self.close_frame_upvals(&mut popped);
+                                        self.push_vm_frame(
+                                            ev,
+                                            c.clone(),
+                                            child_pid,
+                                            avals,
+                                            target_depth,
+                                        )?;
+                                        continue;
                                     }
-                                    self.close_frame_upvals(&mut popped);
-                                    self.push_vm_frame(
-                                        ev,
-                                        c.clone(),
-                                        child_pid,
-                                        avals,
-                                        target_depth,
-                                    )?;
-                                    continue;
                                 }
                             }
                             // Non-VM tail call: execute and return its values!
@@ -1224,6 +1348,68 @@ impl<'a> BootstrapVm<'a> {
         }
     }
 
+    /// True when a VM proto's factory is unlifted or predominantly unlifted (e.g. a Stack VM
+    /// dialect), so Stage-2.5 should interpret its Luau AST directly via `Evaluator` instead of
+    /// failing on unlifted `TmplOp` handlers.
+    fn proto_needs_ast_fallback(&self, ev: &Evaluator, pid: ProtoId) -> bool {
+        let Some(cap) = ev.captured_protos.get(pid) else {
+            return true;
+        };
+        let Some(fac) = self.lifted_factories.get(&cap.factory_key) else {
+            return true;
+        };
+        fac.total_handlers == 0 || fac.lifted_handlers * 4 < fac.total_handlers * 3
+    }
+
+    fn exec_vm_proto_ast_fallback(
+        &mut self,
+        ev: &mut Evaluator,
+        c: Rc<Closure>,
+        pid: ProtoId,
+        args: Vec<Val>,
+    ) -> Result<Vec<Val>, EvalError> {
+        if ev.halt_on_user_proto && ev.user_proto_ids.contains(&pid) {
+            return Err(EvalError::UserEntryReached(pid));
+        }
+        // Same strict Chunk-2 safety gate as `push_vm_frame`: unlifted / Stack-VM protos
+        // (e.g. an inner-layer VM factory) must halt at the Chunk-2 boundary instead of
+        // executing user bytecode through the AST fallback!
+        if self.enforce_user_halt {
+            if let Some(cid) = self.chunk_id_of_proto(ev, pid) {
+                if cid != self.chunk1_id {
+                    self.user_root_captured = Some((pid, Val::Closure(c.clone()), Some(cid)));
+                    return Err(EvalError::UserEntryReached(pid));
+                }
+            }
+        }
+        {
+            let co = self.cur_coro()?;
+            if co.call_depth + 1 >= co.max_calls {
+                return Err(EvalError::StackOverflow);
+            }
+        }
+        if let Some(cap) = ev.captured_protos.get_mut(pid) {
+            cap.was_invoked = true;
+            let fk = cap.factory_key.clone();
+            ev.trace_events.push(format!(
+                "call VmProto#{} (factory={}, ast_fallback=true)",
+                pid, fk
+            ));
+        }
+        {
+            let co = self.cur_coro_mut()?;
+            co.call_depth += 1;
+            co.debug_stack.push(Val::Closure(c.clone()));
+        }
+        ev.max_steps = ev.max_steps.max(ev.steps.saturating_add(25_000_000));
+                let res = ev.exec_closure_body_hosted(&c, args, Some(self));
+        if let Ok(co) = self.cur_coro_mut() {
+            co.debug_stack.pop();
+            co.call_depth = co.call_depth.saturating_sub(1);
+        }
+        res
+    }
+
     fn call_value_sync(
         &mut self,
         ev: &mut Evaluator,
@@ -1234,6 +1420,9 @@ impl<'a> BootstrapVm<'a> {
             Val::Closure(c) => match &c.tag {
                 Some(ClosureTag::ProtoInstance(pid)) => {
                     let pid = *pid;
+                    if self.proto_needs_ast_fallback(ev, pid) {
+                        return self.exec_vm_proto_ast_fallback(ev, c, pid, args);
+                    }
                     let base_depth = self.cur_coro()?.frames.len();
                     self.push_vm_frame(ev, c, pid, args, base_depth)?;
                     self.run_vm_until(ev, base_depth)
@@ -1247,7 +1436,9 @@ impl<'a> BootstrapVm<'a> {
                 if is_buffer_write_builtin(bid) {
                     if let Some(Val::Buf(buf_id, _)) = args.first() {
                         if self.chunk1_buf_ids.contains(buf_id) {
-                            self.record_self_wipe_write()?;
+                            let k = args.get(1).cloned().unwrap_or(Val::Nil);
+                            let nv = args.get(2).cloned().unwrap_or(Val::Nil);
+                            self.record_self_wipe_write("chunk1_buf", &k, &Val::Nil, &nv)?;
                         }
                     }
                 }
@@ -1336,6 +1527,7 @@ impl<'a> BootstrapVm<'a> {
                         call_depth: 0,
                         c_call_depth: 0,
                         max_calls: LUAI_MAXCALLS,
+                        ast_eager: None,
                     },
                 );
                 Some(Ok(vec![Val::Thread(id, is_wrapped)]))
@@ -1348,7 +1540,34 @@ impl<'a> BootstrapVm<'a> {
                 };
                 Some(self.resume_coro(ev, cid, args[1..].to_vec()))
             }
-            BuiltinId::CoroutineYield => Some(Err(EvalError::Yield(args))),
+            BuiltinId::CoroutineYield => {
+                // AST coroutine eager capture: while running a plain interpreter closure
+                // eagerly (no VM frames on this coroutine), record the yielded values and
+                // continue the body as if resumed immediately.
+                let capturing = self
+                    .coros
+                    .get(&self.active_coro)
+                    .map(|c| {
+                        c.frames.is_empty()
+                            && c.ast_eager
+                                .as_ref()
+                                .map(|st| !st.captured)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if capturing {
+                    if let Some(st) = self
+                        .coros
+                        .get_mut(&self.active_coro)
+                        .and_then(|c| c.ast_eager.as_mut())
+                    {
+                        st.yields.push(args);
+                    }
+                    Some(Ok(Vec::new()))
+                } else {
+                    Some(Err(EvalError::Yield(args)))
+                }
+            }
             BuiltinId::CoroutineStatus => {
                 let Some(Val::Thread(cid, false)) = args.first().cloned() else {
                     return Some(Err(EvalError::Runtime(
@@ -1378,6 +1597,7 @@ impl<'a> BootstrapVm<'a> {
                     co.status = CoroStatus::Dead;
                     co.frames.clear();
                     co.debug_stack.clear();
+                    co.ast_eager = None;
                 }
                 Some(Ok(vec![Val::Bool(true)]))
             }
@@ -1476,7 +1696,7 @@ impl<'a> BootstrapVm<'a> {
             }
             Err(EvalError::LuaErrorVal(v)) => Ok(vec![Val::Bool(false), v]),
             Err(EvalError::EnvAccessAttempt(msg)) => {
-                Ok(vec![Val::Bool(false), Val::Str(msg.into_bytes())])
+                                Ok(vec![Val::Bool(false), Val::Str(msg.into_bytes())])
             }
         }
     }
@@ -1554,7 +1774,9 @@ impl<'a> BootstrapVm<'a> {
                         Val::Str(clean.into_bytes())
                     }
                     EvalError::LuaErrorVal(v) => v,
-                    EvalError::EnvAccessAttempt(msg) => Val::Str(msg.into_bytes()),
+                    EvalError::EnvAccessAttempt(msg) => {
+                                                Val::Str(msg.into_bytes())
+                    }
                     _ => Val::Nil,
                 };
                 // In Luau, `xpcall`'s error handler sees `[..., xpcall, failed_func]` on the debug stack
@@ -1631,6 +1853,29 @@ impl<'a> BootstrapVm<'a> {
         self.coro_mut(cid)?.status = CoroStatus::Running;
 
         let started = self.cur_coro()?.started;
+        // Plain interpreter-closure coroutines: the AST evaluator cannot suspend its Rust
+        // call stack, so run the body eagerly once (recording every coroutine.yield) and
+        // serve the recorded yields on subsequent resumes.
+        let is_ast_entry = if started {
+            self.coros
+                .get(&cid)
+                .map(|c| c.ast_eager.is_some())
+                .unwrap_or(false)
+        } else {
+            matches!(
+                self.coros.get(&cid).map(|c| &c.entry_func),
+                Some(Val::Closure(cl)) if cl.tag.is_none()
+            )
+        };
+        if is_ast_entry {
+            let res = self.resume_ast_coro(ev, cid, args);
+            self.coro_call_chain.pop();
+            self.active_coro = caller_cid;
+            if let Some(caller) = self.coros.get_mut(&caller_cid) {
+                caller.status = CoroStatus::Running;
+            }
+            return res;
+        }
         let run_res = if !started {
             self.cur_coro_mut()?.started = true;
             let entry = self.cur_coro()?.entry_func.clone();
@@ -1705,6 +1950,147 @@ impl<'a> BootstrapVm<'a> {
         }
     }
 
+    /// Eager-capture coroutine driver for entry closures evaluated by the AST interpreter.
+    /// The first resume runs the body to completion while recording every `coroutine.yield`;
+    /// each yield returns no values to the body. Subsequent resumes hand out the recorded
+    /// yields in order, followed by the body's return values (or its deferred error).
+    fn resume_ast_coro(
+        &mut self,
+        ev: &mut Evaluator,
+        cid: u64,
+        args: Vec<Val>,
+    ) -> Result<Vec<Val>, EvalError> {
+        let need_capture = self
+            .coros
+            .get(&cid)
+            .map(|c| match &c.ast_eager {
+                None => true,
+                Some(st) => !st.captured,
+            })
+            .unwrap_or(false);
+        if need_capture {
+            let entry = match self.coros.get(&cid) {
+                Some(c) => c.entry_func.clone(),
+                None => Val::Nil,
+            };
+            if let Some(c) = self.coros.get_mut(&cid) {
+                c.started = true;
+                if c.ast_eager.is_none() {
+                    c.ast_eager = Some(AstCoroState::default());
+                }
+            }
+            let run_res = self.call_value_sync(ev, entry, args);
+            match run_res {
+                Ok(vals) => {
+                    if let Some(st) = self
+                        .coros
+                        .get_mut(&cid)
+                        .and_then(|c| c.ast_eager.as_mut())
+                    {
+                        st.final_vals = vals;
+                        st.captured = true;
+                    }
+                }
+                Err(EvalError::Yield(yvals)) => {
+                    // A VM frame yielded inside the AST coroutine; capture what was produced.
+                    if let Some(st) = self
+                        .coros
+                        .get_mut(&cid)
+                        .and_then(|c| c.ast_eager.as_mut())
+                    {
+                        st.yields.push(yvals);
+                        st.captured = true;
+                    }
+                }
+                Err(err) if is_sandbox_halt_err(&err) => {
+                    if let Some(co) = self.coros.get_mut(&cid) {
+                        co.status = CoroStatus::Dead;
+                        co.ast_eager = None;
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    if let Some(st) = self
+                        .coros
+                        .get_mut(&cid)
+                        .and_then(|c| c.ast_eager.as_mut())
+                    {
+                        st.deferred_err = Some(err);
+                        st.captured = true;
+                    }
+                }
+            }
+        }
+
+        enum AstDelivery {
+            Yield(Vec<Val>),
+            Return(Vec<Val>),
+            Error(EvalError),
+            Dead,
+        }
+        let delivery = match self.coros.get_mut(&cid).and_then(|c| c.ast_eager.as_mut()) {
+            None => AstDelivery::Dead,
+            Some(st) => {
+                if st.next_yield < st.yields.len() {
+                    let vals = st.yields[st.next_yield].clone();
+                    st.next_yield += 1;
+                    AstDelivery::Yield(vals)
+                } else if !st.finished {
+                    st.finished = true;
+                    match st.deferred_err.take() {
+                        Some(err) => AstDelivery::Error(err),
+                        None => AstDelivery::Return(st.final_vals.clone()),
+                    }
+                } else {
+                    AstDelivery::Dead
+                }
+            }
+        };
+        match delivery {
+            AstDelivery::Yield(vals) => {
+                if let Some(co) = self.coros.get_mut(&cid) {
+                    co.status = CoroStatus::Suspended;
+                }
+                let mut out = Vec::with_capacity(vals.len() + 1);
+                out.push(Val::Bool(true));
+                out.extend(vals);
+                Ok(out)
+            }
+            AstDelivery::Return(vals) => {
+                if let Some(co) = self.coros.get_mut(&cid) {
+                    co.status = CoroStatus::Dead;
+                    co.ast_eager = None;
+                }
+                let mut out = Vec::with_capacity(vals.len() + 1);
+                out.push(Val::Bool(true));
+                out.extend(vals);
+                Ok(out)
+            }
+            AstDelivery::Error(err) => {
+                if let Some(co) = self.coros.get_mut(&cid) {
+                    co.status = CoroStatus::Dead;
+                    co.ast_eager = None;
+                }
+                if is_sandbox_halt_err(&err) {
+                    return Err(err);
+                }
+                let msg = match err {
+                    EvalError::Runtime(m) => Val::Str(m.into_bytes()),
+                    EvalError::LuaErrorVal(v) => v,
+                    EvalError::StackOverflow => {
+                        Val::Str(b"[string \"luraph\"]:1: stack overflow".to_vec())
+                    }
+                    other => Val::Str(format!("{}", other).into_bytes()),
+                };
+                Ok(vec![Val::Bool(false), msg])
+            }
+            AstDelivery::Dead => Ok(vec![
+                Val::Bool(false),
+                Val::Str(b"cannot resume dead coroutine".to_vec()),
+            ]),
+        }
+    }
+
     fn resume_coro_wrapped(
         &mut self,
         ev: &mut Evaluator,
@@ -1728,10 +2114,35 @@ impl<'a> BootstrapVm<'a> {
         name: &'static str,
         args: Vec<Val>,
     ) -> Result<Vec<Val>, EvalError> {
+        if name == "__deferred_rt_slot" {
+            let Some(&slot) = self.deferred_rt_slots.get(&id) else {
+                return Err(EvalError::Runtime(
+                    "[string \"luraph\"]:1: attempt to call a nil value".into(),
+                ));
+            };
+            // If this outer-table slot was already resolved earlier, dispatch directly.
+            let existing = self.outer_table.borrow().raw_get_int(slot);
+            if let Val::Builtin(bid) = existing {
+                return self.call_value_sync(ev, Val::Builtin(bid), args);
+            }
+            let inferred = infer_deferred_rt_builtin(&args, &self.unassigned_rt_builtins);
+            if let Some(bid) = inferred {
+                self.unassigned_rt_builtins.retain(|&b| b != bid);
+                self.resolved_rt_builtins.insert(slot, bid);
+                let _ = self
+                    .outer_table
+                    .borrow_mut()
+                    .raw_set(Val::Num(slot as f64), Val::Builtin(bid));
+                return self.call_value_sync(ev, Val::Builtin(bid), args);
+            }
+                        return Err(EvalError::Runtime(
+                "[string \"luraph\"]:1: attempt to call a nil value".into(),
+            ));
+        }
         let Some(&kind) = self.env.host_fns.get(&id) else {
             return Err(EvalError::Runtime(format!("unknown HostFn #{}", id)));
         };
-        match kind {
+                match kind {
             HostFnKind::DebugInfo => self.exec_debug_info(args),
             HostFnKind::DebugGetinfo => {
                 let target = args.first().cloned().unwrap_or(Val::Nil);
@@ -1787,6 +2198,7 @@ impl<'a> BootstrapVm<'a> {
                         call_depth: 0,
                         c_call_depth: 0,
                         max_calls: LUAI_MAXCALLS,
+                        ast_eager: None,
                     },
                 );
                 let _ = self.resume_coro(ev, cid, args[1..].to_vec())?;
@@ -1818,6 +2230,7 @@ impl<'a> BootstrapVm<'a> {
                         call_depth: 0,
                         c_call_depth: 0,
                         max_calls: LUAI_MAXCALLS,
+                        ast_eager: None,
                     },
                 );
                 Ok(vec![Val::Thread(cid, false)])
@@ -1850,6 +2263,7 @@ impl<'a> BootstrapVm<'a> {
                         call_depth: 0,
                         c_call_depth: 0,
                         max_calls: LUAI_MAXCALLS,
+                        ast_eager: None,
                     },
                 );
                 Ok(vec![Val::Thread(cid, false)])
@@ -2154,7 +2568,8 @@ impl<'a> BootstrapVm<'a> {
             TmplVal::ConstCol(c, off) => self.decode_raw_const(ev, rt, pc, *c, *off),
             TmplVal::Reg(inner) => {
                 let r = self.eval_tmpl_i64(ev, rt, pc, inner).unwrap_or(0);
-                Ok(self.top_frame()?.regs.borrow().raw_get_int(r))
+                let v = self.top_frame()?.regs.borrow().raw_get_int(r);
+                                Ok(v)
             }
             TmplVal::Add(a, b) => {
                 let lv = self.eval_tmpl_val(ev, rt, pc, a)?;
@@ -2194,6 +2609,15 @@ impl<'a> BootstrapVm<'a> {
             TmplVal::RuntimeIndex(key_tv) => {
                 let kv = self.eval_tmpl_val(ev, rt, pc, key_tv)?;
                 let v = self.outer_table.borrow().raw_get(&kv);
+                if matches!(v, Val::Nil) {
+                    if let Some(slot) = kv.as_i64() {
+                        if !self.unassigned_rt_builtins.is_empty() && (0..=256).contains(&slot) {
+                            let hid = ev.next_id();
+                            self.deferred_rt_slots.insert(hid, slot);
+                            return Ok(Val::HostFn(hid, "__deferred_rt_slot"));
+                        }
+                                            }
+                }
                 Ok(v)
             }
             TmplVal::KeyReg(k) => {
@@ -2490,7 +2914,7 @@ impl<'a> BootstrapVm<'a> {
         l: Val,
         r: Val,
     ) -> Result<Val, EvalError> {
-        match op {
+                match op {
             IrBinOp::Add => ev.eval_binop_vals_hosted(BinOp::Add, l, r, Some(self)),
             IrBinOp::Sub => ev.eval_binop_vals_hosted(BinOp::Sub, l, r, Some(self)),
             IrBinOp::Mul => ev.eval_binop_vals_hosted(BinOp::Mul, l, r, Some(self)),
@@ -2789,7 +3213,11 @@ impl<'a> BootstrapVm<'a> {
                     Val::Table(tbl_rc) if self.int_col_table_ids.contains(&tbl_rc.borrow().id)
                 );
                 if is_int_col_wipe {
-                    self.record_self_wipe_write()?;
+                    let old_v = match &t {
+                        Val::Table(tbl_rc) => tbl_rc.borrow().raw_get(&k),
+                        _ => Val::Nil,
+                    };
+                    self.record_self_wipe_write("int_col", &k, &old_v, &v)?;
                 }
                 ev.index_set_hosted(t, k, v, Some(self))
             }
@@ -3391,8 +3819,8 @@ impl<'a> BootstrapVm<'a> {
         ev: &Evaluator,
         closure_val: &Val,
         pid: ProtoId,
-    ) -> [Option<u32>; 2] {
-        let mut keys = [None, None];
+    ) -> [Option<u32>; 3] {
+        let mut keys = [None, None, None];
         let Some(cap) = ev.captured_protos.get(pid) else {
             return keys;
         };
@@ -3487,6 +3915,15 @@ impl<'a> BootstrapVm<'a> {
         self.enforce_user_halt = prev_halt;
         res
     }
+    /// Track a missing global lookup so callers (and the Stage-2.5 retry heuristic in
+    /// `main.rs`) can tell when a script unconditionally calls an executor-only global
+    /// such as `getgenv`.
+    fn record_nil_global(&mut self, name: &str) {
+        if self.recent_nil_lookups.len() >= 12 {
+            self.recent_nil_lookups.remove(0);
+        }
+        self.recent_nil_lookups.push(format!("G[{}]", name));
+    }
 }
 
 impl<'a> EvalHost for BootstrapVm<'a> {
@@ -3497,6 +3934,9 @@ impl<'a> EvalHost for BootstrapVm<'a> {
         pid: ProtoId,
         args: Vec<Val>,
     ) -> Result<Vec<Val>, EvalError> {
+        if self.proto_needs_ast_fallback(ev, pid) {
+            return self.exec_vm_proto_ast_fallback(ev, closure, pid, args);
+        }
         let base_depth = self.cur_coro()?.frames.len();
         self.push_vm_frame(ev, closure, pid, args, base_depth)?;
         self.run_vm_until(ev, base_depth)
@@ -3575,10 +4015,54 @@ impl<'a> EvalHost for BootstrapVm<'a> {
     fn get_global(&mut self, _ev: &mut Evaluator, name: &str) -> Option<Val> {
         let v = self.env.env_table.borrow().raw_get_str(name.as_bytes());
         if matches!(v, Val::Nil) {
+            self.record_nil_global(name);
             None
         } else {
             Some(v)
         }
+    }
+
+    fn env_index_get(&mut self, ev: &mut Evaluator, key: Val) -> Option<Result<Val, EvalError>> {
+        // A captured `getfenv()` sentinel denotes the global environment. Resolve reads
+        // against the emulated Roblox env table (missing globals read as nil).
+        let has_mt = self.env.env_table.borrow().metatable.is_some();
+        if has_mt {
+            let env_rc = self.env.env_table.clone();
+            let res = ev.index_get_hosted(Val::Table(env_rc), key.clone(), Some(self));
+            if let Ok(Val::Nil) = &res {
+                if let Val::Str(bs) = &key {
+                    self.record_nil_global(&String::from_utf8_lossy(bs));
+                }
+            }
+            return Some(res);
+        }
+        let res = self.env.env_table.borrow().raw_get(&key);
+        if matches!(res, Val::Nil) {
+            if let Val::Str(bs) = &key {
+                self.record_nil_global(&String::from_utf8_lossy(bs));
+            }
+        }
+        Some(Ok(res))
+    }
+
+    fn env_index_set(
+        &mut self,
+        ev: &mut Evaluator,
+        key: Val,
+        val: Val,
+    ) -> Option<Result<(), EvalError>> {
+        let has_mt = self.env.env_table.borrow().metatable.is_some();
+        if has_mt {
+            let env_rc = self.env.env_table.clone();
+            return Some(ev.index_set_hosted(Val::Table(env_rc), key, val, Some(self)));
+        }
+        Some(
+            self.env
+                .env_table
+                .borrow_mut()
+                .raw_set(key, val)
+                .map_err(EvalError::Runtime),
+        )
     }
 
     fn push_native_frame(&mut self, callee: Val) -> Result<(), EvalError> {
@@ -3666,13 +4150,17 @@ pub fn unpack_user_chunk_detailed<'a>(
         let fac = lifted_factories
             .get(&cap.factory_key)
             .ok_or_else(|| (UnpackError::NoSecondChunk, FallbackHints::default()))?;
-        let cidx = fac
-            .roles
-            .chunk_arg_idx
-            .ok_or_else(|| (UnpackError::NoSecondChunk, FallbackHints::default()))?;
+        let cidx = match fac.roles.chunk_arg_idx {
+            Some(i) => i,
+            None => {
+                return Err((UnpackError::NoSecondChunk, FallbackHints::default()));
+            }
+        };
         match cap.factory_args.get(cidx) {
             Some(Val::Table(t)) => t.borrow().id,
-            _ => return Err((UnpackError::NoSecondChunk, FallbackHints::default())),
+            _ => {
+                return Err((UnpackError::NoSecondChunk, FallbackHints::default()));
+            }
         }
     };
 
@@ -3684,7 +4172,7 @@ pub fn unpack_user_chunk_detailed<'a>(
     session.evaluator.max_steps = session.evaluator.steps.saturating_add(120_000_000);
 
     let push_res = vm.push_vm_frame(&mut session.evaluator, root_c, root_pid, Vec::new(), 0);
-    let exec_res = match push_res {
+    let exec_res: Result<Vec<Val>, EvalError> = match push_res {
         Ok(()) => vm.run_vm_until(&mut session.evaluator, 0),
         Err(e) => Err(e),
     };
@@ -3695,7 +4183,6 @@ pub fn unpack_user_chunk_detailed<'a>(
                 .user_root_captured
                 .clone()
                 .unwrap_or((user_pid, Val::Nil, None));
-
             // Collect all Chunk-1 bootstrap proto IDs so Stage 6 can hide them unless `--keep-bootstrap`!
             let mut bootstrap_proto_ids = HashSet::new();
             for cap in &session.evaluator.captured_protos {
@@ -3912,6 +4399,714 @@ fn const_to_val(c: &ConstVal) -> Val {
     }
 }
 
+fn tmpl_val_reads_col(v: &TmplVal, col: u8) -> bool {
+    match v {
+        TmplVal::IntCol(c, _) => *c == col,
+        TmplVal::Reg(x)
+        | TmplVal::UpvalCell(x)
+        | TmplVal::UpvalRaw(x)
+        | TmplVal::RuntimeIndex(x)
+        | TmplVal::UnOp(_, x)
+        | TmplVal::UnpackPack(x) => tmpl_val_reads_col(x, col),
+        TmplVal::Add(a, b)
+        | TmplVal::Sub(a, b)
+        | TmplVal::Index(a, b)
+        | TmplVal::BinOp(_, a, b)
+        | TmplVal::UnpackPackFrom(a, b)
+        | TmplVal::UnpackRegRange(a, b) => {
+            tmpl_val_reads_col(a, col) || tmpl_val_reads_col(b, col)
+        }
+        TmplVal::BuiltinCall(_, args) => args.iter().any(|a| tmpl_val_reads_col(a, col)),
+        TmplVal::CallResult { func, args, .. } => {
+            tmpl_val_reads_col(func, col) || tmpl_call_args_reads_col(args, col)
+        }
+        TmplVal::ConstCol(_, _)
+        | TmplVal::Lit(_)
+        | TmplVal::Env
+        | TmplVal::Chunk
+        | TmplVal::VmInternal(_)
+        | TmplVal::RuntimeTable
+        | TmplVal::KeyReg(_)
+        | TmplVal::Vararg
+        | TmplVal::NewTable => false,
+    }
+}
+
+fn tmpl_call_args_reads_col(args: &TmplCallArgs, col: u8) -> bool {
+    match args {
+        TmplCallArgs::Fixed(vs) => vs.iter().any(|v| tmpl_val_reads_col(v, col)),
+        TmplCallArgs::Range { base, count } => {
+            tmpl_val_reads_col(base, col) || tmpl_val_reads_col(count, col)
+        }
+        TmplCallArgs::RangeWithPack { fixed, pack_reg } => {
+            fixed.iter().any(|v| tmpl_val_reads_col(v, col)) || tmpl_val_reads_col(pack_reg, col)
+        }
+        TmplCallArgs::RangeOpen {
+            base,
+            fixed_count,
+            pack_reg,
+        } => {
+            tmpl_val_reads_col(base, col)
+                || tmpl_val_reads_col(fixed_count, col)
+                || tmpl_val_reads_col(pack_reg, col)
+        }
+    }
+}
+
+fn tmpl_call_rets_reads_col(rets: &TmplCallRets, col: u8) -> bool {
+    match rets {
+        TmplCallRets::None => false,
+        TmplCallRets::Single(v) | TmplCallRets::Pack(v) => tmpl_val_reads_col(v, col),
+        TmplCallRets::Multi(vs) => vs.iter().any(|v| tmpl_val_reads_col(v, col)),
+        TmplCallRets::Range { base, count } => {
+            tmpl_val_reads_col(base, col) || tmpl_val_reads_col(count, col)
+        }
+    }
+}
+
+fn tmpl_ret_vals_reads_col(rv: &TmplReturnVals, col: u8) -> bool {
+    match rv {
+        TmplReturnVals::Empty => false,
+        TmplReturnVals::Fixed(vs) => vs.iter().any(|v| tmpl_val_reads_col(v, col)),
+        TmplReturnVals::Range { base, end } => {
+            tmpl_val_reads_col(base, col) || tmpl_val_reads_col(end, col)
+        }
+        TmplReturnVals::Pack(v) => tmpl_val_reads_col(v, col),
+        TmplReturnVals::FixedPlusPack { fixed, pack_reg } => {
+            fixed.iter().any(|v| tmpl_val_reads_col(v, col)) || tmpl_val_reads_col(pack_reg, col)
+        }
+    }
+}
+
+fn tmpl_cond_reads_col(cond: &TmplCond, col: u8) -> bool {
+    match cond {
+        TmplCond::Truthy(v) | TmplCond::Falsy(v) => tmpl_val_reads_col(v, col),
+        TmplCond::Cmp { lhs, rhs, .. } => {
+            tmpl_val_reads_col(lhs, col) || tmpl_val_reads_col(rhs, col)
+        }
+    }
+}
+
+fn semantics_reads_col(sem: &VmHandlerSemantics, col: u8) -> bool {
+    match sem {
+        VmHandlerSemantics::Nop => false,
+        VmHandlerSemantics::DispatchSwitch {
+            disp_col, pc_col, ..
+        } => col == *disp_col || col == *pc_col,
+        VmHandlerSemantics::XorshiftBlockDecrypt {
+            start_col,
+            len_col,
+            seed_source,
+            ..
+        } => {
+            col == *start_col
+                || col == *len_col
+                || matches!(
+                    seed_source,
+                    crate::vm::SeedSource::Col(c) | crate::vm::SeedSource::ColXorKey { col: c, .. }
+                        if *c == col
+                )
+        }
+        VmHandlerSemantics::LazyBufferXor {
+            const_id_col,
+            key_source,
+            ..
+        } => {
+            col == *const_id_col
+                || matches!(
+                    key_source,
+                    crate::vm::SeedSource::Col(c) | crate::vm::SeedSource::ColXorKey { col: c, .. }
+                        if *c == col
+                )
+        }
+        VmHandlerSemantics::DynamicOpUnpack { .. } | VmHandlerSemantics::Unlifted(_) => true,
+        VmHandlerSemantics::Generic { ops, term, .. } => {
+            let in_ops = ops.iter().any(|op| match op {
+                TmplOp::Move { dst, src } => {
+                    tmpl_val_reads_col(dst, col) || tmpl_val_reads_col(src, col)
+                }
+                TmplOp::MoveDyn {
+                    dst_base,
+                    dst_off,
+                    src,
+                } => {
+                    tmpl_val_reads_col(dst_base, col)
+                        || tmpl_val_reads_col(dst_off, col)
+                        || tmpl_val_reads_col(src, col)
+                }
+                TmplOp::LoadGlobal { dst, key } => {
+                    tmpl_val_reads_col(dst, col) || tmpl_val_reads_col(key, col)
+                }
+                TmplOp::SetGlobal { key, val } => {
+                    tmpl_val_reads_col(key, col) || tmpl_val_reads_col(val, col)
+                }
+                TmplOp::GetTable { dst, tbl, key } => {
+                    tmpl_val_reads_col(dst, col)
+                        || tmpl_val_reads_col(tbl, col)
+                        || tmpl_val_reads_col(key, col)
+                }
+                TmplOp::SetTable { tbl, key, val } => {
+                    tmpl_val_reads_col(tbl, col)
+                        || tmpl_val_reads_col(key, col)
+                        || tmpl_val_reads_col(val, col)
+                }
+                TmplOp::NewTable { dst }
+                | TmplOp::ForNumPrep { base_reg: dst }
+                | TmplOp::GetKey { dst, .. } => tmpl_val_reads_col(dst, col),
+                TmplOp::SetList {
+                    tbl_reg,
+                    start_reg,
+                    count,
+                    offset,
+                    vararg_reg,
+                } => {
+                    tmpl_val_reads_col(tbl_reg, col)
+                        || tmpl_val_reads_col(start_reg, col)
+                        || tmpl_val_reads_col(count, col)
+                        || tmpl_val_reads_col(offset, col)
+                        || vararg_reg
+                            .as_ref()
+                            .map_or(false, |v| tmpl_val_reads_col(v, col))
+                }
+                TmplOp::BinOp { dst, lhs, rhs, .. } => {
+                    tmpl_val_reads_col(dst, col)
+                        || tmpl_val_reads_col(lhs, col)
+                        || tmpl_val_reads_col(rhs, col)
+                }
+                TmplOp::UnOp { dst, val, .. } => {
+                    tmpl_val_reads_col(dst, col) || tmpl_val_reads_col(val, col)
+                }
+                TmplOp::BuiltinCall { dst, args, .. } => {
+                    dst.as_ref().map_or(false, |v| tmpl_val_reads_col(v, col))
+                        || args.iter().any(|a| tmpl_val_reads_col(a, col))
+                }
+                TmplOp::MethodPrep {
+                    dst_base,
+                    obj,
+                    method,
+                } => {
+                    tmpl_val_reads_col(dst_base, col)
+                        || tmpl_val_reads_col(obj, col)
+                        || tmpl_val_reads_col(method, col)
+                }
+                TmplOp::Call { func, args, rets } => {
+                    tmpl_val_reads_col(func, col)
+                        || tmpl_call_args_reads_col(args, col)
+                        || tmpl_call_rets_reads_col(rets, col)
+                }
+                TmplOp::PackRange {
+                    dst,
+                    start_reg,
+                    end_reg,
+                } => {
+                    tmpl_val_reads_col(dst, col)
+                        || tmpl_val_reads_col(start_reg, col)
+                        || tmpl_val_reads_col(end_reg, col)
+                }
+                TmplOp::PackSlice {
+                    dst,
+                    src_pack_reg,
+                    start_idx,
+                } => {
+                    tmpl_val_reads_col(dst, col)
+                        || tmpl_val_reads_col(src_pack_reg, col)
+                        || tmpl_val_reads_col(start_idx, col)
+                }
+                TmplOp::VarargLoad {
+                    base_reg, count, ..
+                }
+                | TmplOp::ForGenPrep {
+                    base_reg,
+                    var_count: count,
+                } => tmpl_val_reads_col(base_reg, col) || tmpl_val_reads_col(count, col),
+                TmplOp::GetUpval { dst, idx, .. } => {
+                    tmpl_val_reads_col(dst, col) || tmpl_val_reads_col(idx, col)
+                }
+                TmplOp::SetUpval { idx, val, .. } => {
+                    tmpl_val_reads_col(idx, col) || tmpl_val_reads_col(val, col)
+                }
+                TmplOp::GetUpvalTable { dst, idx, key, .. } => {
+                    tmpl_val_reads_col(dst, col)
+                        || tmpl_val_reads_col(idx, col)
+                        || tmpl_val_reads_col(key, col)
+                }
+                TmplOp::SetUpvalTable { idx, key, val, .. } => {
+                    tmpl_val_reads_col(idx, col)
+                        || tmpl_val_reads_col(key, col)
+                        || tmpl_val_reads_col(val, col)
+                }
+                TmplOp::NewClosure {
+                    dst_col,
+                    proto_col,
+                    desc_col,
+                    ..
+                } => col == *dst_col || col == *proto_col || col == *desc_col,
+                TmplOp::CloseUpvals { regs } => regs.iter().any(|r| tmpl_val_reads_col(r, col)),
+                TmplOp::SetKey { val, .. } => tmpl_val_reads_col(val, col),
+                TmplOp::ForPop => false,
+                TmplOp::ClearRegs { start, end } => {
+                    tmpl_val_reads_col(start, col) || tmpl_val_reads_col(end, col)
+                }
+                TmplOp::UnpackToRegs {
+                    src_reg,
+                    start_idx,
+                    end_idx,
+                    dst_base,
+                } => {
+                    tmpl_val_reads_col(src_reg, col)
+                        || tmpl_val_reads_col(start_idx, col)
+                        || tmpl_val_reads_col(end_idx, col)
+                        || tmpl_val_reads_col(dst_base, col)
+                }
+            });
+            if in_ops {
+                return true;
+            }
+            match term {
+                TmplTerm::Fallthrough => false,
+                TmplTerm::Jump(v) | TmplTerm::JumpReg(v) => tmpl_val_reads_col(v, col),
+                TmplTerm::CondJump {
+                    cond,
+                    then_target,
+                    else_target,
+                } => {
+                    tmpl_cond_reads_col(cond, col)
+                        || then_target
+                            .as_ref()
+                            .map_or(false, |v| tmpl_val_reads_col(v, col))
+                        || else_target
+                            .as_ref()
+                            .map_or(false, |v| tmpl_val_reads_col(v, col))
+                }
+                TmplTerm::ForNumStep {
+                    var_reg,
+                    body_target,
+                    exit_target,
+                } => {
+                    tmpl_val_reads_col(var_reg, col)
+                        || tmpl_val_reads_col(body_target, col)
+                        || tmpl_val_reads_col(exit_target, col)
+                }
+                TmplTerm::ForGenStep {
+                    base_reg,
+                    body_target,
+                    exit_target,
+                    ..
+                } => {
+                    tmpl_val_reads_col(base_reg, col)
+                        || tmpl_val_reads_col(body_target, col)
+                        || tmpl_val_reads_col(exit_target, col)
+                }
+                TmplTerm::Return(rv) => tmpl_ret_vals_reads_col(rv, col),
+                TmplTerm::TailCall { func, args } => {
+                    tmpl_val_reads_col(func, col) || tmpl_call_args_reads_col(args, col)
+                }
+            }
+        }
+    }
+}
+
+fn has_unresolved_salts_or_disps(lifted_factories: &HashMap<String, LiftedVmFactory>) -> bool {
+    for fac in lifted_factories.values() {
+        if fac.dispatchers.contains_key(&crate::vm::UNRESOLVED_DISP_ID) {
+            return true;
+        }
+        for disp in fac.dispatchers.values() {
+            for h in disp.handlers.values() {
+                if let VmHandlerSemantics::DynamicOpUnpack { patches, .. } = h {
+                    if patches.iter().any(|p| p.salt_const_id.is_some()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_salt_locs(
+    lifted_factories: &HashMap<String, LiftedVmFactory>,
+    cid: i64,
+) -> Vec<(String, u32, u32, usize)> {
+    let mut locs = Vec::new();
+    for (fk, fac) in lifted_factories {
+        for (&did, disp) in &fac.dispatchers {
+            for (&op, h) in &disp.handlers {
+                if let VmHandlerSemantics::DynamicOpUnpack { patches, .. } = h {
+                    for (pi, p) in patches.iter().enumerate() {
+                        if p.salt_const_id == Some(cid) {
+                            locs.push((fk.clone(), did, op, pi));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    locs
+}
+
+fn set_salt_at_locs(
+    lifted_factories: &mut HashMap<String, LiftedVmFactory>,
+    locs: &[(String, u32, u32, usize)],
+    salt: u32,
+    marker: Option<i64>,
+) {
+    for (fk, did, op, pi) in locs {
+        if let Some(fac) = lifted_factories.get_mut(fk) {
+            if let Some(disp) = fac.dispatchers.get_mut(did) {
+                if let Some(VmHandlerSemantics::DynamicOpUnpack { patches, .. }) =
+                    disp.handlers.get_mut(op)
+                {
+                    if let Some(p) = patches.get_mut(*pi) {
+                        p.const_xor = salt;
+                        p.salt_const_id = marker;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_disp_aliases(
+    lifted_factories: &mut HashMap<String, LiftedVmFactory>,
+    aliases: &HashMap<String, u32>,
+) {
+    for (fk, &real_id) in aliases {
+        if let Some(fac) = lifted_factories.get_mut(fk) {
+            if !fac.dispatchers.contains_key(&real_id) {
+                if let Some(mut disp) = fac.dispatchers.remove(&crate::vm::UNRESOLVED_DISP_ID) {
+                    disp.disp_id = real_id;
+                    fac.dispatchers.insert(real_id, disp);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    GoalReached,
+    NextSalt(i64),
+    StepLimit,
+    Finished,
+    Error,
+}
+
+impl ProbeOutcome {
+    fn rank(self) -> u8 {
+        match self {
+            ProbeOutcome::GoalReached => 3,
+            ProbeOutcome::NextSalt(_) => 2,
+            ProbeOutcome::StepLimit => 1,
+            // Do NOT rank a premature `Finished` (accidental `return` opcode!) above `Error`:
+            // break ties between `Finished` and `Error` strictly by `distinct_pcs` & `steps`!
+            ProbeOutcome::Finished | ProbeOutcome::Error => 0,
+        }
+    }
+}
+
+fn infer_deferred_rt_builtin(args: &[Val], unassigned: &[BuiltinId]) -> Option<BuiltinId> {
+    if args.len() == 1 && matches!(args[0], Val::Thread(..)) {
+        if unassigned.contains(&BuiltinId::CoroutineStatus) {
+            return Some(BuiltinId::CoroutineStatus);
+        }
+    }
+    if args.len() == 1 && matches!(args[0], Val::Table(..)) {
+        if unassigned.contains(&BuiltinId::Pairs) {
+            return Some(BuiltinId::Pairs);
+        }
+        if unassigned.contains(&BuiltinId::Ipairs) {
+            return Some(BuiltinId::Ipairs);
+        }
+    }
+    if unassigned.contains(&BuiltinId::Assert)
+        && ((args.len() >= 2 && matches!(args[1], Val::Str(..)))
+            || matches!(
+                args.first(),
+                Some(Val::Builtin(_) | Val::Closure(_) | Val::HostFn(_, _) | Val::Bool(_) | Val::Nil)
+            ))
+    {
+        return Some(BuiltinId::Assert);
+    }
+    if unassigned.len() == 1 {
+        return Some(unassigned[0]);
+    }
+    None
+}
+
+fn run_salt_probe_once(
+    pristine: &Stage2Session,
+    lifted_factories: &HashMap<String, LiftedVmFactory>,
+    max_vm_steps: u64,
+    executor_globals: bool,
+) -> (
+    ProbeOutcome,
+    usize,
+    u64,
+    HashMap<String, u32>,
+    HashMap<i64, BuiltinId>,
+    String,
+) {
+    let mut session = pristine.deep_clone();
+    let Some(root_pid) = session.root_proto_id else {
+        return (
+            ProbeOutcome::Error,
+            0,
+            0,
+            HashMap::new(),
+            HashMap::new(),
+            String::new(),
+        );
+    };
+    let Some(Val::Closure(root_c)) = session.root_closure.clone() else {
+        return (
+            ProbeOutcome::Error,
+            0,
+            0,
+            HashMap::new(),
+            HashMap::new(),
+            String::new(),
+        );
+    };
+    let chunk1_id = {
+        let Some(cap) = session.evaluator.captured_protos.get(root_pid) else {
+            return (
+                ProbeOutcome::Error,
+                0,
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                String::new(),
+            );
+        };
+        let Some(fac) = lifted_factories.get(&cap.factory_key) else {
+            return (
+                ProbeOutcome::Error,
+                0,
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                String::new(),
+            );
+        };
+        let Some(cidx) = fac.roles.chunk_arg_idx else {
+            return (
+                ProbeOutcome::Error,
+                0,
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                String::new(),
+            );
+        };
+        match cap.factory_args.get(cidx) {
+            Some(Val::Table(t)) => t.borrow().id,
+            _ => {
+                return (
+                    ProbeOutcome::Error,
+                    0,
+                    0,
+                    HashMap::new(),
+                    HashMap::new(),
+                    String::new(),
+                )
+            }
+        }
+    };
+
+    let mut vm = BootstrapVm::new(&mut session, lifted_factories, chunk1_id);
+    if executor_globals {
+        vm.env.enable_executor_globals(&mut session.evaluator);
+    }
+    vm.max_vm_steps = max_vm_steps;
+    vm.probe_unknown_salt = true;
+    vm.visited_pcs = Some(HashSet::new());
+    session.evaluator.max_steps = session.evaluator.steps.saturating_add(4_000_000);
+
+    let res = match vm.push_vm_frame(&mut session.evaluator, root_c, root_pid, Vec::new(), 0) {
+        Ok(()) => vm.run_vm_until(&mut session.evaluator, 0),
+        Err(e) => Err(e),
+    };
+
+    let distinct = vm.visited_pcs.as_ref().map_or(0, HashSet::len);
+    let steps = vm.vm_steps;
+    let aliases = vm.observed_disp_aliases;
+    let resolved_rt = vm.resolved_rt_builtins;
+    let nil_ctx = if vm.recent_nil_lookups.is_empty() {
+        String::new()
+    } else {
+        format!(" nil=[{}]", vm.recent_nil_lookups.join(","))
+    };
+    let mut err_diag = String::new();
+    let outcome = match res {
+        Err(EvalError::UserEntryReached(_)) => ProbeOutcome::GoalReached,
+        Err(EvalError::StepLimitExceeded) => ProbeOutcome::StepLimit,
+        Ok(_) => ProbeOutcome::Finished,
+        Err(EvalError::Runtime(ref msg)) => {
+            if let Some(rest) = msg.strip_prefix("__PROBE_DYN_SALT__:") {
+                if let Ok(cid) = rest.parse::<i64>() {
+                    ProbeOutcome::NextSalt(cid)
+                } else {
+                    err_diag = format!("{}{}", msg, nil_ctx);
+                    ProbeOutcome::Error
+                }
+            } else if msg.starts_with("remote HTTP request blocked (") && !msg.contains("<unknown>")
+            {
+                ProbeOutcome::GoalReached
+            } else {
+                err_diag = format!("{}{}", msg, nil_ctx);
+                ProbeOutcome::Error
+            }
+        }
+        Err(e) => {
+            err_diag = format!("{}{}", e, nil_ctx);
+            ProbeOutcome::Error
+        }
+    };
+    (outcome, distinct, steps, aliases, resolved_rt, err_diag)
+}
+
+fn apply_resolved_rt_builtins(
+    session: &mut Stage2Session,
+    resolved: &HashMap<i64, BuiltinId>,
+) {
+    for (&slot, &bid) in resolved {
+        let _ = session
+            .outer_table
+            .borrow_mut()
+            .raw_set(Val::Num(slot as f64), Val::Builtin(bid));
+        session
+            .outer_roles
+            .insert(slot.to_string(), crate::deser::OuterEntryRole::Builtin(bid));
+    }
+}
+
+/// Automatically resolves any `UNRESOLVED_DISP_ID` selector (`if disp == consts[k]`),
+/// any synthetic deferred outer-table builtin slot (`m[87] -> assert`), and any
+/// 7-bit `DynamicOpUnpack` XOR salt (`consts[k]` in `0..=127`) left over from external hoisted
+/// constant tables, using fast bounded probes on `Stage2Session::deep_clone()`.
+/// Zero cost on normal files without unresolved salts/dispatchers/builtins.
+pub fn resolve_unknown_dyn_salts_and_disps(
+    pristine: &mut Stage2Session,
+    lifted_factories: &mut HashMap<String, LiftedVmFactory>,
+) {
+    let has_synth_builtins = pristine.outer_table.borrow().entries.iter().any(|(hk, _, v)| {
+        matches!((hk, v), (TableKeyVal::Int(k), Val::Builtin(_)) if *k <= -1000 && *k >= -2000)
+    });
+    if !has_unresolved_salts_or_disps(lifted_factories) && !has_synth_builtins {
+        return;
+    }
+    let mut use_exec = false;
+
+    for _round in 0..8 {
+        let (mut outcome, distinct, mut steps, mut aliases, mut rt_bi, diag) =
+            run_salt_probe_once(pristine, lifted_factories, 200_000, use_exec);
+        if !aliases.is_empty() {
+            apply_disp_aliases(lifted_factories, &aliases);
+        }
+        if !rt_bi.is_empty() {
+            apply_resolved_rt_builtins(pristine, &rt_bi);
+        }
+        // If we stopped after touching an executor global (e.g. `assert(identifyexecutor)` or `getgenv()`),
+        // flip `use_exec = true` and retry so any later unknown salt (e.g. `consts[188]`) is also reached!
+        if outcome == ProbeOutcome::Error
+            && !use_exec
+            && (diag.contains("attempt to call a nil value")
+                || diag.contains("G[identifyexecutor]")
+                || diag.contains("G[getgenv]")
+                || diag.contains("G[clonefunction]")
+                || diag.contains("assertion failed"))
+        {
+            let (o2, d2, s2, a2, r2, _dg2) =
+                run_salt_probe_once(pristine, lifted_factories, 200_000, true);
+            if o2.rank() > outcome.rank() || d2 > distinct {
+                use_exec = true;
+                outcome = o2;
+                steps = s2;
+                aliases = a2;
+                rt_bi = r2;
+                if !aliases.is_empty() {
+                    apply_disp_aliases(lifted_factories, &aliases);
+                }
+                if !rt_bi.is_empty() {
+                    apply_resolved_rt_builtins(pristine, &rt_bi);
+                }
+            }
+        }
+        let ProbeOutcome::NextSalt(cid) = outcome else {
+            break;
+        };
+
+        let locs = collect_salt_locs(lifted_factories, cid);
+        if locs.is_empty() {
+            break;
+        }
+
+        // Phase 1: fast probe across all 128 possible 7-bit salts!
+        let probe_budget = steps.saturating_add(4_000);
+        let mut results: Vec<(u32, ProbeOutcome, usize, u64, String)> = Vec::with_capacity(128);
+        let mut instant_win: Option<u32> = None;
+        for cand in 0..=127u32 {
+            set_salt_at_locs(lifted_factories, &locs, cand, None);
+            let (out, dpcs, st, al, _, dg) =
+                run_salt_probe_once(pristine, lifted_factories, probe_budget, use_exec);
+            if !al.is_empty() {
+                apply_disp_aliases(lifted_factories, &al);
+            }
+            set_salt_at_locs(lifted_factories, &locs, 0, Some(cid));
+            results.push((cand, out, dpcs, st, dg));
+            if out == ProbeOutcome::GoalReached {
+                instant_win = Some(cand);
+                break;
+            }
+        }
+
+        let winner = if let Some(w) = instant_win {
+            w
+        } else {
+            results.sort_by(|a, b| {
+                b.1.rank()
+                    .cmp(&a.1.rank())
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| b.3.cmp(&a.3))
+            });
+            let top_rank = results.first().map_or(0, |r| r.1.rank());
+            let close_count = results
+                .iter()
+                .take(12)
+                .filter(|r| r.1.rank() == top_rank && r.2 + 20 >= results[0].2)
+                .count();
+            if close_count > 1 && top_rank > 0 {
+                let cands: Vec<u32> = results.iter().take(close_count).map(|r| r.0).collect();
+                let mut res2: Vec<(u32, ProbeOutcome, usize, u64, String)> =
+                    Vec::with_capacity(cands.len());
+                let esc_budget = steps.saturating_add(40_000);
+                for cand in cands {
+                    set_salt_at_locs(lifted_factories, &locs, cand, None);
+                    let (out, dpcs, st, _, _, dg) =
+                        run_salt_probe_once(pristine, lifted_factories, esc_budget, use_exec);
+                    set_salt_at_locs(lifted_factories, &locs, 0, Some(cid));
+                    res2.push((cand, out, dpcs, st, dg));
+                    if out == ProbeOutcome::GoalReached {
+                        break;
+                    }
+                }
+                res2.sort_by(|a, b| {
+                    b.1.rank()
+                        .cmp(&a.1.rank())
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then_with(|| b.3.cmp(&a.3))
+                });
+                res2.first().map_or(0, |r| r.0)
+            } else {
+                results.first().map_or(0, |r| r.0)
+            }
+        };
+
+        set_salt_at_locs(lifted_factories, &locs, winner, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3948,19 +5143,19 @@ mod tests {
         a.jump_regs
             .entry((0, 1, 10))
             .or_default()
-            .push((42, [Some(1), Some(2)]));
-        a.dyn_keys.insert((0, 10), [Some(1), Some(2)]);
+            .push((42, [Some(1), Some(2), None]));
+        a.dyn_keys.insert((0, 10), [Some(1), Some(2), None]);
 
         let mut b = FallbackHints::default();
         b.jump_regs
             .entry((0, 1, 10))
             .or_default()
-            .push((42, [Some(1), Some(2)]));
+            .push((42, [Some(1), Some(2), None]));
         b.jump_regs
             .entry((0, 1, 10))
             .or_default()
-            .push((99, [Some(1), Some(2)]));
-        b.dyn_keys.insert((0, 20), [Some(3), None]);
+            .push((99, [Some(1), Some(2), None]));
+        b.dyn_keys.insert((0, 20), [Some(3), None, None]);
 
         a.merge(b);
         assert!(!a.is_empty());
