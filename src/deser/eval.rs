@@ -415,6 +415,18 @@ impl Evaluator {
     #[inline]
     fn tick(&mut self) -> Result<(), EvalError> {
         self.steps += 1;
+        if (self.steps & 0x1FFFF) == 0 && crate::progress::is_stage2_active() {
+            crate::progress::emit_step_curve(
+                13,
+                12,
+                self.steps,
+                1_500_000,
+                &format!(
+                    "Stage 2: Deserializing payload ({:.2}M steps)",
+                    self.steps as f64 / 1_000_000.0
+                ),
+            );
+        }
         if self.steps > self.max_steps {
             Err(EvalError::StepLimitExceeded)
         } else {

@@ -248,6 +248,15 @@ fn build_module_cfg_inner<'a>(
             if !keep_bootstrap && pid != root_pid && bootstrap_ids.contains(&pid) {
                 continue;
             }
+            if crate::progress::is_enabled() {
+                let done = func_idx_by_pid.len();
+                let total = (done + worklist.len() + 1).max(1);
+                let pct = 64u8.saturating_add(((18 * done) / total).min(18) as u8);
+                crate::progress::emit(
+                    pct,
+                    &format!("Stage 4: Building CFG & SMC ({}/{} protos)", done, total),
+                );
+            }
             let Some(cap) = session.evaluator.captured_protos.get(pid).cloned() else {
                 continue;
             };

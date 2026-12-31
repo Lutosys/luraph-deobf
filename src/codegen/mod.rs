@@ -29,7 +29,15 @@ pub fn emit_module_luau(
     // 1. Collect module-wide mutated upvalues so read-only captured constants (e.g. `UDim2.new`, `task.spawn`, `fn_K`)
     //    propagate cleanly across calls while truly mutated upvalues stay conservatively sound!
     let mutated_upvals = collect_mutated_upvals(module);
-    for f in &mut module.funcs {
+    let total_funcs = module.funcs.len().max(1);
+    for (fi, f) in module.funcs.iter_mut().enumerate() {
+        if crate::progress::is_enabled() {
+            let pct = 85u8.saturating_add(((4 * (fi + 1)) / total_funcs).min(4) as u8);
+            crate::progress::emit(
+                pct,
+                &format!("Stage 6: Optimizing IR ({}/{} funcs)", fi + 1, total_funcs),
+            );
+        }
         if !stats.unpacked_chunk2 && is_vm_bootstrap_func(f, module.root_proto_id) {
             f.is_bootstrap = true;
         }
@@ -55,7 +63,14 @@ pub fn emit_module_luau(
     // 3. Structure every kept function
     let mut structured: Vec<StructuredFunc> = Vec::new();
     let mut root_func: Option<StructuredFunc> = None;
-    for f in &module.funcs {
+    for (fi, f) in module.funcs.iter().enumerate() {
+        if crate::progress::is_enabled() {
+            let pct = 89u8.saturating_add(((6 * (fi + 1)) / total_funcs).min(6) as u8);
+            crate::progress::emit(
+                pct,
+                &format!("Stage 7: Structuring CFG ({}/{} funcs)", fi + 1, total_funcs),
+            );
+        }
         let sem = sem_map.get(&f.proto_id);
         if f.proto_id == module.root_proto_id {
             root_func = Some(structure_func(f, proto_names.clone(), sem));
@@ -64,6 +79,7 @@ pub fn emit_module_luau(
         }
     }
     structured.sort_by_key(|f| f.proto_id);
+    crate::progress::emit(96, "Stage 8: Emitting Luau source");
 
     // 3b. Partition non-root protos into:
     //     - lexically nested closures emitted inline at their `OutExpr::Closure` creation sites (binding real parent upvalues),

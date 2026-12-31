@@ -5,6 +5,7 @@ pub mod deser;
 pub mod ir;
 pub mod luau;
 pub mod opt;
+pub mod progress;
 pub mod roblox_api;
 pub mod roblox_enums;
 pub mod stage1;

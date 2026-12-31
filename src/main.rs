@@ -13,6 +13,7 @@ use luraph_deobf::cfg::{
 use luraph_deobf::codegen::{emit_module_luau, format_vm_isa_report, CodegenOptions};
 use luraph_deobf::deser::deserialize_stage2;
 use luraph_deobf::deser::extract::classify_outer_table;
+use luraph_deobf::progress;
 use luraph_deobf::stage1::{
     classify_and_unpack, extract_outer_setmetatable, normalize_stage2_chunk,
     parse_luau_with_recovery, SampleKind,
@@ -30,11 +31,12 @@ struct CliArgs {
     no_unpack: bool,
     jobs: usize,
     stats: bool,
+    progress: bool,
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: luraph_deobf <input.lua|dir> [-o <out_file|out_dir>] [--dump-stage2] [--dump-disasm] [--dump-ir] [--keep-bootstrap] [--no-unpack] [--jobs N] [--stats]"
+        "Usage: luraph_deobf <input.lua|dir> [-o <out_file|out_dir>] [--dump-stage2] [--dump-disasm] [--dump-ir] [--keep-bootstrap] [--no-unpack] [--jobs N] [--stats] [--progress]"
     );
 }
 
@@ -56,6 +58,7 @@ fn parse_args() -> Result<CliArgs, String> {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut stats = false;
+    let mut progress_flag = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -83,6 +86,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     .max(1);
             }
             "--stats" => stats = true,
+            "--progress" => progress_flag = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag '{}'", flag));
             }
@@ -108,6 +112,7 @@ fn parse_args() -> Result<CliArgs, String> {
         no_unpack,
         jobs,
         stats,
+        progress: progress_flag,
     })
 }
 
@@ -193,6 +198,8 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
             return res;
         }
     };
+    progress::reset();
+    progress::emit(2, "Parsing Luau source");
 
     let chunk = match parse_luau_with_recovery(&bytes) {
         Ok(c) => c,
@@ -203,22 +210,26 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
         }
     };
 
+    progress::emit(5, "Stage 1: Classifying & unpacking LZMA");
     let (stage2_chunk, ext_bc, stage2_bytes_opt, is_standalone) = match classify_and_unpack(&chunk) {
         Ok(SampleKind::Stage1Compressed {
             stage2_source,
             bytecode,
             ..
-        }) => match luraph_deobf::luau::parse(&stage2_source) {
-            Ok(mut c2) => {
-                normalize_stage2_chunk(&mut c2);
-                (c2, Some(bytecode), Some(stage2_source), false)
+        }) => {
+            progress::emit(9, "Stage 1: Parsing unpacked Stage-2 source");
+            match luraph_deobf::luau::parse(&stage2_source) {
+                Ok(mut c2) => {
+                    normalize_stage2_chunk(&mut c2);
+                    (c2, Some(bytecode), Some(stage2_source), false)
+                }
+                Err(e) => {
+                    res.diag = format!("Stage-2 Luau parse error: {}", e);
+                    res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    return res;
+                }
             }
-            Err(e) => {
-                res.diag = format!("Stage-2 Luau parse error: {}", e);
-                res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                return res;
-            }
-        },
+        }
         Ok(SampleKind::Stage2Uncompressed) => (chunk, None, Some(bytes.clone()), false),
         Ok(SampleKind::Stage2Standalone) => (chunk, None, Some(bytes.clone()), true),
         Ok(SampleKind::UnsupportedNonLuraph { reason }) => {
@@ -285,7 +296,11 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
     }
 
     // Stage 2: Sandboxed Pure-Data Deserializer Seam
-    let mut session = match deserialize_stage2(&stage2_chunk, ext_bc.as_deref()) {
+    progress::emit(12, "Stage 2: Deserializing Stage-2 payload");
+    progress::set_stage2_active(true);
+    let deser_res = deserialize_stage2(&stage2_chunk, ext_bc.as_deref());
+    progress::set_stage2_active(false);
+    let mut session = match deser_res {
         Ok(s) => s,
         Err(deser_err) => {
             // Corrupted payload on disk (e.g. pendonym_f0e93f5a750a7fee.luau): still emit static VM ISA report!
@@ -318,8 +333,10 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
     };
 
     // Stage 3: AST-to-IR VM Handler Lifting
+    progress::emit(26, "Stage 3: Lifting VM factories");
     let mut lifted_factories = analyze_all_vm_factories(&session.vm_factories, &session.outer_roles);
     let pristine_session = if !cli.no_unpack {
+        progress::emit(30, "Stage 3: Resolving dynamic salts & dispatchers");
         let mut p = session.deep_clone();
         resolve_unknown_dyn_salts_and_disps(&mut p, &mut lifted_factories);
         // Copy any resolved deferred outer-table builtins back into the active session too!
@@ -328,14 +345,17 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
     } else {
         None
     };
-    
+
     // Stage 2.5 + Stage 4: Static Chunk-1 Unpacking (strictly halting before Chunk-2 user entry)
     // followed by Key-Aware Multi-Dispatcher CFG & Static SMC Resolution
     let (mut ir_module, native_pids, cfg_stats) = if cli.no_unpack {
+        progress::emit(64, "Stage 4: Building Chunk #1 CFG & SMC");
         build_module_cfg(&mut session, &lifted_factories)
     } else {
+        progress::emit(34, "Stage 2.5: Unpacking Chunk #2 bootstrap");
         match unpack_user_chunk_detailed(&mut session, &lifted_factories, false) {
             Ok((mut vm, report)) => {
+                progress::emit(63, "Stage 2.5: Chunk #2 unpacked");
                 build_module_cfg_with_vm(
                     &mut session,
                     &lifted_factories,
@@ -400,6 +420,7 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
                     } else {
                         Some(&fallback_hints)
                     };
+                    progress::emit(63, "Stage 4: Fallback to Chunk #1 CFG");
                     let (m, np, mut st) =
                         build_module_cfg_with_hints(&mut session, &lifted_factories, hints_ref);
                     st.unpack_note = Some(final_err);
@@ -410,6 +431,7 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
     };
 
     // Stage 5: Native / LPH_JIT CFF Unflattening
+    progress::emit(83, "Stage 5: Lifting native JIT/CFF protos");
     let native_funcs = lift_native_protos(&session, &native_pids);
         res.native_lifted = native_funcs.len();
     ir_module.funcs.extend(native_funcs);
@@ -456,6 +478,7 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
     }
 
     // Verify 100% Luau syntax validity via our own strict parser!
+    progress::emit(98, "Verifying Luau syntax (reparse)");
     match luraph_deobf::luau::parse(emitted.as_bytes()) {
         Ok(_) => res.reparse_ok = true,
         Err(e) => res.reparse_err = Some(format!("{}", e)),
@@ -476,6 +499,7 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
         res.stdout_payload = Some(emitted);
     }
 
+    progress::emit(100, "Complete");
     res.outcome = FileOutcome::DeobfOk;
     res.cfg_stats = cfg_stats;
     res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -491,6 +515,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if cli.progress {
+        progress::enable();
+    }
 
     let start = Instant::now();
     let is_dir_mode = cli.input.is_dir();

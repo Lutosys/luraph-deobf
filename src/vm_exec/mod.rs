@@ -733,6 +733,21 @@ impl<'a> BootstrapVm<'a> {
     ) -> Result<Vec<Val>, EvalError> {
         loop {
             self.vm_steps += 1;
+            if (self.vm_steps & 0xFFFF) == 0
+                && !self.probe_unknown_salt
+                && crate::progress::is_enabled()
+            {
+                crate::progress::emit_step_curve(
+                    35,
+                    26,
+                    self.vm_steps,
+                    450_000,
+                    &format!(
+                        "Stage 2.5: Unpacking Chunk #2 ({:.2}M VM steps)",
+                        self.vm_steps as f64 / 1_000_000.0
+                    ),
+                );
+            }
             if self.vm_steps > self.max_vm_steps {
                 let (stack, depth) = match self.cur_coro() {
                     Ok(co) => (
