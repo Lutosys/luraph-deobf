@@ -49,6 +49,11 @@ pub fn parse_luau_with_recovery(bytes: &[u8]) -> Result<Chunk, crate::luau::pars
     match crate::luau::parse(bytes) {
         Ok(mut chunk) => {
             normalize_stage2_chunk(&mut chunk);
+            if extract_outer_setmetatable(&chunk).is_none() {
+                if let Some(unwrapped) = try_unwrap_loadstring_source(&chunk) {
+                    chunk = unwrapped;
+                }
+            }
             let _ = resolve_hoisted_consts(&mut chunk);
             Ok(chunk)
         }
@@ -64,6 +69,88 @@ pub fn parse_luau_with_recovery(bytes: &[u8]) -> Result<Chunk, crate::luau::pars
             Err(orig_err)
         }
     }
+}
+
+/// Unwrap thin `local source = "<luraph>"; local fn = loadstring(source, ...); return fn()`
+/// string wrappers around a valid Luraph v15.2 payload.
+fn try_unwrap_loadstring_source(chunk: &Chunk) -> Option<Chunk> {
+    if chunk.stmts.is_empty() || chunk.stmts.len() > 24 {
+        return None;
+    }
+    let mut str_vars: HashMap<&str, &[u8]> = HashMap::new();
+    let mut cand_slices: Vec<&[u8]> = Vec::new();
+    for s in &chunk.stmts {
+        if let Stmt::Local { names, values } = s {
+            for (n, v) in names.iter().zip(values.iter()) {
+                if let Expr::Str(b) = v.strip_parens() {
+                    if b.len() > 1024 {
+                        str_vars.insert(n.as_str(), b.as_slice());
+                    }
+                }
+            }
+        }
+    }
+    fn collect_loadstring_args<'a>(
+        e: &'a Expr,
+        str_vars: &HashMap<&str, &'a [u8]>,
+        out: &mut Vec<&'a [u8]>,
+    ) {
+        match e.strip_parens() {
+            Expr::Call { func, args } => {
+                if matches!(func.as_ident(), Some("loadstring" | "load")) {
+                    if let Some(a0) = args.first() {
+                        match a0.strip_parens() {
+                            Expr::Str(b) if b.len() > 1024 => out.push(b.as_slice()),
+                            Expr::Ident(id) => {
+                                if let Some(&b) = str_vars.get(id.as_str()) {
+                                    out.push(b);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                collect_loadstring_args(func, str_vars, out);
+                for a in args {
+                    collect_loadstring_args(a, str_vars, out);
+                }
+            }
+            Expr::MethodCall { base, args, .. } => {
+                collect_loadstring_args(base, str_vars, out);
+                for a in args {
+                    collect_loadstring_args(a, str_vars, out);
+                }
+            }
+            Expr::Paren(inner) | Expr::UnOp { expr: inner, .. } => {
+                collect_loadstring_args(inner, str_vars, out);
+            }
+            Expr::BinOp { left, right, .. } => {
+                collect_loadstring_args(left, str_vars, out);
+                collect_loadstring_args(right, str_vars, out);
+            }
+            _ => {}
+        }
+    }
+    for s in &chunk.stmts {
+        match s {
+            Stmt::Local { values, .. } | Stmt::Assign { values, .. } | Stmt::Return(values) => {
+                for v in values {
+                    collect_loadstring_args(v, &str_vars, &mut cand_slices);
+                }
+            }
+            Stmt::Call(e) => collect_loadstring_args(e, &str_vars, &mut cand_slices),
+            _ => {}
+        }
+    }
+    for inner_bytes in cand_slices {
+        if let Ok(mut inner) = crate::luau::parse(inner_bytes) {
+            normalize_stage2_chunk(&mut inner);
+            if extract_outer_setmetatable(&inner).is_some() {
+                return Some(inner);
+            }
+        }
+    }
+    None
 }
 
 fn strip_stray_setmetatable_prefix(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -120,9 +207,31 @@ fn strip_stray_setmetatable_prefix(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Helper to consume either `local X = <expr>` (1 stmt) or split `local X; X = <expr>` (2 stmts).
+fn match_local_or_split_init<'a>(stmts: &'a [Stmt], pos: usize) -> Option<(&'a str, &'a Expr, usize)> {
+    match stmts.get(pos)? {
+        Stmt::Local { names, values } if names.len() == 1 && values.len() == 1 => {
+            Some((names[0].as_str(), &values[0], 1))
+        }
+        Stmt::Local { names, values } if names.len() == 1 && values.is_empty() => {
+            if let Some(Stmt::Assign { targets, values: avals }) = stmts.get(pos + 1) {
+                if targets.len() == 1
+                    && avals.len() == 1
+                    && targets[0].as_ident() == Some(names[0].as_str())
+                {
+                    return Some((names[0].as_str(), &avals[0], 2));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Normalize statement-style Luraph outer-table chunks of the form:
 ///   `local T = {}; T[k] = v; ...; local z = <mt_fn>(T, {}); local f = z.<entry>; local r = f(z); return r(...)`
-/// (or `return <mt_fn>(T, {}):<entry>()(...)`)
+/// (including split `local A; A = setmetatable; local T; T = {}; ...; local r; r = z:M();` and
+/// indexed calls `local r = z["M"](z);` or `return <mt_fn>(T, {}):<entry>()(...)`)
 /// into the canonical `return setmetatable({...}, {}):<entry>()(...)` AST so downstream stages
 /// treat both layouts uniformly.
 pub fn normalize_stage2_chunk(chunk: &mut Chunk) -> bool {
@@ -133,36 +242,36 @@ pub fn normalize_stage2_chunk(chunk: &mut Chunk) -> bool {
         return false;
     }
     // Skip optional leading helper alias declarations such as `local Npg = setmetatable;`
+    // or split `local Npg; Npg = setmetatable;`.
     let mut start_idx = 0usize;
-    while start_idx < chunk.stmts.len().min(8) {
-        match &chunk.stmts[start_idx] {
-            Stmt::Local { names, values } if names.len() == 1 && values.len() == 1 => {
-                match values[0].strip_parens() {
-                    Expr::Table(_) => break,
-                    Expr::Ident(_) | Expr::Field { .. } => {
-                        start_idx += 1;
-                    }
-                    _ => return false,
-                }
+    let mut alias_steps = 0usize;
+    while start_idx < chunk.stmts.len() && alias_steps < 8 {
+        let Some((_, val, step)) = match_local_or_split_init(&chunk.stmts, start_idx) else {
+            return false;
+        };
+        match val.strip_parens() {
+            Expr::Table(_) => break,
+            Expr::Ident(_) | Expr::Field { .. } => {
+                start_idx += step;
+                alias_steps += 1;
             }
             _ => return false,
         }
     }
-    if start_idx + 2 >= chunk.stmts.len() {
+    let Some((tname_ref, tbl_expr, tbl_step)) = match_local_or_split_init(&chunk.stmts, start_idx)
+    else {
+        return false;
+    };
+    let Expr::Table(init_fields) = tbl_expr.strip_parens() else {
+        return false;
+    };
+    let tname = tname_ref.to_string();
+    let mut fields = init_fields.clone();
+    let mut idx = start_idx + tbl_step;
+    if idx >= chunk.stmts.len() {
         return false;
     }
-    let (tname, mut fields) = match &chunk.stmts[start_idx] {
-        Stmt::Local { names, values } if names.len() == 1 && values.len() == 1 => {
-            if let Expr::Table(init_fields) = values[0].strip_parens() {
-                (names[0].clone(), init_fields.clone())
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
-    };
 
-    let mut idx = start_idx + 1;
     while idx < chunk.stmts.len() {
         match &chunk.stmts[idx] {
             Stmt::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
@@ -186,7 +295,8 @@ pub fn normalize_stage2_chunk(chunk: &mut Chunk) -> bool {
         return false;
     }
 
-    // Track tail locals: `local z = <fn>(T, {})`, `local f = z.<M>`, `local r = f(z)`
+    // Track tail locals: `local z = <fn>(T, {})`, `local f = z.<M>`, `local r = f(z)`,
+    // `local r = z:M()`, or `local r = z["M"](z)` (including split `local x; x = ...`).
     let mut mt_var: Option<String> = None;
     let mut method_var: Option<(String, String)> = None;
     let mut root_var: Option<(String, String)> = None;
@@ -202,23 +312,51 @@ pub fn normalize_stage2_chunk(chunk: &mut Chunk) -> bool {
         }
     };
 
-    for s in &chunk.stmts[idx..chunk.stmts.len() - 1] {
-        let Stmt::Local { names, values } = s else {
+    let extract_direct_method_call = |rhs: &Expr, mv: &str| -> Option<String> {
+        match rhs.strip_parens() {
+            Expr::MethodCall { base, method, args }
+                if base.as_ident() == Some(mv) && args.is_empty() =>
+            {
+                Some(method.clone())
+            }
+            Expr::Call { func, args } if args.len() == 1 && args[0].as_ident() == Some(mv) => {
+                match func.strip_parens() {
+                    Expr::Field { base, field } if base.as_ident() == Some(mv) => {
+                        Some(field.clone())
+                    }
+                    Expr::Index { base, key } if base.as_ident() == Some(mv) => {
+                        if let Expr::Str(s) = key.strip_parens() {
+                            Some(String::from_utf8_lossy(s).into_owned())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let tail_end = chunk.stmts.len() - 1;
+    let mut tpos = idx;
+    while tpos < tail_end {
+        let Some((lhs, rhs_raw, step)) = match_local_or_split_init(&chunk.stmts, tpos) else {
             return false;
         };
-        if names.len() != 1 || values.len() != 1 {
+        if tpos + step > tail_end {
             return false;
         }
-        let lhs = &names[0];
-        let rhs = values[0].strip_parens();
+        let rhs = rhs_raw.strip_parens();
+        tpos += step;
         if mt_var.is_none() && is_mt_wrap(rhs) {
-            mt_var = Some(lhs.clone());
+            mt_var = Some(lhs.to_string());
             continue;
         }
         if let Some(ref mv) = mt_var {
             if let Expr::Field { base, field } = rhs {
                 if base.as_ident() == Some(mv.as_str()) {
-                    method_var = Some((lhs.clone(), field.clone()));
+                    method_var = Some((lhs.to_string(), field.clone()));
                     continue;
                 }
             }
@@ -226,16 +364,14 @@ pub fn normalize_stage2_chunk(chunk: &mut Chunk) -> bool {
                 if base.as_ident() == Some(mv.as_str()) {
                     if let Expr::Str(s) = key.strip_parens() {
                         method_var =
-                            Some((lhs.clone(), String::from_utf8_lossy(s).into_owned()));
+                            Some((lhs.to_string(), String::from_utf8_lossy(s).into_owned()));
                         continue;
                     }
                 }
             }
-            if let Expr::MethodCall { base, method, args } = rhs {
-                if base.as_ident() == Some(mv.as_str()) && args.is_empty() {
-                    root_var = Some((lhs.clone(), method.clone()));
-                    continue;
-                }
+            if let Some(mname) = extract_direct_method_call(rhs, mv) {
+                root_var = Some((lhs.to_string(), mname));
+                continue;
             }
             if let Some((ref fvar, ref mname)) = method_var {
                 if let Expr::Call { func, args } = rhs {
@@ -243,7 +379,7 @@ pub fn normalize_stage2_chunk(chunk: &mut Chunk) -> bool {
                         && args.len() == 1
                         && args[0].as_ident() == Some(mv.as_str())
                     {
-                        root_var = Some((lhs.clone(), mname.clone()));
+                        root_var = Some((lhs.to_string(), mname.clone()));
                         continue;
                     }
                 }
@@ -260,44 +396,59 @@ pub fn normalize_stage2_chunk(chunk: &mut Chunk) -> bool {
     }
     let ret = ret_exprs[0].strip_parens();
     let entry_method: String = match ret {
-        Expr::Call { func, .. } => match func.strip_parens() {
-            Expr::Ident(id) => {
-                if let Some((ref rv, ref mname)) = root_var {
-                    if id == rv {
-                        mname.clone()
-                    } else {
-                        return false;
-                    }
+        Expr::Call { func, .. } => {
+            let f = func.strip_parens();
+            if let Some(mv) = mt_var.as_deref() {
+                if let Some(mname) = extract_direct_method_call(f, mv) {
+                    mname
                 } else {
-                    return false;
-                }
-            }
-            Expr::Call { func: f2, args: a2 } => {
-                if let (Some(ref mv), Some((ref fv, ref mname))) = (&mt_var, &method_var) {
-                    if f2.as_ident() == Some(fv.as_str())
-                        && a2.len() == 1
-                        && a2[0].as_ident() == Some(mv.as_str())
-                    {
-                        mname.clone()
-                    } else {
-                        return false;
+                    match f {
+                        Expr::Ident(id) => {
+                            if let Some((ref rv, ref mname)) = root_var {
+                                if id == rv {
+                                    mname.clone()
+                                } else {
+                                    return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                        Expr::Call { func: f2, args: a2 } => {
+                            if let Some((ref fv, ref mname)) = method_var {
+                                if f2.as_ident() == Some(fv.as_str())
+                                    && a2.len() == 1
+                                    && a2[0].as_ident() == Some(mv)
+                                {
+                                    mname.clone()
+                                } else {
+                                    return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                        Expr::MethodCall { base, method, .. } => {
+                            let base_s = base.strip_parens();
+                            if is_mt_wrap(base_s) || base_s.as_ident() == Some(mv) {
+                                method.clone()
+                            } else {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
-                } else {
-                    return false;
                 }
-            }
-            Expr::MethodCall { base, method, .. } => {
-                let base_s = base.strip_parens();
-                if is_mt_wrap(base_s)
-                    || mt_var.as_deref().is_some_and(|mv| base_s.as_ident() == Some(mv))
-                {
+            } else if let Expr::MethodCall { base, method, .. } = f {
+                if is_mt_wrap(base.strip_parens()) {
                     method.clone()
                 } else {
                     return false;
                 }
+            } else {
+                return false;
             }
-            _ => return false,
-        },
+        }
         Expr::MethodCall { base, method, .. } => {
             let base_s = base.strip_parens();
             if is_mt_wrap(base_s)
@@ -947,10 +1098,15 @@ fn try_parse_accum_leaf(
     reg_to_byte_idx: &HashMap<String, usize>,
     w0: u64,
 ) -> Option<[u64; 5]> {
-    // Find any sum expression with at least 4 weighted-diff terms (b1..b4)
+    // Find any sum expression with at least 4 weighted-diff terms (b1..b4),
+    // whether assigned to a local/var or passed directly as a buffer.writeu32 call argument.
     for s in leaf {
-        let values = match s {
-            Stmt::Local { values, .. } | Stmt::Assign { values, .. } => values,
+        let values: &[Expr] = match s {
+            Stmt::Local { values, .. } | Stmt::Assign { values, .. } => values.as_slice(),
+            Stmt::Call(expr) => match expr.strip_parens() {
+                Expr::Call { args, .. } | Expr::MethodCall { args, .. } => args.as_slice(),
+                _ => continue,
+            },
             _ => continue,
         };
         for sum_expr in values {

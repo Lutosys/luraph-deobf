@@ -447,6 +447,7 @@ impl<'a, 'b> StackBuilder<'a, 'b> {
             return Val::Nil;
         }
         let before = self.session.evaluator.steps;
+        let before_vm = self.vm.as_ref().map(|v| v.vm_steps).unwrap_or(0);
         let saved_max = self.session.evaluator.max_steps;
         self.session.evaluator.max_steps = before.saturating_add(MAX_SINGLE_CONST_EVAL_STEPS);
         let res = if let Some(ref mut vm) = self.vm {
@@ -456,7 +457,12 @@ impl<'a, 'b> StackBuilder<'a, 'b> {
         };
         self.session.evaluator.max_steps = saved_max;
         let dt_ev = self.session.evaluator.steps - before;
-        self.stats.const_eval_steps += dt_ev;
+        let dt_vm = self
+            .vm
+            .as_ref()
+            .map(|v| v.vm_steps.saturating_sub(before_vm))
+            .unwrap_or(0);
+        self.stats.const_eval_steps += dt_ev.saturating_add(dt_vm.saturating_mul(4));
         match res {
             Ok(v) => {
                 self.stats.const_ok += 1;
@@ -3327,7 +3333,7 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
                 self.site_pc, self.sp, nvars, dest_base
             ));
         };
-        if dest_base <= 0 || nvars <= 0 {
+        if dest_base <= 0 || dest_base > 65_536 || nvars <= 0 || nvars > 256 {
             return Err(format!("forgen step: invalid dest_base={} nvars={}", dest_base, nvars));
         }
         let base = self.sp - 4;

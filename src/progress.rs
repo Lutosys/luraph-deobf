@@ -60,6 +60,26 @@ pub fn emit(pct: u8, stage: &str) {
     }
 }
 
+/// Emit a stage label update while clamping percentage monotonically (`>= prev`).
+/// Used for coarse multi-step phases (probing, brute-force descriptor recovery) so live
+/// UIs reflect per-item progress even when multiple items share the same integer percentage.
+pub fn emit_stage(pct: u8, stage: &str) {
+    if !is_enabled() {
+        return;
+    }
+    let clamped = pct.min(100);
+    let eff = LAST_PCT.with(|c| {
+        let prev = c.get();
+        if clamped > prev {
+            c.set(clamped);
+            clamped
+        } else {
+            prev
+        }
+    });
+    eprintln!("@@PROGRESS {} {}", eff, stage);
+}
+
 /// Emit an asymptotic saturating progress update over `[base, base + span]` for step-bounded phases.
 pub fn emit_step_curve(base: u8, span: u8, steps: u64, half_life: u64, stage: &str) {
     if !is_enabled() {

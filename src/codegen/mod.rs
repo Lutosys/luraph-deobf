@@ -848,9 +848,9 @@ fn emit_stmt(
                 return;
             }
             write_indent(out, indent);
-            // Prefix `;` when LHS starts with `(` (parenthesized prefix expr) so Luau never parses it as calling the previous line!
+            // Prefix `;` when LHS starts with `(` (including nested `(expr)[k].f = v`) so Luau never parses it as calling the previous line!
             if let OutLhs::Index(base, _) = &targets[0] {
-                if !is_natural_prefix_expr(base) {
+                if starts_with_paren_prefix(base) {
                     out.push(';');
                 }
             }
@@ -878,13 +878,13 @@ fn emit_stmt(
             write_indent(out, indent);
             match e {
                 OutExpr::Call { func, .. } => {
-                    if !is_natural_prefix_expr(func) {
+                    if starts_with_paren_prefix(func) {
                         out.push(';');
                     }
                     emit_expr(out, e, 0, indent, upval_env, ctx);
                 }
                 OutExpr::MethodCall { obj, .. } => {
-                    if !is_natural_prefix_expr(obj) {
+                    if starts_with_paren_prefix(obj) {
                         out.push(';');
                     }
                     emit_expr(out, e, 0, indent, upval_env, ctx);
@@ -1084,6 +1084,24 @@ fn is_natural_prefix_expr(e: &OutExpr) -> bool {
             | OutExpr::Call { .. }
             | OutExpr::MethodCall { .. }
     )
+}
+
+/// True when emitting `e` as a prefix-expression receiver will begin with `(`,
+/// including nested chains such as `("s")[k].field` or `(expr):m()()`.
+fn starts_with_paren_prefix(e: &OutExpr) -> bool {
+    match e {
+        OutExpr::Var(_)
+        | OutExpr::Global(_)
+        | OutExpr::GlobalPath(_)
+        | OutExpr::Upval(_)
+        | OutExpr::Env
+        | OutExpr::Builtin(_)
+        | OutExpr::FnRef(_, _) => false,
+        OutExpr::Index { base, .. } => starts_with_paren_prefix(base),
+        OutExpr::Call { func, .. } => starts_with_paren_prefix(func),
+        OutExpr::MethodCall { obj, .. } => starts_with_paren_prefix(obj),
+        _ => true,
+    }
 }
 
 fn emit_prefix_expr(

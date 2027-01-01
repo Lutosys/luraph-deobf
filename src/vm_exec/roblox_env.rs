@@ -1,15 +1,35 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 
 thread_local! {
     static BUILTIN_GAME_ID: Cell<u64> = Cell::new(0);
+    static ALLOW_PRECHECK_HTTP: Cell<bool> = Cell::new(false);
+    static SCRIPT_KEY_OVERRIDE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Sets a built-in game profile's DataModel.GameId for subsequent Stage-2.5 environments
 /// on the current worker thread (keeps parallel corpus jobs isolated).
 pub fn set_builtin_game_id(id: Option<u64>) {
     BUILTIN_GAME_ID.with(|cell| cell.set(id.unwrap_or(0)));
+}
+
+/// Configure per-thread remote precheck HTTP support (`api.jnkie.com/api/v1/luascripts/precheck/`)
+/// and optional `SCRIPT_KEY` global (e.g. `"KEYLESS"`). Defaults to disabled in library calls so
+/// unit/integration tests remain offline and deterministic.
+pub fn set_precheck_config(allow_http: bool, script_key: Option<String>) {
+    ALLOW_PRECHECK_HTTP.with(|cell| cell.set(allow_http));
+    SCRIPT_KEY_OVERRIDE.with(|cell| *cell.borrow_mut() = script_key);
+}
+
+fn is_precheck_http_allowed() -> bool {
+    ALLOW_PRECHECK_HTTP.with(|cell| cell.get())
+}
+
+fn resolve_script_key() -> Option<String> {
+    SCRIPT_KEY_OVERRIDE.with(|cell| cell.borrow().clone())
 }
 
 fn resolve_data_model_place_id() -> u64 {
@@ -59,7 +79,23 @@ pub enum HostFnKind {
     Getgenv,
     Getrenv,
     Clonefunction,
+    Newcclosure,
     ClonedFn(u64),
+    CClosureWrap(u64),
+    Base64Encode,
+    Base64Decode,
+    SharedTableFn(&'static str),
+    IsFunctionHooked,
+    HookFunction,
+    GetConnections,
+    GetHui,
+    FsOp(&'static str),
+    ExecStub(&'static str),
+    OverlapParamsNew,
+    DateTimeCtor(&'static str),
+    DateTimeMethod(&'static str),
+    SettingsFn,
+    UserSettingsFn,
     Getrawmetatable,
     Setrawmetatable,
     Setreadonly,
@@ -162,6 +198,8 @@ pub struct MockInstance {
     pub parent: Option<u64>,
     pub size: (f64, f64, f64, f64),
     pub position: (f64, f64, f64, f64),
+    pub size3: (f64, f64, f64),
+    pub cframe: [f64; 12],
     pub control_points: Vec<Path2DCP>,
     pub children: Vec<u64>,
     pub tags: Vec<String>,
@@ -200,6 +238,24 @@ pub struct RobloxEnv {
     /// Separate `getrenv()` table & cloned-function targets for executor-targeted scripts
     pub renv_table: Option<Rc<RefCell<LuaTable>>>,
     pub cloned_fns: HashMap<u64, Val>,
+    pub hooked_fn_ids: std::collections::HashSet<u64>,
+    pub readonly_tables: std::collections::HashSet<u64>,
+    pub shared_table_frozen: HashMap<u64, bool>,
+    pub memory_category: String,
+    pub clock_start: std::time::Instant,
+    pub math_rng: u64,
+    pub teleport_settings: HashMap<String, Val>,
+    pub teleport_data: HashMap<u64, Val>,
+    pub tutorial_states: HashMap<String, bool>,
+    pub mem_storage: HashMap<String, String>,
+    pub datetimes_ms: HashMap<u64, i64>,
+    pub settings_val: Option<Val>,
+    pub user_settings_val: Option<Val>,
+    pub server_time_offset_ms: i64,
+    pub virtual_fs: HashMap<String, Vec<u8>>,
+    pub virtual_dirs: std::collections::HashSet<String>,
+    pub http_req_count: usize,
+    pub precheck_succeeded: bool,
 }
 
 impl RobloxEnv {
@@ -249,6 +305,24 @@ impl RobloxEnv {
             probe_proxy_val: None,
             renv_table: None,
             cloned_fns: HashMap::new(),
+            hooked_fn_ids: std::collections::HashSet::new(),
+            readonly_tables: std::collections::HashSet::new(),
+            shared_table_frozen: HashMap::new(),
+            memory_category: String::new(),
+            clock_start: std::time::Instant::now(),
+            math_rng: pcg32_seed(0x5EED_CAFE_1234_5678),
+            teleport_settings: HashMap::new(),
+            teleport_data: HashMap::new(),
+            tutorial_states: HashMap::new(),
+            mem_storage: HashMap::new(),
+            datetimes_ms: HashMap::new(),
+            settings_val: None,
+            user_settings_val: None,
+            server_time_offset_ms: 0,
+            virtual_fs: HashMap::new(),
+            virtual_dirs: std::collections::HashSet::new(),
+            http_req_count: 0,
+            precheck_succeeded: false,
         };
 
         env.instances.insert(
@@ -259,6 +333,8 @@ impl RobloxEnv {
                 parent: None,
                 size: (0.0, 0.0, 0.0, 0.0),
                 position: (0.0, 0.0, 0.0, 0.0),
+                size3: (0.0, 0.0, 0.0),
+                cframe: cframe_identity(),
                 control_points: Vec::new(),
                 children: vec![ws_id],
                 tags: Vec::new(),
@@ -274,6 +350,8 @@ impl RobloxEnv {
                 parent: Some(game_id),
                 size: (0.0, 0.0, 0.0, 0.0),
                 position: (0.0, 0.0, 0.0, 0.0),
+                size3: (0.0, 0.0, 0.0),
+                cframe: cframe_identity(),
                 control_points: Vec::new(),
                 children: Vec::new(),
                 tags: Vec::new(),
@@ -337,10 +415,32 @@ impl RobloxEnv {
         let f_warn = self.alloc_host_fn(ev, "warn", HostFnKind::Warn);
         let f_tick = self.alloc_host_fn(ev, "tick", HostFnKind::StdStub("clock"));
         let f_wait = self.alloc_host_fn(ev, "wait", HostFnKind::TaskWait);
+        let f_delay = self.alloc_host_fn(ev, "delay", HostFnKind::TaskDelay);
+        let f_elapsed = self.alloc_host_fn(ev, "elapsedTime", HostFnKind::StdStub("clock"));
+        let f_time = self.alloc_host_fn(ev, "time", HostFnKind::StdStub("clock"));
+        let f_ver = self.alloc_host_fn(ev, "version", HostFnKind::StdStub("version"));
+        let f_gc = self.alloc_host_fn(ev, "gcinfo", HostFnKind::StdStub("gcinfo"));
+        let f_require = self.alloc_host_fn(ev, "require", HostFnKind::StdStub("require"));
+        let f_settings = self.alloc_host_fn(ev, "settings", HostFnKind::SettingsFn);
+        let f_usettings = self.alloc_host_fn(ev, "UserSettings", HostFnKind::UserSettingsFn);
         self.set_global("print", f_print);
         self.set_global("warn", f_warn);
         self.set_global("tick", f_tick);
-        self.set_global("wait", f_wait);
+        self.set_global("wait", f_wait.clone());
+        self.set_global("Wait", f_wait);
+        self.set_global("delay", f_delay.clone());
+        self.set_global("Delay", f_delay);
+        self.set_global("elapsedTime", f_elapsed.clone());
+        self.set_global("ElapsedTime", f_elapsed);
+        self.set_global("time", f_time);
+        self.set_global("version", f_ver.clone());
+        self.set_global("Version", f_ver);
+        self.set_global("gcinfo", f_gc.clone());
+        self.set_global("collectgarbage", f_gc);
+        self.set_global("require", f_require);
+        self.set_global("settings", f_settings);
+        self.set_global("UserSettings", f_usettings);
+        self.set_global("ypcall", Val::Builtin(BuiltinId::Pcall));
 
         // 2. Standard Luau library tables (NO metatable!)
         let std_libs: &[(&str, &[&str])] = &[
@@ -439,6 +539,7 @@ impl RobloxEnv {
                     Val::Roblox(RobloxConst::Vector(1.0, 1.0, 1.0)),
                 );
             }
+            self.readonly_tables.insert(id);
             self.set_global(lib_name, Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
@@ -450,6 +551,7 @@ impl RobloxEnv {
                 let f = self.alloc_host_fn(ev, m, HostFnKind::StdStub(m));
                 let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), f);
             }
+            self.readonly_tables.insert(id);
             self.set_global("os", Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
@@ -543,6 +645,7 @@ impl RobloxEnv {
                 let f = self.alloc_host_fn(ev, m, HostFnKind::StdStub(m));
                 let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), f);
             }
+            self.readonly_tables.insert(id);
             self.set_global("debug", Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
@@ -568,6 +671,7 @@ impl RobloxEnv {
                 Val::str_from(b"charpattern".to_vec()),
                 Val::str_from(b"[\x00-\x7F\xC2-\xF4][\x80-\xBF]*".to_vec()),
             );
+            self.readonly_tables.insert(id);
             self.set_global("utf8", Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
@@ -588,7 +692,54 @@ impl RobloxEnv {
                 let f = self.alloc_host_fn(ev, name, kind);
                 let _ = tbl.raw_set(Val::str_from(name.as_bytes().to_vec()), f);
             }
+            self.readonly_tables.insert(id);
             self.set_global("task", Val::Table(Rc::new(RefCell::new(tbl))));
+            let f_spawn = self.alloc_host_fn(ev, "spawn", HostFnKind::TaskDefer);
+            self.set_global("spawn", f_spawn);
+        }
+
+        // 9b. SharedTable library
+        {
+            let id = ev.next_id();
+            let mut tbl = LuaTable::new(id);
+            let entries: &[&'static str] = &[
+                "new",
+                "increment",
+                "clone",
+                "cloneAndFreeze",
+                "size",
+                "clear",
+                "isFrozen",
+                "update",
+            ];
+            for &name in entries {
+                let f = self.alloc_host_fn(ev, name, HostFnKind::SharedTableFn(name));
+                let _ = tbl.raw_set(Val::str_from(name.as_bytes().to_vec()), f);
+            }
+            self.readonly_tables.insert(id);
+            self.set_global("SharedTable", Val::Table(Rc::new(RefCell::new(tbl))));
+        }
+
+        // 9c. OverlapParams / RaycastParams libraries
+        {
+            let id = ev.next_id();
+            let mut tbl = LuaTable::new(id);
+            let f = self.alloc_host_fn(ev, "new", HostFnKind::OverlapParamsNew);
+            let _ = tbl.raw_set(Val::str_from(b"new".to_vec()), f);
+            self.readonly_tables.insert(id);
+            self.set_global("OverlapParams", Val::Table(Rc::new(RefCell::new(tbl))));
+        }
+
+        // 9d. DateTime library
+        {
+            let id = ev.next_id();
+            let mut tbl = LuaTable::new(id);
+            for &m in &["now", "fromUnixTimestamp", "fromUnixTimestampMillis"] {
+                let f = self.alloc_host_fn(ev, m, HostFnKind::DateTimeCtor(m));
+                let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), f);
+            }
+            self.readonly_tables.insert(id);
+            self.set_global("DateTime", Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
         // 10. Enum root userdata + game + workspace
@@ -639,6 +790,7 @@ impl RobloxEnv {
         let f_gg = self.alloc_host_fn(ev, "getgenv", HostFnKind::Getgenv);
         let f_gr = self.alloc_host_fn(ev, "getrenv", HostFnKind::Getrenv);
         let f_cf = self.alloc_host_fn(ev, "clonefunction", HostFnKind::Clonefunction);
+        let f_ncc = self.alloc_host_fn(ev, "newcclosure", HostFnKind::Newcclosure);
         let f_grm = self.alloc_host_fn(ev, "getrawmetatable", HostFnKind::Getrawmetatable);
         let f_srm = self.alloc_host_fn(ev, "setrawmetatable", HostFnKind::Setrawmetatable);
         let f_sro = self.alloc_host_fn(ev, "setreadonly", HostFnKind::Setreadonly);
@@ -648,10 +800,55 @@ impl RobloxEnv {
         let f_isc = self.alloc_host_fn(ev, "iscclosure", HostFnKind::Iscclosure);
         let f_req = self.alloc_host_fn(ev, "request", HostFnKind::HttpRequest);
         let f_gi = self.alloc_host_fn(ev, "getinfo", HostFnKind::DebugGetinfo);
+        let f_b64e = self.alloc_host_fn(ev, "base64encode", HostFnKind::Base64Encode);
+        let f_b64d = self.alloc_host_fn(ev, "base64decode", HostFnKind::Base64Decode);
+        let f_ifh = self.alloc_host_fn(ev, "isfunctionhooked", HostFnKind::IsFunctionHooked);
+        let f_hf = self.alloc_host_fn(ev, "hookfunction", HostFnKind::HookFunction);
+        let f_gc = self.alloc_host_fn(ev, "getconnections", HostFnKind::GetConnections);
+        let f_gh = self.alloc_host_fn(ev, "gethui", HostFnKind::GetHui);
+        for &fs_name in &[
+            "writefile",
+            "readfile",
+            "appendfile",
+            "isfile",
+            "isfolder",
+            "makefolder",
+            "delfile",
+            "delfolder",
+            "listfiles",
+        ] {
+            let f = self.alloc_host_fn(ev, fs_name, HostFnKind::FsOp(fs_name));
+            self.set_global(fs_name, f);
+        }
+        for &stub_name in &[
+            "cloneref",
+            "compareinstances",
+            "checkcaller",
+            "getthreadidentity",
+            "getidentity",
+            "setthreadidentity",
+            "setidentity",
+            "setclipboard",
+            "toclipboard",
+            "isrbxactive",
+            "iswindowactive",
+            "setfpscap",
+            "getnilinstances",
+            "getinstances",
+            "getloadedmodules",
+            "getrunningscripts",
+            "getgc",
+            "getcallingscript",
+            "gethiddenproperty",
+            "sethiddenproperty",
+        ] {
+            let f = self.alloc_host_fn(ev, stub_name, HostFnKind::ExecStub(stub_name));
+            self.set_global(stub_name, f);
+        }
         self.set_global("getgenv", f_gg);
         self.set_global("getrenv", f_gr);
-        self.set_global("clonefunction", f_cf.clone());
-        self.set_global("newcclosure", f_cf);
+        self.set_global("clonefunction", f_cf);
+        self.set_global("newcclosure", f_ncc);
         self.set_global("getrawmetatable", f_grm);
         self.set_global("setrawmetatable", f_srm);
         self.set_global("setreadonly", f_sro);
@@ -660,8 +857,44 @@ impl RobloxEnv {
         self.set_global("getexecutorname", f_id);
         self.set_global("islclosure", f_isl);
         self.set_global("iscclosure", f_isc);
+        self.set_global("isfunctionhooked", f_ifh);
+        self.set_global("hookfunction", f_hf);
+        self.set_global("getconnections", f_gc);
+        self.set_global("gethui", f_gh);
         self.set_global("request", f_req.clone());
-        self.set_global("http_request", f_req);
+        self.set_global("http_request", f_req.clone());
+        {
+            let http_id = ev.next_id();
+            let mut http_tbl = LuaTable::new(http_id);
+            let _ = http_tbl.raw_set(Val::str_from(b"request".to_vec()), f_req);
+            self.set_global("http", Val::Table(Rc::new(RefCell::new(http_tbl))));
+        }
+        self.set_global("base64encode", f_b64e.clone());
+        self.set_global("base64_encode", f_b64e.clone());
+        self.set_global("base64decode", f_b64d.clone());
+        self.set_global("base64_decode", f_b64d.clone());
+        {
+            let b64_id = ev.next_id();
+            let mut b64_tbl = LuaTable::new(b64_id);
+            let _ = b64_tbl.raw_set(Val::str_from(b"encode".to_vec()), f_b64e.clone());
+            let _ = b64_tbl.raw_set(Val::str_from(b"decode".to_vec()), f_b64d.clone());
+            let crypt_id = ev.next_id();
+            let mut crypt_tbl = LuaTable::new(crypt_id);
+            let _ = crypt_tbl.raw_set(Val::str_from(b"base64encode".to_vec()), f_b64e.clone());
+            let _ = crypt_tbl.raw_set(Val::str_from(b"base64_encode".to_vec()), f_b64e);
+            let _ = crypt_tbl.raw_set(Val::str_from(b"base64decode".to_vec()), f_b64d.clone());
+            let _ = crypt_tbl.raw_set(Val::str_from(b"base64_decode".to_vec()), f_b64d);
+            let _ = crypt_tbl.raw_set(
+                Val::str_from(b"base64".to_vec()),
+                Val::Table(Rc::new(RefCell::new(b64_tbl))),
+            );
+            self.set_global("crypt", Val::Table(Rc::new(RefCell::new(crypt_tbl))));
+        }
+        if is_precheck_http_allowed() {
+            if let Some(key) = resolve_script_key() {
+                self.set_global("SCRIPT_KEY", Val::str_from(key.into_bytes()));
+            }
+        }
 
         // Also expose `debug.getinfo` on the `debug` table when executor globals are enabled
         if let Val::Table(dbg_tbl) = self.env_table.borrow().raw_get_str(b"debug") {
@@ -669,6 +902,14 @@ impl RobloxEnv {
                 .borrow_mut()
                 .raw_set(Val::str_from(b"getinfo".to_vec()), f_gi);
         }
+    }
+
+    fn now_unix_ms(&self) -> i64 {
+        let local_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_700_000_000_000);
+        local_ms.saturating_add(self.server_time_offset_ms)
     }
 
     pub fn new_cframe(&mut self, ev: &mut Evaluator, mat: [f64; 12]) -> Val {
@@ -732,6 +973,8 @@ impl RobloxEnv {
                 parent: Some(self.game_id),
                 size: (0.0, 0.0, 0.0, 0.0),
                 position: (0.0, 0.0, 0.0, 0.0),
+                size3: (0.0, 0.0, 0.0),
+                cframe: cframe_identity(),
                 control_points: Vec::new(),
                 children: Vec::new(),
                 tags: Vec::new(),
@@ -770,6 +1013,51 @@ impl RobloxEnv {
             }
         }
         false
+    }
+
+    fn instance_parent_world_cframe(&self, id: u64) -> [f64; 12] {
+        let Some(mut cur_parent) = self.instances.get(&id).and_then(|i| i.parent) else {
+            return cframe_identity();
+        };
+        let mut chain = Vec::new();
+        for _ in 0..32 {
+            let is_att = self.is_a_class(cur_parent, "Attachment");
+            let is_part = self.is_a_class(cur_parent, "BasePart");
+            if !is_att && !is_part {
+                break;
+            }
+            if let Some(inst) = self.instances.get(&cur_parent) {
+                chain.push(inst.cframe);
+                if is_part {
+                    break;
+                }
+                match inst.parent {
+                    Some(p) => cur_parent = p,
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        let mut acc = cframe_identity();
+        for cf in chain.into_iter().rev() {
+            acc = cframe_mul(&acc, &cf);
+        }
+        acc
+    }
+
+    fn instance_world_cframe(&self, id: u64) -> [f64; 12] {
+        let local = self
+            .instances
+            .get(&id)
+            .map(|i| i.cframe)
+            .unwrap_or_else(cframe_identity);
+        if self.is_a_class(id, "Attachment") {
+            let parent_w = self.instance_parent_world_cframe(id);
+            cframe_mul(&parent_w, &local)
+        } else {
+            local
+        }
     }
 
     fn collect_descendants(&self, id: u64) -> Vec<u64> {
@@ -918,6 +1206,93 @@ impl RobloxEnv {
                     }
                     "FindService" => {
                         Ok(self.cached_method(ev, "Instance", "FindService", HostFnKind::GameFindService))
+                    }
+                    "HttpGet" | "HttpGetAsync" => {
+                        Ok(self.cached_method(ev, "Instance", "HttpGet", HostFnKind::GenericMethod("HttpGet")))
+                    }
+                    "GetUserAgent" => {
+                        Ok(self.cached_method(ev, "HttpService", "GetUserAgent", HostFnKind::GenericMethod("GetUserAgent")))
+                    }
+                    "GetClientId" => {
+                        Ok(self.cached_method(ev, "RbxAnalyticsService", "GetClientId", HostFnKind::GenericMethod("GetClientId")))
+                    }
+                    "GetSessionId" => {
+                        Ok(self.cached_method(ev, "RbxAnalyticsService", "GetSessionId", HostFnKind::GenericMethod("GetSessionId")))
+                    }
+                    "GetPlaySessionId" => {
+                        Ok(self.cached_method(ev, "RbxAnalyticsService", "GetPlaySessionId", HostFnKind::GenericMethod("GetPlaySessionId")))
+                    }
+                    "GetScreenResolution" => {
+                        Ok(self.cached_method(ev, "GuiService", "GetScreenResolution", HostFnKind::GenericMethod("GetScreenResolution")))
+                    }
+                    "GetGuiInset" => {
+                        Ok(self.cached_method(ev, "GuiService", "GetGuiInset", HostFnKind::GenericMethod("GetGuiInset")))
+                    }
+                    "GetPlatform" => {
+                        Ok(self.cached_method(ev, "UserInputService", "GetPlatform", HostFnKind::GenericMethod("GetPlatform")))
+                    }
+                    "GetLastInputType" => {
+                        Ok(self.cached_method(ev, "UserInputService", "GetLastInputType", HostFnKind::GenericMethod("GetLastInputType")))
+                    }
+                    "GetMouseLocation" => {
+                        Ok(self.cached_method(ev, "UserInputService", "GetMouseLocation", HostFnKind::GenericMethod("GetMouseLocation")))
+                    }
+                    "GetMouse" => {
+                        Ok(self.cached_method(ev, "Player", "GetMouse", HostFnKind::GenericMethod("GetMouse")))
+                    }
+                    "GetValue" => {
+                        Ok(self.cached_method(ev, "StatsItem", "GetValue", HostFnKind::GenericMethod("GetValue")))
+                    }
+                    "GetValueString" => {
+                        Ok(self.cached_method(ev, "StatsItem", "GetValueString", HostFnKind::GenericMethod("GetValueString")))
+                    }
+                    "SetTeleportSetting" => {
+                        Ok(self.cached_method(ev, "TeleportService", "SetTeleportSetting", HostFnKind::GenericMethod("SetTeleportSetting")))
+                    }
+                    "GetTeleportSetting" => {
+                        Ok(self.cached_method(ev, "TeleportService", "GetTeleportSetting", HostFnKind::GenericMethod("GetTeleportSetting")))
+                    }
+                    "SetTeleportData" => {
+                        Ok(self.cached_method(ev, "TeleportOptions", "SetTeleportData", HostFnKind::GenericMethod("SetTeleportData")))
+                    }
+                    "GetTeleportData" => {
+                        Ok(self.cached_method(ev, "TeleportOptions", "GetTeleportData", HostFnKind::GenericMethod("GetTeleportData")))
+                    }
+                    "SetTutorialState" => {
+                        Ok(self.cached_method(ev, "UserGameSettings", "SetTutorialState", HostFnKind::GenericMethod("SetTutorialState")))
+                    }
+                    "GetTutorialState" => {
+                        Ok(self.cached_method(ev, "UserGameSettings", "GetTutorialState", HostFnKind::GenericMethod("GetTutorialState")))
+                    }
+                    "GetOnboardingCompleted" => {
+                        Ok(self.cached_method(ev, "UserGameSettings", "GetOnboardingCompleted", HostFnKind::GenericMethod("GetOnboardingCompleted")))
+                    }
+                    "SetOnboardingCompleted" => {
+                        Ok(self.cached_method(ev, "UserGameSettings", "SetOnboardingCompleted", HostFnKind::GenericMethod("SetOnboardingCompleted")))
+                    }
+                    "SetItem" => {
+                        Ok(self.cached_method(ev, "MemStorageService", "SetItem", HostFnKind::GenericMethod("SetItem")))
+                    }
+                    "GetItem" => {
+                        Ok(self.cached_method(ev, "MemStorageService", "GetItem", HostFnKind::GenericMethod("GetItem")))
+                    }
+                    "HasItem" => {
+                        Ok(self.cached_method(ev, "MemStorageService", "HasItem", HostFnKind::GenericMethod("HasItem")))
+                    }
+                    "RemoveItem" => {
+                        Ok(self.cached_method(ev, "MemStorageService", "RemoveItem", HostFnKind::GenericMethod("RemoveItem")))
+                    }
+                    "SetMotor" => {
+                        Ok(self.cached_method(ev, "HapticService", "SetMotor", HostFnKind::GenericMethod("SetMotor")))
+                    }
+                    "GetMotor" => {
+                        Ok(self.cached_method(ev, "HapticService", "GetMotor", HostFnKind::GenericMethod("GetMotor")))
+                    }
+                    "IsVibrationSupported" => {
+                        Ok(self.cached_method(ev, "HapticService", "IsVibrationSupported", HostFnKind::GenericMethod("IsVibrationSupported")))
+                    }
+                    "IsMotorSupported" => {
+                        Ok(self.cached_method(ev, "HapticService", "IsMotorSupported", HostFnKind::GenericMethod("IsMotorSupported")))
                     }
                     "Destroy" => {
                         Ok(self.cached_method(ev, "Instance", "Destroy", HostFnKind::InstanceDestroy))
@@ -1155,21 +1530,116 @@ impl RobloxEnv {
                             .unwrap_or_default();
                         Ok(Val::str_from(n.into_bytes()))
                     }
+                    "DataCost" => Ok(Val::Num(32.0)),
+                    "Fire" => Ok(self.cached_method(ev, "BindableEvent", "Fire", HostFnKind::GenericMethod("Fire"))),
                     "Size" => {
-                        let s = self
-                            .instances
-                            .get(&id)
-                            .map(|i| i.size)
-                            .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                        Ok(Val::Roblox(RobloxConst::UDim2(s.0, s.1, s.2, s.3)))
+                        if self.is_a_class(id, "BasePart") {
+                            let s = self
+                                .instances
+                                .get(&id)
+                                .map(|i| i.size3)
+                                .unwrap_or((4.0, 1.2, 2.0));
+                            Ok(Val::Roblox(RobloxConst::Vector3(s.0, s.1, s.2)))
+                        } else {
+                            let s = self
+                                .instances
+                                .get(&id)
+                                .map(|i| i.size)
+                                .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                            Ok(Val::Roblox(RobloxConst::UDim2(s.0, s.1, s.2, s.3)))
+                        }
                     }
                     "Position" => {
-                        let s = self
+                        if self.is_a_class(id, "BasePart") || self.is_a_class(id, "Attachment") {
+                            let cf = self
+                                .instances
+                                .get(&id)
+                                .map(|i| i.cframe)
+                                .unwrap_or_else(cframe_identity);
+                            Ok(Val::Roblox(RobloxConst::Vector3(cf[0], cf[1], cf[2])))
+                        } else {
+                            let s = self
+                                .instances
+                                .get(&id)
+                                .map(|i| i.position)
+                                .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                            Ok(Val::Roblox(RobloxConst::UDim2(s.0, s.1, s.2, s.3)))
+                        }
+                    }
+                    "CFrame" if self.is_a_class(id, "BasePart") || self.is_a_class(id, "Attachment") => {
+                        let cf = self
                             .instances
                             .get(&id)
-                            .map(|i| i.position)
-                            .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                        Ok(Val::Roblox(RobloxConst::UDim2(s.0, s.1, s.2, s.3)))
+                            .map(|i| i.cframe)
+                            .unwrap_or_else(cframe_identity);
+                        Ok(self.new_cframe(ev, cf))
+                    }
+                    "Orientation" if self.is_a_class(id, "BasePart") || self.is_a_class(id, "Attachment") => {
+                        let cf = self
+                            .instances
+                            .get(&id)
+                            .map(|i| i.cframe)
+                            .unwrap_or_else(cframe_identity);
+                        let (rx, ry, rz) = cframe_to_euler_yxz(&cf);
+                        Ok(Val::Roblox(RobloxConst::Vector3(
+                            rx.to_degrees(),
+                            ry.to_degrees(),
+                            rz.to_degrees(),
+                        )))
+                    }
+                    "Rotation" if self.is_a_class(id, "BasePart") => {
+                        let cf = self
+                            .instances
+                            .get(&id)
+                            .map(|i| i.cframe)
+                            .unwrap_or_else(cframe_identity);
+                        let (rx, ry, rz) = cframe_to_euler_xyz(&cf);
+                        Ok(Val::Roblox(RobloxConst::Vector3(
+                            rx.to_degrees(),
+                            ry.to_degrees(),
+                            rz.to_degrees(),
+                        )))
+                    }
+                    "Axis" if self.is_a_class(id, "Attachment") => {
+                        let cf = self
+                            .instances
+                            .get(&id)
+                            .map(|i| i.cframe)
+                            .unwrap_or_else(cframe_identity);
+                        Ok(Val::Roblox(RobloxConst::Vector3(cf[3], cf[6], cf[9])))
+                    }
+                    "SecondaryAxis" if self.is_a_class(id, "Attachment") => {
+                        let cf = self
+                            .instances
+                            .get(&id)
+                            .map(|i| i.cframe)
+                            .unwrap_or_else(cframe_identity);
+                        Ok(Val::Roblox(RobloxConst::Vector3(cf[4], cf[7], cf[10])))
+                    }
+                    "WorldCFrame" if self.is_a_class(id, "Attachment") => {
+                        let wcf = self.instance_world_cframe(id);
+                        Ok(self.new_cframe(ev, wcf))
+                    }
+                    "WorldPosition" if self.is_a_class(id, "Attachment") => {
+                        let wcf = self.instance_world_cframe(id);
+                        Ok(Val::Roblox(RobloxConst::Vector3(wcf[0], wcf[1], wcf[2])))
+                    }
+                    "WorldOrientation" if self.is_a_class(id, "Attachment") => {
+                        let wcf = self.instance_world_cframe(id);
+                        let (rx, ry, rz) = cframe_to_euler_yxz(&wcf);
+                        Ok(Val::Roblox(RobloxConst::Vector3(
+                            rx.to_degrees(),
+                            ry.to_degrees(),
+                            rz.to_degrees(),
+                        )))
+                    }
+                    "WorldAxis" if self.is_a_class(id, "Attachment") => {
+                        let wcf = self.instance_world_cframe(id);
+                        Ok(Val::Roblox(RobloxConst::Vector3(wcf[3], wcf[6], wcf[9])))
+                    }
+                    "WorldSecondaryAxis" if self.is_a_class(id, "Attachment") => {
+                        let wcf = self.instance_world_cframe(id);
+                        Ok(Val::Roblox(RobloxConst::Vector3(wcf[4], wcf[7], wcf[10])))
                     }
                     _ => {
                         let v = tbl.borrow().raw_get(&key);
@@ -1210,12 +1680,250 @@ impl RobloxEnv {
                                 if cls == "DataModel" && kstr.as_ref() == "PlaceId" {
                                     return Ok(Val::Num(self.data_model_place_id as f64));
                                 }
+                                if cls == "DataModel" && kstr.as_ref() == "JobId" {
+                                    return Ok(Val::str_from(b"1a2b3c4d-5e6f-4708-9a0b-1c2d3e4f5061".to_vec()));
+                                }
+                                if cls == "LocalizationService" && (kstr.as_ref() == "RobloxLocaleId" || kstr.as_ref() == "SystemLocaleId") {
+                                    return Ok(Val::str_from(b"en-us".to_vec()));
+                                }
+                                if cls == "Players" && kstr.as_ref() == "LocalPlayer" {
+                                    let pid = ev.next_id();
+                                    let ptbl = Rc::new(RefCell::new(LuaTable::new(pid)));
+                                    let _ = ptbl.borrow_mut().raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(b"Player1".to_vec()));
+                                    let _ = ptbl.borrow_mut().raw_set(Val::str_from(b"DisplayName".to_vec()), Val::str_from(b"Player1".to_vec()));
+                                    let _ = ptbl.borrow_mut().raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(b"Player".to_vec()));
+                                    let _ = ptbl.borrow_mut().raw_set(Val::str_from(b"UserId".to_vec()), Val::Num(12345678.0));
+                                    let _ = ptbl.borrow_mut().raw_set(Val::str_from(b"AccountAge".to_vec()), Val::Num(1000.0));
+                                    self.instances.insert(
+                                        pid,
+                                        MockInstance {
+                                            class_name: "Player".into(),
+                                            name: "Player1".into(),
+                                            parent: Some(id),
+                                            size: (0.0, 0.0, 0.0, 0.0),
+                                            position: (0.0, 0.0, 0.0, 0.0),
+                                            size3: (0.0, 0.0, 0.0),
+                                            cframe: cframe_identity(),
+                                            control_points: Vec::new(),
+                                            children: Vec::new(),
+                                            tags: Vec::new(),
+                                            attributes: Vec::new(),
+                                            destroyed: false,
+                                        },
+                                    );
+                                    let pval = Val::Userdata(pid, "Instance", ptbl);
+                                    self.instance_vals.insert(pid, pval.clone());
+                                    let _ = tbl.borrow_mut().raw_set(Val::str_from(b"LocalPlayer".to_vec()), pval.clone());
+                                    return Ok(pval);
+                                }
+                                if cls == "Workspace" && kstr.as_ref() == "CurrentCamera" {
+                                    let cid = ev.next_id();
+                                    let ctbl = Rc::new(RefCell::new(LuaTable::new(cid)));
+                                    let _ = ctbl.borrow_mut().raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(b"Camera".to_vec()));
+                                    let _ = ctbl.borrow_mut().raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(b"Camera".to_vec()));
+                                    let _ = ctbl.borrow_mut().raw_set(Val::str_from(b"ViewportSize".to_vec()), Val::Roblox(RobloxConst::Vector2(1920.0, 1080.0)));
+                                    let _ = ctbl.borrow_mut().raw_set(Val::str_from(b"FieldOfView".to_vec()), Val::Num(70.0));
+                                    let cfv = self.new_cframe(ev, cframe_identity());
+                                    let _ = ctbl.borrow_mut().raw_set(Val::str_from(b"CFrame".to_vec()), cfv);
+                                    self.instances.insert(
+                                        cid,
+                                        MockInstance {
+                                            class_name: "Camera".into(),
+                                            name: "Camera".into(),
+                                            parent: Some(id),
+                                            size: (0.0, 0.0, 0.0, 0.0),
+                                            position: (0.0, 0.0, 0.0, 0.0),
+                                            size3: (0.0, 0.0, 0.0),
+                                            cframe: cframe_identity(),
+                                            control_points: Vec::new(),
+                                            children: Vec::new(),
+                                            tags: Vec::new(),
+                                            attributes: Vec::new(),
+                                            destroyed: false,
+                                        },
+                                    );
+                                    let cval = Val::Userdata(cid, "Instance", ctbl);
+                                    self.instance_vals.insert(cid, cval.clone());
+                                    let _ = tbl.borrow_mut().raw_set(Val::str_from(b"CurrentCamera".to_vec()), cval.clone());
+                                    return Ok(cval);
+                                }
+                                if cls == "Workspace" && kstr.as_ref() == "Terrain" {
+                                    let tid = ev.next_id();
+                                    let ttbl = Rc::new(RefCell::new(LuaTable::new(tid)));
+                                    let _ = ttbl.borrow_mut().raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(b"Terrain".to_vec()));
+                                    let _ = ttbl.borrow_mut().raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(b"Terrain".to_vec()));
+                                    self.instances.insert(
+                                        tid,
+                                        MockInstance {
+                                            class_name: "Terrain".into(),
+                                            name: "Terrain".into(),
+                                            parent: Some(id),
+                                            size: (0.0, 0.0, 0.0, 0.0),
+                                            position: (0.0, 0.0, 0.0, 0.0),
+                                            size3: (4.0, 4.0, 4.0),
+                                            cframe: cframe_identity(),
+                                            control_points: Vec::new(),
+                                            children: Vec::new(),
+                                            tags: Vec::new(),
+                                            attributes: Vec::new(),
+                                            destroyed: false,
+                                        },
+                                    );
+                                    let tval = Val::Userdata(tid, "Instance", ttbl);
+                                    self.instance_vals.insert(tid, tval.clone());
+                                    let _ = tbl.borrow_mut().raw_set(Val::str_from(b"Terrain".to_vec()), tval.clone());
+                                    return Ok(tval);
+                                }
                                 match pty {
                                     "bool" => Ok(Val::Bool(kstr.as_ref() == "Archivable")),
                                     "int" | "float" | "double" | "int64" => Ok(Val::Num(0.0)),
                                     "string" => Ok(Val::str_from(Vec::new())),
+                                    "Vector2" => Ok(Val::Roblox(RobloxConst::Vector2(0.0, 0.0))),
+                                    "Vector3" => Ok(Val::Roblox(RobloxConst::Vector3(0.0, 0.0, 0.0))),
+                                    "CFrame" => Ok(self.new_cframe(ev, cframe_identity())),
+                                    "UDim2" => Ok(Val::Roblox(RobloxConst::UDim2(0.0, 0.0, 0.0, 0.0))),
+                                    "UDim" => Ok(Val::Roblox(RobloxConst::UDim(0.0, 0.0))),
+                                    "Color3" => Ok(Val::Roblox(RobloxConst::Color3(0.0, 0.0, 0.0))),
+                                    "Rect" => Ok(Val::Roblox(RobloxConst::Rect(0.0, 0.0, 0.0, 0.0))),
+                                    other if crate::roblox_api::is_enum(other) => {
+                                        let iname = enum_items_for(other)
+                                            .first()
+                                            .map(|(n, _)| *n)
+                                            .unwrap_or("None");
+                                        let ival = enum_items_for(other)
+                                            .first()
+                                            .map(|(_, v)| *v)
+                                            .unwrap_or(0);
+                                        Ok(self.get_or_create_enum_item(ev, other, iname, ival))
+                                    }
                                     _ => Ok(self.probe_proxy_val.clone().unwrap_or(Val::Nil)),
                                 }
+                            } else if cls == "NetworkSettings" {
+                                match kstr.as_ref() {
+                                    "FreeMemoryMBytes" => Ok(Val::Num(4096.0)),
+                                    "DataSendRate" | "ReceiveRate" | "PhysicsSendRate"
+                                    | "ClientPhysicsSendRate" | "TouchSendRate" => Ok(Val::Num(60.0)),
+                                    "ArePhysicsSendThrottled"
+                                    | "PrintBits"
+                                    | "PrintEvents"
+                                    | "PrintFilters"
+                                    | "PrintInstances"
+                                    | "PrintProperties"
+                                    | "PrintSplitMessage"
+                                    | "PrintTouches"
+                                    | "TrackDataTypes"
+                                    | "TrackPhysicsDetails"
+                                    | "UseInstancePacketCache"
+                                    | "UsePhysicsPacketCache" => Ok(Val::Bool(false)),
+                                    _ => Err(EvalError::Runtime(format!(
+                                        "[string \"luraph\"]:1: {} is not a valid member of {} \"{}\"",
+                                        kstr, cls, name
+                                    ))),
+                                }
+                            } else if cls == "DebugSettings" {
+                                match kstr.as_ref() {
+                                    "AvailablePhysicalMemory" => Ok(Val::Num(8192.0)),
+                                    "TotalPhysicalMemory" => Ok(Val::Num(16384.0)),
+                                    "VideoMemory" => Ok(Val::Num(8192.0)),
+                                    "CPUCount" | "CpuCount" => Ok(Val::Num(8.0)),
+                                    "LuaRamLimit" => Ok(Val::Num(0.0)),
+                                    "ElapsedTime" => {
+                                        Ok(Val::Num(100.0 + self.clock_start.elapsed().as_secs_f64()))
+                                    }
+                                    "OsIs64Bit" => Ok(Val::Bool(true)),
+                                    "OsPlatformId" => Ok(Val::Num(2.0)),
+                                    "OsPlatform" => Ok(Val::str_from(b"Windows".to_vec())),
+                                    "OsVer" => Ok(Val::str_from(b"10.0".to_vec())),
+                                    "RobloxProductName" => {
+                                        Ok(Val::str_from(b"RobloxPlayerBeta".to_vec()))
+                                    }
+                                    "RobloxVersion" => {
+                                        Ok(Val::str_from(b"0.660.0.6600660".to_vec()))
+                                    }
+                                    "SystemProductName" => {
+                                        Ok(Val::str_from(b"Desktop PC".to_vec()))
+                                    }
+                                    "GfxCard" => {
+                                        Ok(Val::str_from(b"NVIDIA GeForce RTX 3060".to_vec()))
+                                    }
+                                    "Resolution" => Ok(Val::str_from(b"1920x1080".to_vec())),
+                                    "SIMD" => Ok(Val::str_from(b"AVX2".to_vec())),
+                                    "ErrorReporting" | "IsFmodProfilingEnabled" => {
+                                        Ok(Val::Bool(false))
+                                    }
+                                    _ => Err(EvalError::Runtime(format!(
+                                        "[string \"luraph\"]:1: {} is not a valid member of {} \"{}\"",
+                                        kstr, cls, name
+                                    ))),
+                                }
+                            } else if cls == "GlobalSettings" {
+                                let mapped = match kstr.as_ref() {
+                                    "Rendering" => Some("RenderSettings"),
+                                    "Network" => Some("NetworkSettings"),
+                                    "Physics" => Some("PhysicsSettings"),
+                                    "Diagnostics" => Some("DebugSettings"),
+                                    "Lua" => Some("LuaSettings"),
+                                    "Game" => Some("GameSettings"),
+                                    "Studio" => Some("Studio"),
+                                    _ => None,
+                                };
+                                if let Some(svc) = mapped {
+                                    return Ok(self.get_or_create_service(ev, svc));
+                                }
+                                Err(EvalError::Runtime(format!(
+                                    "[string \"luraph\"]:1: {} is not a valid member of {} \"{}\"",
+                                    kstr, cls, name
+                                )))
+                            } else if cls == "UserSettings" && kstr.as_ref() == "GameSettings" {
+                                Ok(self.get_or_create_service(ev, "UserGameSettings"))
+                            } else if (cls == "Stats"
+                                && matches!(
+                                    kstr.as_ref(),
+                                    "Network"
+                                        | "FrameRateManager"
+                                        | "Workspace"
+                                        | "PerformanceStats"
+                                        | "Physics"
+                                        | "Rendering"
+                                        | "Contacts"
+                                        | "General"
+                                        | "Memory"
+                                ))
+                                || self.is_a_class(id, "StatsItem")
+                            {
+                                let sid = ev.next_id();
+                                let stbl = Rc::new(RefCell::new(LuaTable::new(sid)));
+                                let _ = stbl.borrow_mut().raw_set(
+                                    Val::str_from(b"Name".to_vec()),
+                                    Val::str_from(kstr.as_bytes().to_vec()),
+                                );
+                                let _ = stbl.borrow_mut().raw_set(
+                                    Val::str_from(b"ClassName".to_vec()),
+                                    Val::str_from(b"StatsItem".to_vec()),
+                                );
+                                self.instances.insert(
+                                    sid,
+                                    MockInstance {
+                                        class_name: "StatsItem".into(),
+                                        name: kstr.into_owned(),
+                                        parent: Some(id),
+                                        size: (0.0, 0.0, 0.0, 0.0),
+                                        position: (0.0, 0.0, 0.0, 0.0),
+                                        size3: (0.0, 0.0, 0.0),
+                                        cframe: cframe_identity(),
+                                        control_points: Vec::new(),
+                                        children: Vec::new(),
+                                        tags: Vec::new(),
+                                        attributes: Vec::new(),
+                                        destroyed: false,
+                                    },
+                                );
+                                if let Some(parent) = self.instances.get_mut(&id) {
+                                    parent.children.push(sid);
+                                }
+                                let sval = Val::Userdata(sid, "Instance", stbl);
+                                self.instance_vals.insert(sid, sval.clone());
+                                Ok(sval)
                             } else if let Some(p) = self.probe_proxy_val.clone() {
                                 Ok(p)
                             } else {
@@ -1259,12 +1967,20 @@ impl RobloxEnv {
                     .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
                 match kstr.as_ref() {
                     "Position" | "p" => Ok(Val::Roblox(RobloxConst::Vector3(mat[0], mat[1], mat[2]))),
+                    "Rotation" => {
+                        let mut r = mat;
+                        r[0] = 0.0;
+                        r[1] = 0.0;
+                        r[2] = 0.0;
+                        Ok(self.new_cframe(ev, r))
+                    }
                     "X" => Ok(Val::Num(mat[0])),
                     "Y" => Ok(Val::Num(mat[1])),
                     "Z" => Ok(Val::Num(mat[2])),
                     "LookVector" => Ok(Val::Roblox(RobloxConst::Vector3(-mat[5], -mat[8], -mat[11]))),
-                    "RightVector" => Ok(Val::Roblox(RobloxConst::Vector3(mat[3], mat[6], mat[9]))),
-                    "UpVector" => Ok(Val::Roblox(RobloxConst::Vector3(mat[4], mat[7], mat[10]))),
+                    "RightVector" | "XVector" => Ok(Val::Roblox(RobloxConst::Vector3(mat[3], mat[6], mat[9]))),
+                    "UpVector" | "YVector" => Ok(Val::Roblox(RobloxConst::Vector3(mat[4], mat[7], mat[10]))),
+                    "ZVector" => Ok(Val::Roblox(RobloxConst::Vector3(mat[5], mat[8], mat[11]))),
                     _ => {
                         let m: &'static str = match kstr.as_ref() {
                             "Inverse" => "Inverse",
@@ -1300,6 +2016,17 @@ impl RobloxEnv {
                     }
                 } else {
                     Ok(Val::Nil)
+                }
+            }
+            "DateTime" => {
+                let ms = self.datetimes_ms.get(&id).copied().unwrap_or(0);
+                match kstr.as_ref() {
+                    "UnixTimestamp" => Ok(Val::Num((ms / 1000) as f64)),
+                    "UnixTimestampMillis" => Ok(Val::Num(ms as f64)),
+                    "ToIsoDate" => Ok(self.cached_method(ev, "DateTime", "ToIsoDate", HostFnKind::DateTimeMethod("ToIsoDate"))),
+                    "ToUniversalTime" => Ok(self.cached_method(ev, "DateTime", "ToUniversalTime", HostFnKind::DateTimeMethod("ToUniversalTime"))),
+                    "ToLocalTime" => Ok(self.cached_method(ev, "DateTime", "ToLocalTime", HostFnKind::DateTimeMethod("ToLocalTime"))),
+                    _ => Ok(Val::Nil),
                 }
             }
             _ => Ok(tbl.borrow().raw_get(&key)),
@@ -1366,26 +2093,204 @@ impl RobloxEnv {
                         ));
                     }
                     b"Size" => {
-                        if let Val::Roblox(RobloxConst::UDim2(a, b, c, d)) = val {
-                            if let Some(inst) = self.instances.get_mut(&id) {
-                                inst.size = (a, b, c, d);
+                        match val {
+                            Val::Roblox(RobloxConst::UDim2(a, b, c, d)) => {
+                                if let Some(inst) = self.instances.get_mut(&id) {
+                                    inst.size = (a, b, c, d);
+                                }
                             }
+                            Val::Roblox(RobloxConst::Vector3(x, y, z))
+                            | Val::Roblox(RobloxConst::Vector(x, y, z)) => {
+                                if let Some(inst) = self.instances.get_mut(&id) {
+                                    inst.size3 = (x, y, z);
+                                }
+                            }
+                            _ => {}
                         }
                         return Ok(());
                     }
                     b"Position" => {
-                        if let Val::Roblox(RobloxConst::UDim2(a, b, c, d)) = val {
+                        match val {
+                            Val::Roblox(RobloxConst::UDim2(a, b, c, d)) => {
+                                if let Some(inst) = self.instances.get_mut(&id) {
+                                    inst.position = (a, b, c, d);
+                                }
+                            }
+                            Val::Roblox(RobloxConst::Vector3(x, y, z))
+                            | Val::Roblox(RobloxConst::Vector(x, y, z)) => {
+                                if let Some(inst) = self.instances.get_mut(&id) {
+                                    inst.cframe[0] = (x as f32) as f64;
+                                    inst.cframe[1] = (y as f32) as f64;
+                                    inst.cframe[2] = (z as f32) as f64;
+                                }
+                            }
+                            _ => {}
+                        }
+                        return Ok(());
+                    }
+                    b"CFrame" if self.is_a_class(id, "BasePart") || self.is_a_class(id, "Attachment") => {
+                        if let Val::Userdata(cfid, "CFrame", _) = val {
+                            if let Some(&mat) = self.cframes.get(&cfid) {
+                                if let Some(inst) = self.instances.get_mut(&id) {
+                                    inst.cframe = mat;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"Orientation" if self.is_a_class(id, "BasePart") || self.is_a_class(id, "Attachment") => {
+                        if let Val::Roblox(RobloxConst::Vector3(dx, dy, dz))
+                        | Val::Roblox(RobloxConst::Vector(dx, dy, dz)) = val
+                        {
+                            let rot = cframe_from_euler_yxz(
+                                dx.to_radians(),
+                                dy.to_radians(),
+                                dz.to_radians(),
+                            );
                             if let Some(inst) = self.instances.get_mut(&id) {
-                                inst.position = (a, b, c, d);
+                                inst.cframe[3..12].copy_from_slice(&rot[3..12]);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"Rotation" if self.is_a_class(id, "BasePart") => {
+                        if let Val::Roblox(RobloxConst::Vector3(dx, dy, dz))
+                        | Val::Roblox(RobloxConst::Vector(dx, dy, dz)) = val
+                        {
+                            let rot = cframe_from_euler_xyz(
+                                dx.to_radians(),
+                                dy.to_radians(),
+                                dz.to_radians(),
+                            );
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                inst.cframe[3..12].copy_from_slice(&rot[3..12]);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"Axis" if self.is_a_class(id, "Attachment") => {
+                        if let Val::Roblox(RobloxConst::Vector3(x, y, z))
+                        | Val::Roblox(RobloxConst::Vector(x, y, z)) = val
+                        {
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                let pos = (inst.cframe[0], inst.cframe[1], inst.cframe[2]);
+                                let sy = (inst.cframe[4], inst.cframe[7], inst.cframe[10]);
+                                inst.cframe = cframe_from_axes(pos, (x, y, z), sy);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"SecondaryAxis" if self.is_a_class(id, "Attachment") => {
+                        if let Val::Roblox(RobloxConst::Vector3(x, y, z))
+                        | Val::Roblox(RobloxConst::Vector(x, y, z)) = val
+                        {
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                let pos = (inst.cframe[0], inst.cframe[1], inst.cframe[2]);
+                                let sx = (inst.cframe[3], inst.cframe[6], inst.cframe[9]);
+                                inst.cframe = cframe_from_axes(pos, sx, (x, y, z));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"WorldCFrame" if self.is_a_class(id, "Attachment") => {
+                        if let Val::Userdata(cfid, "CFrame", _) = val {
+                            if let Some(&target_w) = self.cframes.get(&cfid) {
+                                let parent_w = self.instance_parent_world_cframe(id);
+                                let local = cframe_mul(&cframe_inverse(&parent_w), &target_w);
+                                if let Some(inst) = self.instances.get_mut(&id) {
+                                    inst.cframe = local;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"WorldPosition" if self.is_a_class(id, "Attachment") => {
+                        if let Val::Roblox(RobloxConst::Vector3(wx, wy, wz))
+                        | Val::Roblox(RobloxConst::Vector(wx, wy, wz)) = val
+                        {
+                            let parent_w = self.instance_parent_world_cframe(id);
+                            let mut wcf = self.instance_world_cframe(id);
+                            wcf[0] = (wx as f32) as f64;
+                            wcf[1] = (wy as f32) as f64;
+                            wcf[2] = (wz as f32) as f64;
+                            let local = cframe_mul(&cframe_inverse(&parent_w), &wcf);
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                inst.cframe = local;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"WorldOrientation" if self.is_a_class(id, "Attachment") => {
+                        if let Val::Roblox(RobloxConst::Vector3(dx, dy, dz))
+                        | Val::Roblox(RobloxConst::Vector(dx, dy, dz)) = val
+                        {
+                            let parent_w = self.instance_parent_world_cframe(id);
+                            let mut wcf = self.instance_world_cframe(id);
+                            let rot = cframe_from_euler_yxz(
+                                dx.to_radians(),
+                                dy.to_radians(),
+                                dz.to_radians(),
+                            );
+                            wcf[3..12].copy_from_slice(&rot[3..12]);
+                            let local = cframe_mul(&cframe_inverse(&parent_w), &wcf);
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                inst.cframe = local;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"WorldAxis" if self.is_a_class(id, "Attachment") => {
+                        if let Val::Roblox(RobloxConst::Vector3(x, y, z))
+                        | Val::Roblox(RobloxConst::Vector(x, y, z)) = val
+                        {
+                            let parent_w = self.instance_parent_world_cframe(id);
+                            let wcf = self.instance_world_cframe(id);
+                            let new_w = cframe_from_axes(
+                                (wcf[0], wcf[1], wcf[2]),
+                                (x, y, z),
+                                (wcf[4], wcf[7], wcf[10]),
+                            );
+                            let local = cframe_mul(&cframe_inverse(&parent_w), &new_w);
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                inst.cframe = local;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    b"WorldSecondaryAxis" if self.is_a_class(id, "Attachment") => {
+                        if let Val::Roblox(RobloxConst::Vector3(x, y, z))
+                        | Val::Roblox(RobloxConst::Vector(x, y, z)) = val
+                        {
+                            let parent_w = self.instance_parent_world_cframe(id);
+                            let wcf = self.instance_world_cframe(id);
+                            let new_w = cframe_from_axes(
+                                (wcf[0], wcf[1], wcf[2]),
+                                (wcf[3], wcf[6], wcf[9]),
+                                (x, y, z),
+                            );
+                            let local = cframe_mul(&cframe_inverse(&parent_w), &new_w);
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                inst.cframe = local;
                             }
                         }
                         return Ok(());
                     }
                     b"Name" => {
-                        if let Val::Str(ref s) = val {
-                            if let Some(inst) = self.instances.get_mut(&id) {
-                                inst.name = String::from_utf8_lossy(s).into_owned();
+                        let coerced = match &val {
+                            Val::Str(s) => Some(String::from_utf8_lossy(s).into_owned()),
+                            Val::Num(_) => {
+                                Some(String::from_utf8_lossy(&val.to_lua_string()).into_owned())
                             }
+                            _ => None,
+                        };
+                        if let Some(new_name) = coerced {
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                inst.name = new_name.clone();
+                            }
+                            return tbl
+                                .borrow_mut()
+                                .raw_set(key, Val::str_from(new_name.into_bytes()))
+                                .map_err(EvalError::Runtime);
                         }
                     }
                     _ => {
@@ -1394,11 +2299,20 @@ impl RobloxEnv {
                             .get(&id)
                             .map(|i| i.class_name.clone())
                             .unwrap_or_default();
-                        if crate::roblox_api::lookup_property_type(&cls, &kstr).is_none() {
+                        let Some(pty) = crate::roblox_api::lookup_property_type(&cls, &kstr) else {
                             return Err(EvalError::Runtime(format!(
                                 "[string \"luraph\"]:1: {} is not a valid member of {}",
                                 kstr, cls
                             )));
+                        };
+                        if pty == "string" {
+                            if let Val::Num(_) = &val {
+                                let s = val.to_lua_string();
+                                return tbl
+                                    .borrow_mut()
+                                    .raw_set(key, Val::str_from(s))
+                                    .map_err(EvalError::Runtime);
+                            }
                         }
                     }
                 }
@@ -1496,6 +2410,13 @@ impl RobloxEnv {
                 "R" => Ok(Val::Num(*cr)),
                 "G" => Ok(Val::Num(*cg)),
                 "B" => Ok(Val::Num(*cb)),
+                _ => Ok(Val::Nil),
+            },
+            RobloxConst::Rect(x0, y0, x1, y1) => match k.as_ref() {
+                "Min" => Ok(Val::Roblox(RobloxConst::Vector2(*x0, *y0))),
+                "Max" => Ok(Val::Roblox(RobloxConst::Vector2(*x1, *y1))),
+                "Width" => Ok(Val::Num(x1 - x0)),
+                "Height" => Ok(Val::Num(y1 - y0)),
                 _ => Ok(Val::Nil),
             },
             _ => Ok(Val::Nil),
@@ -1629,48 +2550,35 @@ impl RobloxEnv {
                 .cframes
                 .get(cid)
                 .copied()
-                .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+                .unwrap_or_else(cframe_identity);
             if let Val::Userdata(bid, "CFrame", _) = r {
                 if op == BinOp::Mul {
                     let b = self
                         .cframes
                         .get(bid)
                         .copied()
-                        .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-                    let mut m = [0.0f64; 12];
-                    m[0] = a[3] * b[0] + a[4] * b[1] + a[5] * b[2] + a[0];
-                    m[1] = a[6] * b[0] + a[7] * b[1] + a[8] * b[2] + a[1];
-                    m[2] = a[9] * b[0] + a[10] * b[1] + a[11] * b[2] + a[2];
-                    for row in 0..3 {
-                        for col in 0..3 {
-                            m[3 + row * 3 + col] = a[3 + row * 3] * b[3 + col]
-                                + a[3 + row * 3 + 1] * b[6 + col]
-                                + a[3 + row * 3 + 2] * b[9 + col];
-                        }
-                    }
-                    return Some(Ok(self.new_cframe(ev, m)));
+                        .unwrap_or_else(cframe_identity);
+                    return Some(Ok(self.new_cframe(ev, cframe_mul(&a, &b))));
                 }
             }
             if let Some((vx, vy, vz)) = as_v3(r) {
                 match op {
                     BinOp::Mul => {
-                        let x = a[3] * vx + a[4] * vy + a[5] * vz + a[0];
-                        let y = a[6] * vx + a[7] * vy + a[8] * vz + a[1];
-                        let z = a[9] * vx + a[10] * vy + a[11] * vz + a[2];
+                        let (x, y, z) = cframe_mul_vec3(&a, (vx, vy, vz));
                         return Some(Ok(Val::Roblox(RobloxConst::Vector3(x, y, z))));
                     }
                     BinOp::Add => {
                         let mut m = a;
-                        m[0] += vx;
-                        m[1] += vy;
-                        m[2] += vz;
+                        m[0] = ((m[0] as f32) + (vx as f32)) as f64;
+                        m[1] = ((m[1] as f32) + (vy as f32)) as f64;
+                        m[2] = ((m[2] as f32) + (vz as f32)) as f64;
                         return Some(Ok(self.new_cframe(ev, m)));
                     }
                     BinOp::Sub => {
                         let mut m = a;
-                        m[0] -= vx;
-                        m[1] -= vy;
-                        m[2] -= vz;
+                        m[0] = ((m[0] as f32) - (vx as f32)) as f64;
+                        m[1] = ((m[1] as f32) - (vy as f32)) as f64;
+                        m[2] = ((m[2] as f32) - (vz as f32)) as f64;
                         return Some(Ok(self.new_cframe(ev, m)));
                     }
                     _ => {}
@@ -1832,10 +2740,41 @@ impl RobloxEnv {
                         return Ok(vec![Val::Nil]);
                     }
                     let start = *pos;
-                    let rem = std::str::from_utf8(&s[start - 1..(*end).min(s.len())]).unwrap_or("");
-                    if let Some(ch) = rem.chars().next() {
-                        let clen = ch.len_utf8();
-                        let g_end = start + clen - 1;
+                    let slice = &s[start - 1..(*end).min(s.len())];
+                    let rem = std::str::from_utf8(slice).unwrap_or("");
+                    let mut it = rem.chars().peekable();
+                    if let Some(first) = it.next() {
+                        let mut total_bytes = first.len_utf8();
+                        // Handle CRLF as single grapheme cluster
+                        if first == '\r' && it.peek() == Some(&'\n') {
+                            it.next();
+                            total_bytes += 1;
+                        } else {
+                            // Extend across Unicode combining marks / variation selectors / ZWJ sequences
+                            while let Some(&next_ch) = it.peek() {
+                                let cp = next_ch as u32;
+                                let is_extend = (0x0300..=0x036F).contains(&cp)
+                                    || (0x1AB0..=0x1AFF).contains(&cp)
+                                    || (0x1DC0..=0x1DFF).contains(&cp)
+                                    || (0x20D0..=0x20FF).contains(&cp)
+                                    || (0xFE00..=0xFE0F).contains(&cp)
+                                    || (0xFE20..=0xFE2F).contains(&cp)
+                                    || (0xE0100..=0xE01EF).contains(&cp);
+                                if is_extend {
+                                    it.next();
+                                    total_bytes += next_ch.len_utf8();
+                                } else if cp == 0x200D {
+                                    it.next();
+                                    total_bytes += next_ch.len_utf8();
+                                    if let Some(after_zwj) = it.next() {
+                                        total_bytes += after_zwj.len_utf8();
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        let g_end = start + total_bytes - 1;
                         *pos = g_end + 1;
                         return Ok(vec![Val::Num(start as f64), Val::Num(g_end as f64)]);
                     }
@@ -1890,6 +2829,391 @@ impl RobloxEnv {
                 let wrapper = self.alloc_host_fn(ev, fn_name, HostFnKind::ClonedFn(cid));
                 Ok(vec![wrapper])
             }
+            HostFnKind::Newcclosure => {
+                let Some(orig) = args.first().cloned() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: missing argument #1 to 'newcclosure'".into(),
+                    ));
+                };
+                if !matches!(
+                    orig,
+                    Val::Closure(_) | Val::Builtin(_) | Val::HostFn(_, _)
+                ) {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: invalid argument #1 to 'newcclosure' (function expected)".into(),
+                    ));
+                }
+                let cid = ev.next_id();
+                self.cloned_fns.insert(cid, orig);
+                let wrapper = self.alloc_host_fn(ev, "", HostFnKind::CClosureWrap(cid));
+                Ok(vec![wrapper])
+            }
+            HostFnKind::Base64Encode => {
+                let raw = arg_str(&args, 0, "base64encode")?;
+                Ok(vec![Val::str_from(b64_encode(&raw))])
+            }
+            HostFnKind::Base64Decode => {
+                let raw = arg_str(&args, 0, "base64decode")?;
+                let dec = b64_decode(&raw).map_err(|e| {
+                    EvalError::Runtime(format!("base64decode error: {}", e))
+                })?;
+                Ok(vec![Val::str_from(dec)])
+            }
+            HostFnKind::IsFunctionHooked => {
+                let hooked = match args.first() {
+                    Some(Val::Closure(c)) => self.hooked_fn_ids.contains(&c.id),
+                    Some(Val::HostFn(hid, _)) => self.hooked_fn_ids.contains(hid),
+                    _ => false,
+                };
+                Ok(vec![Val::Bool(hooked)])
+            }
+            HostFnKind::HookFunction => {
+                if let Some(target) = args.first() {
+                    match target {
+                        Val::Closure(c) => {
+                            self.hooked_fn_ids.insert(c.id);
+                        }
+                        Val::HostFn(hid, _) => {
+                            self.hooked_fn_ids.insert(*hid);
+                        }
+                        _ => {}
+                    }
+                    Ok(vec![target.clone()])
+                } else {
+                    Ok(vec![Val::Nil])
+                }
+            }
+            HostFnKind::GetConnections => Ok(vec![ev.new_table_val()]),
+            HostFnKind::GetHui => Ok(vec![self.get_or_create_service(ev, "CoreGui")]),
+            HostFnKind::FsOp(op) => {
+                let norm = |b: &[u8]| -> String {
+                    String::from_utf8_lossy(b)
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .trim_start_matches('/')
+                        .to_string()
+                };
+                match op {
+                    "writefile" => {
+                        let p = norm(&arg_str(&args, 0, "writefile")?);
+                        let data = arg_str(&args, 1, "writefile")?;
+                        self.virtual_fs.insert(p, data);
+                        Ok(Vec::new())
+                    }
+                    "appendfile" => {
+                        let p = norm(&arg_str(&args, 0, "appendfile")?);
+                        let data = arg_str(&args, 1, "appendfile")?;
+                        self.virtual_fs.entry(p).or_default().extend_from_slice(&data);
+                        Ok(Vec::new())
+                    }
+                    "readfile" => {
+                        let p = norm(&arg_str(&args, 0, "readfile")?);
+                        match self.virtual_fs.get(&p) {
+                            Some(d) => Ok(vec![Val::str_from(d.clone())]),
+                            None => Err(EvalError::Runtime(format!(
+                                "file '{}' does not exist",
+                                p
+                            ))),
+                        }
+                    }
+                    "isfile" => {
+                        let p = norm(&arg_str(&args, 0, "isfile")?);
+                        Ok(vec![Val::Bool(self.virtual_fs.contains_key(&p))])
+                    }
+                    "isfolder" => {
+                        let p = norm(&arg_str(&args, 0, "isfolder")?);
+                        Ok(vec![Val::Bool(self.virtual_dirs.contains(&p))])
+                    }
+                    "makefolder" => {
+                        let p = norm(&arg_str(&args, 0, "makefolder")?);
+                        self.virtual_dirs.insert(p);
+                        Ok(Vec::new())
+                    }
+                    "delfile" => {
+                        let p = norm(&arg_str(&args, 0, "delfile")?);
+                        self.virtual_fs.remove(&p);
+                        Ok(Vec::new())
+                    }
+                    "delfolder" => {
+                        let p = norm(&arg_str(&args, 0, "delfolder")?);
+                        self.virtual_dirs.remove(&p);
+                        Ok(Vec::new())
+                    }
+                    "listfiles" => {
+                        let p = args
+                            .first()
+                            .and_then(|v| match v {
+                                Val::Str(b) => Some(norm(b)),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let tid = ev.next_id();
+                        let mut tbl = LuaTable::new(tid);
+                        let prefix = if p.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}/", p.trim_end_matches('/'))
+                        };
+                        let mut idx = 1i64;
+                        for k in self.virtual_fs.keys() {
+                            if prefix.is_empty() || k.starts_with(&prefix) {
+                                tbl.raw_set_int(idx, Val::str_from(k.as_bytes().to_vec()));
+                                idx += 1;
+                            }
+                        }
+                        Ok(vec![Val::Table(Rc::new(RefCell::new(tbl)))])
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            }
+            HostFnKind::ExecStub(op) => match op {
+                "cloneref" => Ok(vec![args.into_iter().next().unwrap_or(Val::Nil)]),
+                "compareinstances" => {
+                    let eq = match (args.first(), args.get(1)) {
+                        (Some(Val::Userdata(a, "Instance", _)), Some(Val::Userdata(b, "Instance", _))) => a == b,
+                        _ => false,
+                    };
+                    Ok(vec![Val::Bool(eq)])
+                }
+                "checkcaller" | "isrbxactive" | "iswindowactive" => Ok(vec![Val::Bool(true)]),
+                "getthreadidentity" | "getidentity" => Ok(vec![Val::Num(8.0)]),
+                "getnilinstances" | "getinstances" | "getloadedmodules"
+                | "getrunningscripts" | "getgc" => Ok(vec![ev.new_table_val()]),
+                "getcallingscript" => Ok(vec![Val::Nil]),
+                "gethiddenproperty" => Ok(vec![Val::Nil, Val::Bool(true)]),
+                "sethiddenproperty" => Ok(vec![Val::Bool(true)]),
+                _ => Ok(Vec::new()),
+            },
+            HostFnKind::OverlapParamsNew => {
+                let id = ev.next_id();
+                Ok(vec![Val::Userdata(
+                    id,
+                    "OverlapParams",
+                    Rc::new(RefCell::new(LuaTable::new(id))),
+                )])
+            }
+            HostFnKind::DateTimeCtor(m) => {
+                let ms = match m {
+                    "fromUnixTimestamp" => {
+                        let s = args.first().and_then(|v| v.as_num()).unwrap_or(0.0);
+                        (s * 1000.0) as i64
+                    }
+                    "fromUnixTimestampMillis" => {
+                        args.first().and_then(|v| v.as_num()).unwrap_or(0.0) as i64
+                    }
+                    _ => self.now_unix_ms(),
+                };
+                let id = ev.next_id();
+                self.datetimes_ms.insert(id, ms);
+                Ok(vec![Val::Userdata(
+                    id,
+                    "DateTime",
+                    Rc::new(RefCell::new(LuaTable::new(id))),
+                )])
+            }
+            HostFnKind::DateTimeMethod(m) => {
+                let ms = match args.first() {
+                    Some(Val::Userdata(did, "DateTime", _)) => {
+                        self.datetimes_ms.get(did).copied().unwrap_or(0)
+                    }
+                    _ => self.now_unix_ms(),
+                };
+                let (yr, mo, dy, hr, mn, sc, ml) = unix_ms_to_utc_parts(ms);
+                match m {
+                    "ToIsoDate" => {
+                        let s = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", yr, mo, dy, hr, mn, sc);
+                        Ok(vec![Val::str_from(s.into_bytes())])
+                    }
+                    _ => {
+                        let tid = ev.next_id();
+                        let mut tbl = LuaTable::new(tid);
+                        for (k, v) in [
+                            ("Year", yr as f64),
+                            ("Month", mo as f64),
+                            ("Day", dy as f64),
+                            ("Hour", hr as f64),
+                            ("Minute", mn as f64),
+                            ("Second", sc as f64),
+                            ("Millisecond", ml as f64),
+                        ] {
+                            let _ = tbl.raw_set(Val::str_from(k.as_bytes().to_vec()), Val::Num(v));
+                        }
+                        Ok(vec![Val::Table(Rc::new(RefCell::new(tbl)))])
+                    }
+                }
+            }
+            HostFnKind::SettingsFn => {
+                if let Some(v) = &self.settings_val {
+                    return Ok(vec![v.clone()]);
+                }
+                let id = ev.next_id();
+                let tbl = Rc::new(RefCell::new(LuaTable::new(id)));
+                let _ = tbl.borrow_mut().raw_set(
+                    Val::str_from(b"Name".to_vec()),
+                    Val::str_from(b"GlobalSettings".to_vec()),
+                );
+                let _ = tbl.borrow_mut().raw_set(
+                    Val::str_from(b"ClassName".to_vec()),
+                    Val::str_from(b"GlobalSettings".to_vec()),
+                );
+                self.instances.insert(
+                    id,
+                    MockInstance {
+                        class_name: "GlobalSettings".into(),
+                        name: "GlobalSettings".into(),
+                        parent: None,
+                        size: (0.0, 0.0, 0.0, 0.0),
+                        position: (0.0, 0.0, 0.0, 0.0),
+                        size3: (0.0, 0.0, 0.0),
+                        cframe: cframe_identity(),
+                        control_points: Vec::new(),
+                        children: Vec::new(),
+                        tags: Vec::new(),
+                        attributes: Vec::new(),
+                        destroyed: false,
+                    },
+                );
+                let val = Val::Userdata(id, "Instance", tbl);
+                self.instance_vals.insert(id, val.clone());
+                self.settings_val = Some(val.clone());
+                Ok(vec![val])
+            }
+            HostFnKind::UserSettingsFn => {
+                if let Some(v) = &self.user_settings_val {
+                    return Ok(vec![v.clone()]);
+                }
+                let id = ev.next_id();
+                let tbl = Rc::new(RefCell::new(LuaTable::new(id)));
+                let _ = tbl.borrow_mut().raw_set(
+                    Val::str_from(b"Name".to_vec()),
+                    Val::str_from(b"UserSettings".to_vec()),
+                );
+                let _ = tbl.borrow_mut().raw_set(
+                    Val::str_from(b"ClassName".to_vec()),
+                    Val::str_from(b"UserSettings".to_vec()),
+                );
+                self.instances.insert(
+                    id,
+                    MockInstance {
+                        class_name: "UserSettings".into(),
+                        name: "UserSettings".into(),
+                        parent: None,
+                        size: (0.0, 0.0, 0.0, 0.0),
+                        position: (0.0, 0.0, 0.0, 0.0),
+                        size3: (0.0, 0.0, 0.0),
+                        cframe: cframe_identity(),
+                        control_points: Vec::new(),
+                        children: Vec::new(),
+                        tags: Vec::new(),
+                        attributes: Vec::new(),
+                        destroyed: false,
+                    },
+                );
+                let val = Val::Userdata(id, "Instance", tbl);
+                self.instance_vals.insert(id, val.clone());
+                self.user_settings_val = Some(val.clone());
+                Ok(vec![val])
+            }
+            HostFnKind::SharedTableFn(m) => {
+                match m {
+                    "new" => {
+                        let id = ev.next_id();
+                        let mut st = LuaTable::new(id);
+                        if let Some(Val::Table(src)) = args.first() {
+                            let sb = src.borrow();
+                            for (i, v) in sb.array.iter().enumerate() {
+                                if !matches!(v, Val::Nil) {
+                                    st.raw_set_int((i + 1) as i64, v.clone());
+                                }
+                            }
+                            for (_, k, v) in &sb.entries {
+                                if !matches!(v, Val::Nil) {
+                                    let _ = st.raw_set(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        self.shared_table_frozen.insert(id, false);
+                        Ok(vec![Val::Userdata(id, "SharedTable", Rc::new(RefCell::new(st)))])
+                    }
+                    "increment" => {
+                        let Some(Val::Userdata(_, "SharedTable", st)) = args.first() else {
+                            return Err(EvalError::Runtime(
+                                "invalid argument #1 to 'SharedTable.increment' (SharedTable expected)".into(),
+                            ));
+                        };
+                        let key = args.get(1).cloned().unwrap_or(Val::Nil);
+                        let delta = arg_num(&args, 2, "SharedTable.increment")?;
+                        let old = match st.borrow().raw_get(&key) {
+                            Val::Num(n) => n,
+                            Val::Nil => 0.0,
+                            _ => {
+                                return Err(EvalError::Runtime(
+                                    "SharedTable.increment: existing value is not a number".into(),
+                                ))
+                            }
+                        };
+                        let _ = st.borrow_mut().raw_set(key, Val::Num(old + delta));
+                        Ok(vec![Val::Num(old)])
+                    }
+                    "clone" | "cloneAndFreeze" => {
+                        let Some(Val::Userdata(_, "SharedTable", st)) = args.first() else {
+                            return Err(EvalError::Runtime(
+                                "invalid argument #1 to 'SharedTable.clone' (SharedTable expected)".into(),
+                            ));
+                        };
+                        let nid = ev.next_id();
+                        let mut cloned = LuaTable::new(nid);
+                        {
+                            let sb = st.borrow();
+                            for (i, v) in sb.array.iter().enumerate() {
+                                if !matches!(v, Val::Nil) {
+                                    cloned.raw_set_int((i + 1) as i64, v.clone());
+                                }
+                            }
+                            for (_, k, v) in &sb.entries {
+                                if !matches!(v, Val::Nil) {
+                                    let _ = cloned.raw_set(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        self.shared_table_frozen.insert(nid, m == "cloneAndFreeze");
+                        Ok(vec![Val::Userdata(
+                            nid,
+                            "SharedTable",
+                            Rc::new(RefCell::new(cloned)),
+                        )])
+                    }
+                    "size" => {
+                        let Some(Val::Userdata(_, "SharedTable", st)) = args.first() else {
+                            return Err(EvalError::Runtime(
+                                "invalid argument #1 to 'SharedTable.size' (SharedTable expected)".into(),
+                            ));
+                        };
+                        let sb = st.borrow();
+                        let n_arr = sb.array.iter().filter(|v| !matches!(v, Val::Nil)).count();
+                        let n_hash = sb.entries.iter().filter(|(_, _, v)| !matches!(v, Val::Nil)).count();
+                        Ok(vec![Val::Num((n_arr + n_hash) as f64)])
+                    }
+                    "clear" => {
+                        if let Some(Val::Userdata(_, "SharedTable", st)) = args.first() {
+                            let mut sb = st.borrow_mut();
+                            sb.array.clear();
+                            sb.entries.clear();
+                        }
+                        Ok(Vec::new())
+                    }
+                    "isFrozen" => {
+                        let frozen = match args.first() {
+                            Some(Val::Userdata(sid, "SharedTable", _)) => {
+                                self.shared_table_frozen.get(sid).copied().unwrap_or(false)
+                            }
+                            _ => false,
+                        };
+                        Ok(vec![Val::Bool(frozen)])
+                    }
+                    _ => Err(EvalError::Runtime("unrouted host fn".into())),
+                }
+            }
             HostFnKind::Getrawmetatable => match args.first() {
                 Some(Val::Table(t)) => Ok(vec![t
                     .borrow()
@@ -1920,6 +3244,7 @@ impl RobloxEnv {
                         Val::str_from(ty.as_bytes().to_vec()),
                     );
                     let mt_rc = Rc::new(RefCell::new(mt));
+                    self.readonly_tables.insert(mt_id);
                     t.borrow_mut().metatable = Some(mt_rc.clone());
                     Ok(vec![Val::Table(mt_rc)])
                 }
@@ -1937,8 +3262,25 @@ impl RobloxEnv {
                     Ok(vec![args.first().cloned().unwrap_or(Val::Nil)])
                 }
             }
-            HostFnKind::Setreadonly => Ok(vec![]),
-            HostFnKind::Isreadonly => Ok(vec![Val::Bool(false)]),
+            HostFnKind::Setreadonly => {
+                if let Some(Val::Table(t)) = args.first() {
+                    let ro = args.get(1).map(|v| v.is_truthy()).unwrap_or(false);
+                    let tid = t.borrow().id;
+                    if ro {
+                        self.readonly_tables.insert(tid);
+                    } else {
+                        self.readonly_tables.remove(&tid);
+                    }
+                }
+                Ok(vec![])
+            }
+            HostFnKind::Isreadonly => {
+                let ro = match args.first() {
+                    Some(Val::Table(t)) => self.readonly_tables.contains(&t.borrow().id),
+                    _ => false,
+                };
+                Ok(vec![Val::Bool(ro)])
+            }
             HostFnKind::IdentifyExecutor => Ok(vec![
                 Val::str_from(b"Wave".to_vec()),
                 Val::str_from(b"1.0".to_vec()),
@@ -1947,6 +3289,7 @@ impl RobloxEnv {
                 let target = match args.first() {
                     Some(Val::HostFn(hid, _)) => match self.host_fns.get(hid) {
                         Some(HostFnKind::ClonedFn(cid)) => self.cloned_fns.get(cid),
+                        Some(HostFnKind::CClosureWrap(_)) => return Ok(vec![Val::Bool(false)]),
                         _ => args.first(),
                     },
                     other => other,
@@ -1958,6 +3301,7 @@ impl RobloxEnv {
                 let target = match args.first() {
                     Some(Val::HostFn(hid, _)) => match self.host_fns.get(hid) {
                         Some(HostFnKind::ClonedFn(cid)) => self.cloned_fns.get(cid),
+                        Some(HostFnKind::CClosureWrap(_)) => return Ok(vec![Val::Bool(true)]),
                         _ => args.first(),
                     },
                     other => other,
@@ -1965,12 +3309,14 @@ impl RobloxEnv {
                 let is_c = matches!(target, Some(Val::Builtin(_) | Val::HostFn(_, _)));
                 Ok(vec![Val::Bool(is_c)])
             }
-            HostFnKind::ClonedFn(_) | HostFnKind::DebugGetinfo => {
+            HostFnKind::ClonedFn(_) | HostFnKind::CClosureWrap(_) | HostFnKind::DebugGetinfo => {
                 Err(EvalError::Runtime("unrouted host fn".into()))
             }
             HostFnKind::HttpRequest => {
                 let mut method = "GET".to_string();
                 let mut url = "<unknown>".to_string();
+                let mut headers: Vec<(String, String)> = Vec::new();
+                let mut body: Option<Vec<u8>> = None;
                 if let Some(Val::Table(t)) = args.first() {
                     let tb = t.borrow();
                     if let Val::Str(u) = tb.raw_get_str(b"Url") {
@@ -1982,6 +3328,140 @@ impl RobloxEnv {
                         method = String::from_utf8_lossy(&m).into_owned();
                     } else if let Val::Str(m) = tb.raw_get_str(b"method") {
                         method = String::from_utf8_lossy(&m).into_owned();
+                    }
+                    if let Val::Str(b) = tb.raw_get_str(b"Body") {
+                        body = Some(b.to_vec());
+                    } else if let Val::Str(b) = tb.raw_get_str(b"body") {
+                        body = Some(b.to_vec());
+                    }
+                    let hdr_val = {
+                        let v = tb.raw_get_str(b"Headers");
+                        if matches!(v, Val::Nil) {
+                            tb.raw_get_str(b"headers")
+                        } else {
+                            v
+                        }
+                    };
+                    if let Val::Table(ht) = hdr_val {
+                        let hb = ht.borrow();
+                        for (_, k, v) in &hb.entries {
+                            if let (Val::Str(ks), Val::Str(vs)) = (k, v) {
+                                let kstr = String::from_utf8_lossy(ks)
+                                    .replace(['\r', '\n'], "");
+                                let vstr = String::from_utf8_lossy(vs)
+                                    .replace(['\r', '\n'], "");
+                                if !kstr.is_empty() {
+                                    headers.push((kstr, vstr));
+                                }
+                            }
+                        }
+                    }
+                }
+                let dbg_http = std::env::var("LURAPH_DBG_HTTP").is_ok();
+                if dbg_http {
+                    eprintln!(
+                        "[DBG HTTP] method={} url={} headers={:?} body={}",
+                        method,
+                        url,
+                        headers,
+                        body.as_deref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_else(|| "<none>".into())
+                    );
+                }
+                if is_precheck_http_allowed()
+                    && self.http_req_count < 6
+                    && url.starts_with("https://api.jnkie.com/api/v1/")
+                {
+                    self.http_req_count += 1;
+                    match execute_precheck_http(&method, &url, &headers, body.as_deref()) {
+                        Ok((status, resp_hdrs, resp_body)) => {
+                            if dbg_http {
+                                let preview = String::from_utf8_lossy(
+                                    &resp_body[..resp_body.len().min(200)],
+                                );
+                                eprintln!(
+                                    "[DBG HTTP] status={} body_len={} body={}",
+                                    status,
+                                    resp_body.len(),
+                                    preview
+                                );
+                            }
+                            if let Some((_, dv)) = resp_hdrs.iter().find(|(k, _)| k == "date") {
+                                if let Some(server_secs) = parse_http_date_unix_secs(dv) {
+                                    let local_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    self.server_time_offset_ms = server_secs * 1000 - local_ms;
+                                    if dbg_http {
+                                        eprintln!(
+                                            "[DBG HTTP] server_date={} server_secs={} offset_ms={}",
+                                            dv, server_secs, self.server_time_offset_ms
+                                        );
+                                    }
+                                }
+                            }
+                            if (200..300).contains(&status) || url.contains("/whitelist/verify") {
+                                if (200..300).contains(&status) {
+                                    self.precheck_succeeded = true;
+                                }
+                                let r_id = ev.next_id();
+                                let mut rtbl = LuaTable::new(r_id);
+                                let _ = rtbl.raw_set(
+                                    Val::str_from(b"Success".to_vec()),
+                                    Val::Bool((200..300).contains(&status)),
+                                );
+                                let _ = rtbl.raw_set(
+                                    Val::str_from(b"StatusCode".to_vec()),
+                                    Val::Num(status as f64),
+                                );
+                                let _ = rtbl.raw_set(
+                                    Val::str_from(b"StatusMessage".to_vec()),
+                                    Val::str_from(
+                                        if (200..300).contains(&status) {
+                                            b"OK".to_vec()
+                                        } else {
+                                            format!("HTTP {}", status).into_bytes()
+                                        },
+                                    ),
+                                );
+                                let h_id = ev.next_id();
+                                let mut htbl = LuaTable::new(h_id);
+                                for (hk, hv) in resp_hdrs {
+                                    let _ = htbl.raw_set(
+                                        Val::str_from(hk.into_bytes()),
+                                        Val::str_from(hv.into_bytes()),
+                                    );
+                                }
+                                let _ = rtbl.raw_set(
+                                    Val::str_from(b"Headers".to_vec()),
+                                    Val::Table(Rc::new(RefCell::new(htbl))),
+                                );
+                                let _ = rtbl.raw_set(
+                                    Val::str_from(b"Body".to_vec()),
+                                    Val::str_from(resp_body),
+                                );
+                                return Ok(vec![Val::Table(Rc::new(RefCell::new(rtbl)))]);
+                            }
+                            let snippet = String::from_utf8_lossy(
+                                &resp_body[..resp_body.len().min(120)],
+                            )
+                            .replace(['\r', '\n'], " ");
+                            return Err(EvalError::Runtime(format!(
+                                "remote HTTP request blocked ({} {} -> HTTP {}: {})",
+                                method, url, status, snippet
+                            )));
+                        }
+                        Err(err_msg) => {
+                            if dbg_http {
+                                eprintln!("[DBG HTTP] curl error: {}", err_msg);
+                            }
+                            return Err(EvalError::Runtime(format!(
+                                "remote HTTP request blocked ({} {} -> {})",
+                                method, url, err_msg
+                            )));
+                        }
                     }
                 }
                 Err(EvalError::Runtime(format!(
@@ -2012,6 +3492,8 @@ impl RobloxEnv {
                         parent: parent_id,
                         size: (0.0, 0.0, 0.0, 0.0),
                         position: (0.0, 0.0, 0.0, 0.0),
+                        size3: (4.0, 1.2, 2.0),
+                        cframe: cframe_identity(),
                         control_points: Vec::new(),
                         children: Vec::new(),
                         tags: Vec::new(),
@@ -3069,21 +4551,115 @@ impl RobloxEnv {
                 ))])
             }
             HostFnKind::UDim2Method(_) => Ok(Vec::new()),
-            HostFnKind::CFrameCtor(_) => {
-                let mut mat = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-                if let Some(Val::Roblox(RobloxConst::Vector3(x, y, z))) = args.first() {
-                    mat[0] = *x;
-                    mat[1] = *y;
-                    mat[2] = *z;
-                } else if args.len() >= 3 {
-                    if let (Some(x), Some(y), Some(z)) =
-                        (args[0].as_num(), args[1].as_num(), args[2].as_num())
-                    {
-                        mat[0] = x;
-                        mat[1] = y;
-                        mat[2] = z;
+            HostFnKind::CFrameCtor(cname) => {
+                let as_v3 = |v: Option<&Val>| -> Option<(f64, f64, f64)> {
+                    match v {
+                        Some(Val::Roblox(RobloxConst::Vector3(x, y, z)))
+                        | Some(Val::Roblox(RobloxConst::Vector(x, y, z))) => Some((*x, *y, *z)),
+                        _ => None,
                     }
-                }
+                };
+                let mat = match cname {
+                    "Angles" | "fromEulerAnglesXYZ" => {
+                        let rx = args.first().and_then(|v| v.as_num()).unwrap_or(0.0);
+                        let ry = args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0);
+                        let rz = args.get(2).and_then(|v| v.as_num()).unwrap_or(0.0);
+                        cframe_from_euler_xyz(rx, ry, rz)
+                    }
+                    "fromOrientation" | "fromEulerAnglesYXZ" => {
+                        let rx = args.first().and_then(|v| v.as_num()).unwrap_or(0.0);
+                        let ry = args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0);
+                        let rz = args.get(2).and_then(|v| v.as_num()).unwrap_or(0.0);
+                        cframe_from_euler_yxz(rx, ry, rz)
+                    }
+                    "fromEulerAngles" => {
+                        let rx = args.first().and_then(|v| v.as_num()).unwrap_or(0.0);
+                        let ry = args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0);
+                        let rz = args.get(2).and_then(|v| v.as_num()).unwrap_or(0.0);
+                        let order = match args.get(3) {
+                            Some(Val::Userdata(eid, "EnumItem", _)) => {
+                                self.enum_items.get(eid).map(|t| t.2).unwrap_or(0)
+                            }
+                            Some(Val::Num(n)) => *n as i64,
+                            _ => 0,
+                        };
+                        cframe_from_euler_order(rx, ry, rz, order)
+                    }
+                    "fromAxisAngle" => {
+                        let axis = as_v3(args.first()).unwrap_or((1.0, 0.0, 0.0));
+                        let angle = args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0);
+                        cframe_from_axis_angle(axis, angle)
+                    }
+                    "fromRotationBetweenVectors" => {
+                        let a = as_v3(args.first()).unwrap_or((1.0, 0.0, 0.0));
+                        let b = as_v3(args.get(1)).unwrap_or((1.0, 0.0, 0.0));
+                        cframe_from_rotation_between_vectors(a, b)
+                    }
+                    "fromMatrix" => {
+                        let pos = as_v3(args.first()).unwrap_or((0.0, 0.0, 0.0));
+                        let vx = as_v3(args.get(1)).unwrap_or((1.0, 0.0, 0.0));
+                        let vy = as_v3(args.get(2)).unwrap_or((0.0, 1.0, 0.0));
+                        let vz = as_v3(args.get(3)).unwrap_or_else(|| {
+                            let c = v3_cross(vx, vy);
+                            v3_unit(c, (0.0, 0.0, 1.0))
+                        });
+                        cframe_round_f32([
+                            pos.0, pos.1, pos.2,
+                            vx.0, vy.0, vz.0,
+                            vx.1, vy.1, vz.1,
+                            vx.2, vy.2, vz.2,
+                        ])
+                    }
+                    "lookAt" => {
+                        let at = as_v3(args.first()).unwrap_or((0.0, 0.0, 0.0));
+                        let target = as_v3(args.get(1)).unwrap_or((0.0, 0.0, -1.0));
+                        let up = as_v3(args.get(2)).unwrap_or((0.0, 1.0, 0.0));
+                        cframe_look_at(at, target, up)
+                    }
+                    "lookAlong" => {
+                        let at = as_v3(args.first()).unwrap_or((0.0, 0.0, 0.0));
+                        let dir = as_v3(args.get(1)).unwrap_or((0.0, 0.0, -1.0));
+                        let up = as_v3(args.get(2)).unwrap_or((0.0, 1.0, 0.0));
+                        cframe_look_at(at, (at.0 + dir.0, at.1 + dir.1, at.2 + dir.2), up)
+                    }
+                    _ => {
+                        // CFrame.new(...)
+                        if let Some(pos) = as_v3(args.first()) {
+                            if let Some(target) = as_v3(args.get(1)) {
+                                cframe_look_at(pos, target, (0.0, 1.0, 0.0))
+                            } else {
+                                cframe_round_f32([
+                                    pos.0, pos.1, pos.2, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                                    1.0,
+                                ])
+                            }
+                        } else if args.len() >= 12 {
+                            let mut m = cframe_identity();
+                            for i in 0..12 {
+                                m[i] = args[i].as_num().unwrap_or(m[i]);
+                            }
+                            cframe_round_f32(m)
+                        } else if args.len() >= 7 {
+                            let tx = args[0].as_num().unwrap_or(0.0);
+                            let ty = args[1].as_num().unwrap_or(0.0);
+                            let tz = args[2].as_num().unwrap_or(0.0);
+                            let qx = args[3].as_num().unwrap_or(0.0);
+                            let qy = args[4].as_num().unwrap_or(0.0);
+                            let qz = args[5].as_num().unwrap_or(0.0);
+                            let qw = args[6].as_num().unwrap_or(1.0);
+                            cframe_from_quat(tx, ty, tz, qx, qy, qz, qw)
+                        } else if args.len() >= 3 {
+                            let tx = args[0].as_num().unwrap_or(0.0);
+                            let ty = args[1].as_num().unwrap_or(0.0);
+                            let tz = args[2].as_num().unwrap_or(0.0);
+                            cframe_round_f32([
+                                tx, ty, tz, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                            ])
+                        } else {
+                            cframe_identity()
+                        }
+                    }
+                };
                 Ok(vec![self.new_cframe(ev, mat)])
             }
             HostFnKind::CFrameMethod(m) => {
@@ -3092,27 +4668,103 @@ impl RobloxEnv {
                         .cframes
                         .get(id)
                         .copied()
-                        .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-                    _ => [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                        .unwrap_or_else(cframe_identity),
+                    _ => cframe_identity(),
+                };
+                let arg_cf = |idx: usize| -> [f64; 12] {
+                    match args.get(idx) {
+                        Some(Val::Userdata(id, "CFrame", _)) => self
+                            .cframes
+                            .get(id)
+                            .copied()
+                            .unwrap_or_else(cframe_identity),
+                        _ => cframe_identity(),
+                    }
+                };
+                let arg_v3 = |idx: usize| -> (f64, f64, f64) {
+                    match args.get(idx) {
+                        Some(Val::Roblox(RobloxConst::Vector3(x, y, z)))
+                        | Some(Val::Roblox(RobloxConst::Vector(x, y, z))) => (*x, *y, *z),
+                        _ => (0.0, 0.0, 0.0),
+                    }
                 };
                 match m {
-                    "Inverse" | "Orthonormalize" | "Lerp" | "ToWorldSpace" | "ToObjectSpace" => {
-                        Ok(vec![self.new_cframe(ev, mat)])
+                    "Inverse" => Ok(vec![self.new_cframe(ev, cframe_inverse(&mat))]),
+                    "Orthonormalize" => Ok(vec![self.new_cframe(ev, cframe_orthonormalize(&mat))]),
+                    "Lerp" => {
+                        let goal = arg_cf(1);
+                        let alpha = args.get(2).and_then(|v| v.as_num()).unwrap_or(0.0);
+                        Ok(vec![self.new_cframe(ev, cframe_lerp(&mat, &goal, alpha))])
                     }
-                    "PointToWorldSpace" | "PointToObjectSpace" | "VectorToWorldSpace"
-                    | "VectorToObjectSpace" => {
-                        Ok(vec![Val::Roblox(RobloxConst::Vector3(mat[0], mat[1], mat[2]))])
+                    "ToWorldSpace" => {
+                        let other = arg_cf(1);
+                        Ok(vec![self.new_cframe(ev, cframe_mul(&mat, &other))])
                     }
-                    "ToEulerAnglesXYZ" | "ToEulerAnglesYXZ" | "ToEulerAngles" | "ToOrientation" => {
-                        Ok(vec![Val::Num(0.0), Val::Num(0.0), Val::Num(0.0)])
+                    "ToObjectSpace" => {
+                        let other = arg_cf(1);
+                        let inv = cframe_inverse(&mat);
+                        Ok(vec![self.new_cframe(ev, cframe_mul(&inv, &other))])
+                    }
+                    "PointToWorldSpace" => {
+                        let p = cframe_mul_vec3(&mat, arg_v3(1));
+                        Ok(vec![Val::Roblox(RobloxConst::Vector3(p.0, p.1, p.2))])
+                    }
+                    "PointToObjectSpace" => {
+                        let inv = cframe_inverse(&mat);
+                        let p = cframe_mul_vec3(&inv, arg_v3(1));
+                        Ok(vec![Val::Roblox(RobloxConst::Vector3(p.0, p.1, p.2))])
+                    }
+                    "VectorToWorldSpace" => {
+                        let v = cframe_vec_to_world(&mat, arg_v3(1));
+                        Ok(vec![Val::Roblox(RobloxConst::Vector3(v.0, v.1, v.2))])
+                    }
+                    "VectorToObjectSpace" => {
+                        let inv = cframe_inverse(&mat);
+                        let v = cframe_vec_to_world(&inv, arg_v3(1));
+                        Ok(vec![Val::Roblox(RobloxConst::Vector3(v.0, v.1, v.2))])
+                    }
+                    "ToEulerAnglesXYZ" => {
+                        let (rx, ry, rz) = cframe_to_euler_xyz(&mat);
+                        Ok(vec![Val::Num(rx), Val::Num(ry), Val::Num(rz)])
+                    }
+                    "ToEulerAnglesYXZ" | "ToOrientation" => {
+                        let (rx, ry, rz) = cframe_to_euler_yxz(&mat);
+                        Ok(vec![Val::Num(rx), Val::Num(ry), Val::Num(rz)])
+                    }
+                    "ToEulerAngles" => {
+                        let order = match args.get(1) {
+                            Some(Val::Userdata(eid, "EnumItem", _)) => {
+                                self.enum_items.get(eid).map(|t| t.2).unwrap_or(0)
+                            }
+                            _ => 0,
+                        };
+                        let (rx, ry, rz) = if order == 3 {
+                            cframe_to_euler_yxz(&mat)
+                        } else {
+                            cframe_to_euler_xyz(&mat)
+                        };
+                        Ok(vec![Val::Num(rx), Val::Num(ry), Val::Num(rz)])
                     }
                     "GetComponents" => Ok(mat.iter().map(|&v| Val::Num(v)).collect()),
-                    "ToAxisAngle" => Ok(vec![
-                        Val::Roblox(RobloxConst::Vector3(1.0, 0.0, 0.0)),
-                        Val::Num(0.0),
-                    ]),
-                    "FuzzyEq" => Ok(vec![Val::Bool(true)]),
-                    "AngleBetween" => Ok(vec![Val::Num(0.0)]),
+                    "ToAxisAngle" => {
+                        let (axis, angle) = cframe_to_axis_angle(&mat);
+                        Ok(vec![
+                            Val::Roblox(RobloxConst::Vector3(axis.0, axis.1, axis.2)),
+                            Val::Num(angle),
+                        ])
+                    }
+                    "FuzzyEq" => {
+                        let other = arg_cf(1);
+                        let eps = args.get(2).and_then(|v| v.as_num()).unwrap_or(1e-5);
+                        let ok = mat.iter().zip(other.iter()).all(|(a, b)| (a - b).abs() <= eps);
+                        Ok(vec![Val::Bool(ok)])
+                    }
+                    "AngleBetween" => {
+                        let other = arg_cf(1);
+                        let rel = cframe_mul(&cframe_inverse(&mat), &other);
+                        let (_, angle) = cframe_to_axis_angle(&rel);
+                        Ok(vec![Val::Num(angle)])
+                    }
                     _ => Ok(Vec::new()),
                 }
             }
@@ -3297,21 +4949,82 @@ impl RobloxEnv {
                         a3 + (a0 - a1) * (a4 - a3) / (a2 - a1)
                     }
                     "random" => {
+                        let u = pcg32_next_double(&mut self.math_rng);
                         if args.is_empty() {
-                            0.5
+                            u
+                        } else if args.len() == 1 {
+                            let hi = a0.floor();
+                            if hi < 1.0 {
+                                1.0
+                            } else {
+                                (u * hi).floor() + 1.0
+                            }
                         } else {
-                            a0
+                            let lo = a0.floor();
+                            let hi = a1.floor();
+                            if hi <= lo {
+                                lo
+                            } else {
+                                lo + (u * (hi - lo + 1.0)).floor()
+                            }
                         }
                     }
-                    "randomseed" | "noise" => 0.0,
+                    "randomseed" => {
+                        self.math_rng = pcg32_seed((a0 as i64) as u64);
+                        0.0
+                    }
+                    "noise" => 0.0,
                     _ => 0.0,
                 };
                 Ok(vec![Val::Num(r)])
             }
             HostFnKind::StdStub(m) => match m {
-                "freeze" => Ok(vec![args.into_iter().next().unwrap_or(Val::Nil)]),
-                "isfrozen" => Ok(vec![Val::Bool(false)]),
-                "clock" | "time" | "difftime" => Ok(vec![Val::Num(1.0)]),
+                "freeze" => {
+                    if let Some(Val::Table(t)) = args.first() {
+                        self.readonly_tables.insert(t.borrow().id);
+                    }
+                    Ok(vec![args.into_iter().next().unwrap_or(Val::Nil)])
+                }
+                "isfrozen" => {
+                    let ro = match args.first() {
+                        Some(Val::Table(t)) => self.readonly_tables.contains(&t.borrow().id),
+                        _ => false,
+                    };
+                    Ok(vec![Val::Bool(ro)])
+                }
+                "setmemorycategory" => {
+                    let new_cat = args
+                        .first()
+                        .and_then(|v| match v {
+                            Val::Str(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let prev = std::mem::replace(&mut self.memory_category, new_cat);
+                    Ok(vec![Val::str_from(prev.into_bytes())])
+                }
+                "resetmemorycategory" => {
+                    self.memory_category.clear();
+                    Ok(Vec::new())
+                }
+                "getmemorycategory" => {
+                    Ok(vec![Val::str_from(self.memory_category.as_bytes().to_vec())])
+                }
+                "clock" => {
+                    let secs = 100.0 + self.clock_start.elapsed().as_secs_f64();
+                    Ok(vec![Val::Num(secs)])
+                }
+                "time" => {
+                    let secs = (self.now_unix_ms() / 1000) as f64;
+                    Ok(vec![Val::Num(secs)])
+                }
+                "difftime" => {
+                    let t2 = args.first().and_then(|v| v.as_num()).unwrap_or(0.0);
+                    let t1 = args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0);
+                    Ok(vec![Val::Num(t2 - t1)])
+                }
+                "version" => Ok(vec![Val::str_from(b"0.660.0.6600660".to_vec())]),
+                "gcinfo" => Ok(vec![Val::Num(1024.0)]),
                 _ => Ok(Vec::new()),
             },
             HostFnKind::StringGmatchIter(gid) => {
@@ -3345,7 +5058,243 @@ impl RobloxEnv {
                         m
                     )));
                 }
-                Ok(Vec::new())
+                match m {
+                    "JSONDecode" => {
+                        let raw = arg_str(&args, 1, "JSONDecode")?;
+                        let v = json_decode_val(ev, &raw).map_err(|e| {
+                            EvalError::Runtime(format!("Can't parse JSON: {}", e))
+                        })?;
+                        Ok(vec![v])
+                    }
+                    "JSONEncode" => {
+                        let v = args.get(1).cloned().unwrap_or(Val::Nil);
+                        let mut out = String::new();
+                        json_encode_val(&v, &mut out, 0).map_err(EvalError::Runtime)?;
+                        Ok(vec![Val::str_from(out.into_bytes())])
+                    }
+                    "GenerateGUID" => {
+                        let wrap = !matches!(args.get(1), Some(Val::Bool(false)));
+                        let id = ev.next_id();
+                        let guid = format!(
+                            "{:08x}-4{:03x}-4{:03x}-8{:03x}-{:012x}",
+                            (id.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A) as u32,
+                            (id & 0xFFF) as u16,
+                            ((id >> 12) & 0xFFF) as u16,
+                            ((id >> 24) & 0xFFF) as u16,
+                            id.wrapping_mul(0xBF58_476D_1CE4_E5B9) & 0xFFFF_FFFF_FFFF
+                        );
+                        let s = if wrap { format!("{{{}}}", guid) } else { guid };
+                        Ok(vec![Val::str_from(s.into_bytes())])
+                    }
+                    "GetSecret" => Err(EvalError::Runtime(
+                        "Can't find secret with given key".into(),
+                    )),
+                    "GetUserAgent" => Ok(vec![Val::str_from(b"Roblox/WinInet".to_vec())]),
+                    "GetClientId" => Ok(vec![Val::str_from(
+                        b"7F2A1B3C-4D5E-4F60-8A1B-2C3D4E5F6071".to_vec(),
+                    )]),
+                    "GetSessionId" | "GetPlaySessionId" => Ok(vec![Val::str_from(
+                        b"1A2B3C4D-5E6F-4708-9A0B-1C2D3E4F5061".to_vec(),
+                    )]),
+                    "GetTotalMemoryUsageMb" | "GetMemoryUsageMbForTag" => {
+                        Ok(vec![Val::Num(256.0)])
+                    }
+                    "GetScreenResolution" => {
+                        Ok(vec![Val::Roblox(RobloxConst::Vector2(1920.0, 1080.0))])
+                    }
+                    "GetGuiInset" => Ok(vec![
+                        Val::Roblox(RobloxConst::Vector2(0.0, 58.0)),
+                        Val::Roblox(RobloxConst::Vector2(0.0, 0.0)),
+                    ]),
+                    "GetPlatform" => Ok(vec![self.get_or_create_enum_item(ev, "Platform", "Windows", 0)]),
+                    "GetLastInputType" => {
+                        Ok(vec![self.get_or_create_enum_item(ev, "UserInputType", "Keyboard", 8)])
+                    }
+                    "GetMouseLocation" => {
+                        Ok(vec![Val::Roblox(RobloxConst::Vector2(960.0, 540.0))])
+                    }
+                    "GetMouse" => {
+                        let mid = ev.next_id();
+                        let mtbl = Rc::new(RefCell::new(LuaTable::new(mid)));
+                        let _ = mtbl.borrow_mut().raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(b"Mouse".to_vec()));
+                        let _ = mtbl.borrow_mut().raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(b"Mouse".to_vec()));
+                        let _ = mtbl.borrow_mut().raw_set(Val::str_from(b"X".to_vec()), Val::Num(960.0));
+                        let _ = mtbl.borrow_mut().raw_set(Val::str_from(b"Y".to_vec()), Val::Num(540.0));
+                        self.instances.insert(
+                            mid,
+                            MockInstance {
+                                class_name: "Mouse".into(),
+                                name: "Mouse".into(),
+                                parent: None,
+                                size: (0.0, 0.0, 0.0, 0.0),
+                                position: (0.0, 0.0, 0.0, 0.0),
+                                size3: (0.0, 0.0, 0.0),
+                                cframe: cframe_identity(),
+                                control_points: Vec::new(),
+                                children: Vec::new(),
+                                tags: Vec::new(),
+                                attributes: Vec::new(),
+                                destroyed: false,
+                            },
+                        );
+                        let mval = Val::Userdata(mid, "Instance", mtbl);
+                        self.instance_vals.insert(mid, mval.clone());
+                        Ok(vec![mval])
+                    }
+                    "GetValue" => {
+                        let id = match args.first() {
+                            Some(Val::Userdata(id, "Instance", _)) => *id,
+                            _ => 0,
+                        };
+                        Ok(vec![Val::Num(16.0 + ((id % 97) as f64) * 0.25)])
+                    }
+                    "GetValueString" => {
+                        let id = match args.first() {
+                            Some(Val::Userdata(id, "Instance", _)) => *id,
+                            _ => 0,
+                        };
+                        let v = 16.0 + ((id % 97) as f64) * 0.25;
+                        Ok(vec![Val::str_from(format!("{:.2}", v).into_bytes())])
+                    }
+                    "SetTeleportSetting" => {
+                        let kb = arg_str(&args, 1, "SetTeleportSetting")?;
+                        let k = String::from_utf8_lossy(&kb).into_owned();
+                        let v = args.get(2).cloned().unwrap_or(Val::Nil);
+                        if matches!(v, Val::Nil) {
+                            self.teleport_settings.remove(&k);
+                        } else {
+                            self.teleport_settings.insert(k, v);
+                        }
+                        Ok(Vec::new())
+                    }
+                    "GetTeleportSetting" => {
+                        let kb = arg_str(&args, 1, "GetTeleportSetting")?;
+                        let k = String::from_utf8_lossy(&kb);
+                        let v = self
+                            .teleport_settings
+                            .get(k.as_ref())
+                            .cloned()
+                            .unwrap_or(Val::Nil);
+                        Ok(vec![v])
+                    }
+                    "SetTeleportData" => {
+                        if let Some(Val::Userdata(id, "Instance", _)) = args.first() {
+                            let v = args.get(1).cloned().unwrap_or(Val::Nil);
+                            if matches!(v, Val::Nil) {
+                                self.teleport_data.remove(id);
+                            } else {
+                                self.teleport_data.insert(*id, v);
+                            }
+                        }
+                        Ok(Vec::new())
+                    }
+                    "GetTeleportData" => {
+                        let v = match args.first() {
+                            Some(Val::Userdata(id, "Instance", _)) => {
+                                self.teleport_data.get(id).cloned().unwrap_or(Val::Nil)
+                            }
+                            _ => Val::Nil,
+                        };
+                        Ok(vec![v])
+                    }
+                    "SetTutorialState" => {
+                        if let Ok(kb) = arg_str(&args, 1, "SetTutorialState") {
+                            let val = args.get(2).map(|v| v.is_truthy()).unwrap_or(false);
+                            self.tutorial_states
+                                .insert(String::from_utf8_lossy(&kb).into_owned(), val);
+                        }
+                        Ok(Vec::new())
+                    }
+                    "GetTutorialState" => {
+                        let val = match arg_str(&args, 1, "GetTutorialState") {
+                            Ok(kb) => self
+                                .tutorial_states
+                                .get(String::from_utf8_lossy(&kb).as_ref())
+                                .copied()
+                                .unwrap_or(false),
+                            Err(_) => false,
+                        };
+                        Ok(vec![Val::Bool(val)])
+                    }
+                    "SetOnboardingCompleted" => Ok(Vec::new()),
+                    "GetOnboardingCompleted" => Ok(vec![Val::Bool(true)]),
+                    "SetItem" => {
+                        let kb = arg_str(&args, 1, "SetItem")?;
+                        let vb = arg_str(&args, 2, "SetItem")?;
+                        self.mem_storage.insert(
+                            String::from_utf8_lossy(&kb).into_owned(),
+                            String::from_utf8_lossy(&vb).into_owned(),
+                        );
+                        Ok(Vec::new())
+                    }
+                    "GetItem" => {
+                        let kb = arg_str(&args, 1, "GetItem")?;
+                        let k = String::from_utf8_lossy(&kb);
+                        let v = self
+                            .mem_storage
+                            .get(k.as_ref())
+                            .cloned()
+                            .unwrap_or_default();
+                        Ok(vec![Val::str_from(v.into_bytes())])
+                    }
+                    "HasItem" => {
+                        let kb = arg_str(&args, 1, "HasItem")?;
+                        let k = String::from_utf8_lossy(&kb);
+                        Ok(vec![Val::Bool(self.mem_storage.contains_key(k.as_ref()))])
+                    }
+                    "RemoveItem" => {
+                        let kb = arg_str(&args, 1, "RemoveItem")?;
+                        let k = String::from_utf8_lossy(&kb);
+                        self.mem_storage.remove(k.as_ref());
+                        Ok(Vec::new())
+                    }
+                    "IsVibrationSupported" | "IsMotorSupported" => Ok(vec![Val::Bool(false)]),
+                    "GetMotor" => Ok(vec![Val::Num(0.0)]),
+                    "SetMotor" => Ok(Vec::new()),
+                    "HttpGet" => {
+                        let url = args
+                            .get(1)
+                            .and_then(|v| match v {
+                                Val::Str(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| "<unknown>".into());
+                        if std::env::var("LURAPH_DBG_HTTP").is_ok() {
+                            eprintln!("[DBG HTTP] game:HttpGet url={}", url);
+                        }
+                        Err(EvalError::Runtime(format!(
+                            "remote HTTP request blocked (GET {})",
+                            url
+                        )))
+                    }
+                    _ => {
+                        let cls = match args.first() {
+                            Some(Val::Userdata(id, "Instance", _)) => self
+                                .instances
+                                .get(id)
+                                .map(|i| i.class_name.clone())
+                                .unwrap_or_default(),
+                            _ => String::new(),
+                        };
+                        if let Some(rty) = crate::roblox_api::lookup_method_return_type(&cls, m, None) {
+                            match rty.as_str() {
+                                "int" | "int64" | "float" | "double" => return Ok(vec![Val::Num(0.0)]),
+                                "bool" => return Ok(vec![Val::Bool(false)]),
+                                "string" => return Ok(vec![Val::str_from(Vec::new())]),
+                                "Vector2" => return Ok(vec![Val::Roblox(RobloxConst::Vector2(0.0, 0.0))]),
+                                "Vector3" => return Ok(vec![Val::Roblox(RobloxConst::Vector3(0.0, 0.0, 0.0))]),
+                                "CFrame" => return Ok(vec![self.new_cframe(ev, cframe_identity())]),
+                                "UDim2" => return Ok(vec![Val::Roblox(RobloxConst::UDim2(0.0, 0.0, 0.0, 0.0))]),
+                                "UDim" => return Ok(vec![Val::Roblox(RobloxConst::UDim(0.0, 0.0))]),
+                                "Color3" => return Ok(vec![Val::Roblox(RobloxConst::Color3(0.0, 0.0, 0.0))]),
+                                "Rect" => return Ok(vec![Val::Roblox(RobloxConst::Rect(0.0, 0.0, 0.0, 0.0))]),
+                                "Array" | "Objects" | "Dictionary" => return Ok(vec![ev.new_table_val()]),
+                                _ => {}
+                            }
+                        }
+                        Ok(Vec::new())
+                    }
+                }
             }
             HostFnKind::NoopMethod => Ok(Vec::new()),
             HostFnKind::ProbeProxy => Ok(vec![self.probe_proxy_val.clone().unwrap_or(Val::Nil)]),
@@ -3698,6 +5647,836 @@ fn lookup_enum_name(enum_name: &str, val: i64) -> Option<&'static str> {
     crate::roblox_enums::lookup_enum_name(enum_name, val)
 }
 
+fn cframe_identity() -> [f64; 12] {
+    [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+#[inline]
+fn cframe_round_f32(m: [f64; 12]) -> [f64; 12] {
+    let mut out = [0.0f64; 12];
+    for i in 0..12 {
+        out[i] = (m[i] as f32) as f64;
+    }
+    out
+}
+
+#[inline]
+fn v3_cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        a.1 * b.2 - a.2 * b.1,
+        a.2 * b.0 - a.0 * b.2,
+        a.0 * b.1 - a.1 * b.0,
+    )
+}
+
+#[inline]
+fn v3_dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    a.0 * b.0 + a.1 * b.1 + a.2 * b.2
+}
+
+#[inline]
+fn v3_unit(v: (f64, f64, f64), fallback: (f64, f64, f64)) -> (f64, f64, f64) {
+    let len = (v.0 * v.0 + v.1 * v.1 + v.2 * v.2).sqrt();
+    if len > 1e-12 {
+        (v.0 / len, v.1 / len, v.2 / len)
+    } else {
+        fallback
+    }
+}
+
+fn cframe_mul(a: &[f64; 12], b: &[f64; 12]) -> [f64; 12] {
+    let mut m = [0.0f64; 12];
+    m[0] = ((a[3] as f32) * (b[0] as f32) + (a[4] as f32) * (b[1] as f32) + (a[5] as f32) * (b[2] as f32) + (a[0] as f32)) as f64;
+    m[1] = ((a[6] as f32) * (b[0] as f32) + (a[7] as f32) * (b[1] as f32) + (a[8] as f32) * (b[2] as f32) + (a[1] as f32)) as f64;
+    m[2] = ((a[9] as f32) * (b[0] as f32) + (a[10] as f32) * (b[1] as f32) + (a[11] as f32) * (b[2] as f32) + (a[2] as f32)) as f64;
+    for row in 0..3 {
+        for col in 0..3 {
+            let v = (a[3 + row * 3] as f32) * (b[3 + col] as f32)
+                + (a[3 + row * 3 + 1] as f32) * (b[6 + col] as f32)
+                + (a[3 + row * 3 + 2] as f32) * (b[9 + col] as f32);
+            m[3 + row * 3 + col] = v as f64;
+        }
+    }
+    m
+}
+
+fn cframe_mul_vec3(a: &[f64; 12], v: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (vx, vy, vz) = (v.0 as f32, v.1 as f32, v.2 as f32);
+    let x = (a[3] as f32) * vx + (a[4] as f32) * vy + (a[5] as f32) * vz + (a[0] as f32);
+    let y = (a[6] as f32) * vx + (a[7] as f32) * vy + (a[8] as f32) * vz + (a[1] as f32);
+    let z = (a[9] as f32) * vx + (a[10] as f32) * vy + (a[11] as f32) * vz + (a[2] as f32);
+    (x as f64, y as f64, z as f64)
+}
+
+fn cframe_vec_to_world(a: &[f64; 12], v: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (vx, vy, vz) = (v.0 as f32, v.1 as f32, v.2 as f32);
+    let x = (a[3] as f32) * vx + (a[4] as f32) * vy + (a[5] as f32) * vz;
+    let y = (a[6] as f32) * vx + (a[7] as f32) * vy + (a[8] as f32) * vz;
+    let z = (a[9] as f32) * vx + (a[10] as f32) * vy + (a[11] as f32) * vz;
+    (x as f64, y as f64, z as f64)
+}
+
+fn cframe_inverse(a: &[f64; 12]) -> [f64; 12] {
+    let (tx, ty, tz) = (a[0] as f32, a[1] as f32, a[2] as f32);
+    let (r00, r01, r02) = (a[3] as f32, a[4] as f32, a[5] as f32);
+    let (r10, r11, r12) = (a[6] as f32, a[7] as f32, a[8] as f32);
+    let (r20, r21, r22) = (a[9] as f32, a[10] as f32, a[11] as f32);
+    let ix = -(r00 * tx + r10 * ty + r20 * tz);
+    let iy = -(r01 * tx + r11 * ty + r21 * tz);
+    let iz = -(r02 * tx + r12 * ty + r22 * tz);
+    [
+        ix as f64, iy as f64, iz as f64,
+        r00 as f64, r10 as f64, r20 as f64,
+        r01 as f64, r11 as f64, r21 as f64,
+        r02 as f64, r12 as f64, r22 as f64,
+    ]
+}
+
+fn cframe_rot_x(a: f64) -> [f64; 12] {
+    let (s, c) = (a as f32).sin_cos();
+    let (s, c) = (s as f64, c as f64);
+    [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c]
+}
+
+fn cframe_rot_y(a: f64) -> [f64; 12] {
+    let (s, c) = (a as f32).sin_cos();
+    let (s, c) = (s as f64, c as f64);
+    [0.0, 0.0, 0.0, c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c]
+}
+
+fn cframe_rot_z(a: f64) -> [f64; 12] {
+    let (s, c) = (a as f32).sin_cos();
+    let (s, c) = (s as f64, c as f64);
+    [0.0, 0.0, 0.0, c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0]
+}
+
+fn cframe_from_euler_xyz(rx: f64, ry: f64, rz: f64) -> [f64; 12] {
+    let (sx, cx) = (rx as f32).sin_cos();
+    let (sy, cy) = (ry as f32).sin_cos();
+    let (sz, cz) = (rz as f32).sin_cos();
+    [
+        0.0, 0.0, 0.0,
+        (cy * cz) as f64,
+        (-cy * sz) as f64,
+        sy as f64,
+        (sx * sy * cz + cx * sz) as f64,
+        (-sx * sy * sz + cx * cz) as f64,
+        (-sx * cy) as f64,
+        (-cx * sy * cz + sx * sz) as f64,
+        (cx * sy * sz + sx * cz) as f64,
+        (cx * cy) as f64,
+    ]
+}
+
+fn cframe_from_euler_yxz(rx: f64, ry: f64, rz: f64) -> [f64; 12] {
+    let (sx, cx) = (rx as f32).sin_cos();
+    let (sy, cy) = (ry as f32).sin_cos();
+    let (sz, cz) = (rz as f32).sin_cos();
+    [
+        0.0, 0.0, 0.0,
+        (cy * cz + sy * sx * sz) as f64,
+        (-cy * sz + sy * sx * cz) as f64,
+        (sy * cx) as f64,
+        (cx * sz) as f64,
+        (cx * cz) as f64,
+        (-sx) as f64,
+        (-sy * cz + cy * sx * sz) as f64,
+        (sy * sz + cy * sx * cz) as f64,
+        (cy * cx) as f64,
+    ]
+}
+
+fn cframe_from_euler_order(rx: f64, ry: f64, rz: f64, order: i64) -> [f64; 12] {
+    match order {
+        0 => cframe_from_euler_xyz(rx, ry, rz),
+        1 => {
+            let a = cframe_rot_x(rx);
+            let b = cframe_rot_z(rz);
+            let c = cframe_rot_y(ry);
+            cframe_mul(&cframe_mul(&a, &b), &c)
+        }
+        2 => {
+            let a = cframe_rot_y(ry);
+            let b = cframe_rot_z(rz);
+            let c = cframe_rot_x(rx);
+            cframe_mul(&cframe_mul(&a, &b), &c)
+        }
+        3 => cframe_from_euler_yxz(rx, ry, rz),
+        4 => {
+            let a = cframe_rot_z(rz);
+            let b = cframe_rot_x(rx);
+            let c = cframe_rot_y(ry);
+            cframe_mul(&cframe_mul(&a, &b), &c)
+        }
+        5 => {
+            let a = cframe_rot_z(rz);
+            let b = cframe_rot_y(ry);
+            let c = cframe_rot_x(rx);
+            cframe_mul(&cframe_mul(&a, &b), &c)
+        }
+        _ => cframe_from_euler_xyz(rx, ry, rz),
+    }
+}
+
+fn cframe_to_euler_xyz(m: &[f64; 12]) -> (f64, f64, f64) {
+    let r02 = m[5];
+    if r02 < 1.0 - 1e-6 {
+        if r02 > -1.0 + 1e-6 {
+            let ry = r02.asin();
+            let rx = (-m[8]).atan2(m[11]);
+            let rz = (-m[4]).atan2(m[3]);
+            (rx, ry, rz)
+        } else {
+            let ry = -std::f64::consts::FRAC_PI_2;
+            let rx = -m[6].atan2(m[7]);
+            (rx, ry, 0.0)
+        }
+    } else {
+        let ry = std::f64::consts::FRAC_PI_2;
+        let rx = m[6].atan2(m[7]);
+        (rx, ry, 0.0)
+    }
+}
+
+fn cframe_to_euler_yxz(m: &[f64; 12]) -> (f64, f64, f64) {
+    let r12 = m[8];
+    if r12 < 1.0 - 1e-6 {
+        if r12 > -1.0 + 1e-6 {
+            let rx = (-r12).asin();
+            let ry = m[5].atan2(m[11]);
+            let rz = m[6].atan2(m[7]);
+            (rx, ry, rz)
+        } else {
+            let rx = std::f64::consts::FRAC_PI_2;
+            let ry = m[4].atan2(m[3]);
+            (rx, ry, 0.0)
+        }
+    } else {
+        let rx = -std::f64::consts::FRAC_PI_2;
+        let ry = (-m[4]).atan2(m[3]);
+        (rx, ry, 0.0)
+    }
+}
+
+fn cframe_from_axis_angle(axis: (f64, f64, f64), angle: f64) -> [f64; 12] {
+    let (ux, uy, uz) = v3_unit(axis, (1.0, 0.0, 0.0));
+    let (s, c) = angle.sin_cos();
+    let t = 1.0 - c;
+    cframe_round_f32([
+        0.0, 0.0, 0.0,
+        t * ux * ux + c, t * ux * uy - s * uz, t * ux * uz + s * uy,
+        t * ux * uy + s * uz, t * uy * uy + c, t * uy * uz - s * ux,
+        t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c,
+    ])
+}
+
+fn cframe_from_rotation_between_vectors(a: (f64, f64, f64), b: (f64, f64, f64)) -> [f64; 12] {
+    let ua = v3_unit(a, (1.0, 0.0, 0.0));
+    let ub = v3_unit(b, (1.0, 0.0, 0.0));
+    let dot = v3_dot(ua, ub).clamp(-1.0, 1.0);
+    if dot > 1.0 - 1e-6 {
+        return cframe_identity();
+    }
+    if dot < -1.0 + 1e-6 {
+        let ortho = if ua.0.abs() < 0.9 {
+            v3_cross(ua, (1.0, 0.0, 0.0))
+        } else {
+            v3_cross(ua, (0.0, 1.0, 0.0))
+        };
+        return cframe_from_axis_angle(ortho, std::f64::consts::PI);
+    }
+    let axis = v3_cross(ua, ub);
+    cframe_from_axis_angle(axis, dot.acos())
+}
+
+fn cframe_from_quat(tx: f64, ty: f64, tz: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> [f64; 12] {
+    let n = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+    let (x, y, z, w) = if n > 1e-12 {
+        (qx / n, qy / n, qz / n, qw / n)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    cframe_round_f32([
+        tx, ty, tz,
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y),
+        2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+        2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y),
+    ])
+}
+
+fn cframe_look_at(pos: (f64, f64, f64), target: (f64, f64, f64), up: (f64, f64, f64)) -> [f64; 12] {
+    let dz = (pos.0 - target.0, pos.1 - target.1, pos.2 - target.2);
+    let len = (dz.0 * dz.0 + dz.1 * dz.1 + dz.2 * dz.2).sqrt();
+    if len <= 1e-12 {
+        return cframe_round_f32([pos.0, pos.1, pos.2, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    let z = (dz.0 / len, dz.1 / len, dz.2 / len);
+    let raw_x = v3_cross(up, z);
+    let x = if (raw_x.0 * raw_x.0 + raw_x.1 * raw_x.1 + raw_x.2 * raw_x.2) <= 1e-10 {
+        v3_unit(v3_cross((0.0, 0.0, 1.0), z), (1.0, 0.0, 0.0))
+    } else {
+        v3_unit(raw_x, (1.0, 0.0, 0.0))
+    };
+    let y = v3_cross(z, x);
+    cframe_round_f32([
+        pos.0, pos.1, pos.2,
+        x.0, y.0, z.0,
+        x.1, y.1, z.1,
+        x.2, y.2, z.2,
+    ])
+}
+
+fn cframe_from_axes(pos: (f64, f64, f64), axis_x: (f64, f64, f64), axis_y: (f64, f64, f64)) -> [f64; 12] {
+    let x = v3_unit(axis_x, (1.0, 0.0, 0.0));
+    let mut z = v3_cross(x, axis_y);
+    if (z.0 * z.0 + z.1 * z.1 + z.2 * z.2) <= 1e-10 {
+        let fb = if x.1.abs() < 0.9 { (0.0, 1.0, 0.0) } else { (1.0, 0.0, 0.0) };
+        z = v3_cross(x, fb);
+    }
+    let z = v3_unit(z, (0.0, 0.0, 1.0));
+    let y = v3_cross(z, x);
+    cframe_round_f32([
+        pos.0, pos.1, pos.2,
+        x.0, y.0, z.0,
+        x.1, y.1, z.1,
+        x.2, y.2, z.2,
+    ])
+}
+
+fn cframe_orthonormalize(m: &[f64; 12]) -> [f64; 12] {
+    cframe_from_axes(
+        (m[0], m[1], m[2]),
+        (m[3], m[6], m[9]),
+        (m[4], m[7], m[10]),
+    )
+}
+
+fn cframe_to_axis_angle(m: &[f64; 12]) -> ((f64, f64, f64), f64) {
+    let trace = m[3] + m[7] + m[11];
+    let cos_a = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0);
+    let angle = cos_a.acos();
+    if angle.abs() < 1e-6 {
+        return ((1.0, 0.0, 0.0), 0.0);
+    }
+    let ax = (m[10] - m[8], m[5] - m[9], m[6] - m[4]);
+    let axis = v3_unit(ax, (1.0, 0.0, 0.0));
+    (axis, angle)
+}
+
+fn cframe_lerp(a: &[f64; 12], b: &[f64; 12], alpha: f64) -> [f64; 12] {
+    let rel = cframe_mul(&cframe_inverse(a), b);
+    let (axis, angle) = cframe_to_axis_angle(&rel);
+    let step = cframe_from_axis_angle(axis, angle * alpha);
+    let mut out = cframe_mul(a, &step);
+    out[0] = ((a[0] + (b[0] - a[0]) * alpha) as f32) as f64;
+    out[1] = ((a[1] + (b[1] - a[1]) * alpha) as f32) as f64;
+    out[2] = ((a[2] + (b[2] - a[2]) * alpha) as f32) as f64;
+    out
+}
+
+fn b64_encode(input: &[u8]) -> Vec<u8> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize]);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize]);
+        } else {
+            out.push(b'=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize]);
+        } else {
+            out.push(b'=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn b64_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &c in input {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let Some(v) = val(c) else {
+            return Err(format!("invalid base64 byte 0x{:02x}", c));
+        };
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Execute a bounded HTTPS request via system `curl` (pure Rust, zero external crates).
+fn execute_precheck_http(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-i", "--max-time", "12", "-X", method]);
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{}: {}", k, v));
+    }
+    if body.is_some() {
+        cmd.args(["--data-binary", "@-"]);
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.arg("--").arg(url);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("curl spawn failed: {}", e))?;
+    if let Some(b) = body {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(b)
+                .map_err(|e| format!("curl stdin write failed: {}", e))?;
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("curl wait failed: {}", e))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("curl exit {:?}", output.status.code())
+        } else {
+            err
+        });
+    }
+    let raw = output.stdout;
+    // Strip any leading `HTTP/1.1 100 Continue\r\n\r\n` or proxy headers by advancing across
+    // consecutive header blocks separated by `\r\n\r\n` (or `\n\n`).
+    let mut pos = 0usize;
+    let mut status_code: u16 = 0;
+    let mut resp_hdrs: Vec<(String, String)> = Vec::new();
+    loop {
+        let rest = &raw[pos..];
+        let sep = find_bytes(rest, b"\r\n\r\n")
+            .map(|p| (p, 4usize))
+            .or_else(|| find_bytes(rest, b"\n\n").map(|p| (p, 2usize)));
+        let Some((hdr_end, sep_len)) = sep else {
+            break;
+        };
+        let hdr_text = String::from_utf8_lossy(&rest[..hdr_end]);
+        let mut lines = hdr_text.lines();
+        let Some(first) = lines.next() else {
+            break;
+        };
+        if !first.starts_with("HTTP/") {
+            break;
+        }
+        let code = first
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        pos += hdr_end + sep_len;
+        if code == 100 || code == 101 {
+            continue;
+        }
+        status_code = code;
+        resp_hdrs.clear();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                resp_hdrs.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+        }
+        break;
+    }
+    if status_code == 0 {
+        return Err("missing HTTP status line from curl".into());
+    }
+    Ok((status_code, resp_hdrs, raw[pos..].to_vec()))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Parse an RFC 7231 IMF-fixdate header (e.g. `Thu, 01 Jan 2026 08:36:00 GMT`) into Unix seconds.
+fn parse_http_date_unix_secs(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let mon: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hr: i64 = hms.next()?.parse().ok()?;
+    let mn: i64 = hms.next()?.parse().ok()?;
+    let sc: i64 = hms.next()?.parse().ok()?;
+    // Howard Hinnant's days-from-civil algorithm (Unix epoch = 1970-01-01)
+    let y = year - if mon <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m_adj = mon + if mon > 2 { -3 } else { 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hr * 3600 + mn * 60 + sc)
+}
+
+fn unix_ms_to_utc_parts(ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let secs = ms.div_euclid(1000);
+    let rem_ms = ms.rem_euclid(1000) as u32;
+    let z = secs.div_euclid(86400) + 719468;
+    let tod = secs.rem_euclid(86400) as u32;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32, tod / 3600, (tod % 3600) / 60, tod % 60, rem_ms)
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    fn parse_val(&mut self, ev: &mut Evaluator, depth: usize) -> Result<Val, String> {
+        if depth > 64 {
+            return Err("JSON nesting too deep".into());
+        }
+        self.skip_ws();
+        let ch = *self.b.get(self.i).ok_or_else(|| "unexpected EOF".to_string())?;
+        match ch {
+            b'n' => {
+                if self.b[self.i..].starts_with(b"null") {
+                    self.i += 4;
+                    Ok(Val::Nil)
+                } else {
+                    Err("invalid token".into())
+                }
+            }
+            b't' => {
+                if self.b[self.i..].starts_with(b"true") {
+                    self.i += 4;
+                    Ok(Val::Bool(true))
+                } else {
+                    Err("invalid token".into())
+                }
+            }
+            b'f' => {
+                if self.b[self.i..].starts_with(b"false") {
+                    self.i += 5;
+                    Ok(Val::Bool(false))
+                } else {
+                    Err("invalid token".into())
+                }
+            }
+            b'"' => Ok(Val::str_from(self.parse_str()?)),
+            b'[' => {
+                self.i += 1;
+                let id = ev.next_id();
+                let mut tbl = LuaTable::new(id);
+                self.skip_ws();
+                if self.b.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                    return Ok(Val::Table(Rc::new(RefCell::new(tbl))));
+                }
+                let mut idx = 1i64;
+                loop {
+                    let v = self.parse_val(ev, depth + 1)?;
+                    tbl.raw_set_int(idx, v);
+                    idx += 1;
+                    self.skip_ws();
+                    match self.b.get(self.i) {
+                        Some(&b',') => self.i += 1,
+                        Some(&b']') => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return Err("expected ',' or ']' in JSON array".into()),
+                    }
+                }
+                Ok(Val::Table(Rc::new(RefCell::new(tbl))))
+            }
+            b'{' => {
+                self.i += 1;
+                let id = ev.next_id();
+                let mut tbl = LuaTable::new(id);
+                self.skip_ws();
+                if self.b.get(self.i) == Some(&b'}') {
+                    self.i += 1;
+                    return Ok(Val::Table(Rc::new(RefCell::new(tbl))));
+                }
+                loop {
+                    self.skip_ws();
+                    if self.b.get(self.i) != Some(&b'"') {
+                        return Err("expected string key in JSON object".into());
+                    }
+                    let key = self.parse_str()?;
+                    self.skip_ws();
+                    if self.b.get(self.i) != Some(&b':') {
+                        return Err("expected ':' in JSON object".into());
+                    }
+                    self.i += 1;
+                    let v = self.parse_val(ev, depth + 1)?;
+                    let _ = tbl.raw_set(Val::str_from(key), v);
+                    self.skip_ws();
+                    match self.b.get(self.i) {
+                        Some(&b',') => self.i += 1,
+                        Some(&b'}') => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return Err("expected ',' or '}' in JSON object".into()),
+                    }
+                }
+                Ok(Val::Table(Rc::new(RefCell::new(tbl))))
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.i;
+                if self.b.get(self.i) == Some(&b'-') {
+                    self.i += 1;
+                }
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.b.get(self.i) == Some(&b'.') {
+                    self.i += 1;
+                    while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                        self.i += 1;
+                    }
+                }
+                if matches!(self.b.get(self.i), Some(&b'e' | &b'E')) {
+                    self.i += 1;
+                    if matches!(self.b.get(self.i), Some(&b'+' | &b'-')) {
+                        self.i += 1;
+                    }
+                    while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                        self.i += 1;
+                    }
+                }
+                let s = std::str::from_utf8(&self.b[start..self.i])
+                    .map_err(|_| "invalid utf8 in number".to_string())?;
+                let n = s.parse::<f64>().map_err(|_| format!("invalid number '{}'", s))?;
+                Ok(Val::Num(n))
+            }
+            _ => Err(format!("unexpected byte '{}' in JSON", ch as char)),
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<Vec<u8>, String> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return Err("expected '\"'".into());
+        }
+        self.i += 1;
+        let mut out = Vec::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' {
+                return Ok(out);
+            }
+            if c == b'\\' {
+                let esc = *self.b.get(self.i).ok_or_else(|| "unterminated escape".to_string())?;
+                self.i += 1;
+                match esc {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        if self.i + 4 > self.b.len() {
+                            return Err("truncated \\u escape".into());
+                        }
+                        let hex = std::str::from_utf8(&self.b[self.i..self.i + 4])
+                            .map_err(|_| "invalid \\u escape".to_string())?;
+                        let cp = u32::from_str_radix(hex, 16)
+                            .map_err(|_| "invalid \\u hex".to_string())?;
+                        self.i += 4;
+                        if let Some(ch) = char::from_u32(cp) {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+}
+
+fn json_decode_val(ev: &mut Evaluator, raw: &[u8]) -> Result<Val, String> {
+    let mut p = JsonParser { b: raw, i: 0 };
+    let v = p.parse_val(ev, 0)?;
+    p.skip_ws();
+    if p.i != p.b.len() {
+        return Err("trailing characters after JSON value".into());
+    }
+    Ok(v)
+}
+
+fn json_push_str(bytes: &[u8], out: &mut String) {
+    out.push('"');
+    let s = String::from_utf8_lossy(bytes);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_encode_val(v: &Val, out: &mut String, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Err("JSON encode nesting too deep".into());
+    }
+    match v {
+        Val::Nil => out.push_str("null"),
+        Val::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Val::Num(n) => {
+            if !n.is_finite() {
+                out.push_str("null");
+            } else if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("{}", *n as i64));
+            } else {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("{}", n));
+            }
+        }
+        Val::Str(s) => json_push_str(s, out),
+        Val::Table(t) => {
+            let tb = t.borrow();
+            let has_hash = tb.entries.iter().any(|(_, _, val)| !matches!(val, Val::Nil));
+            let arr_len = tb
+                .array
+                .iter()
+                .rposition(|val| !matches!(val, Val::Nil))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            if !has_hash && arr_len > 0 {
+                out.push('[');
+                for (i, item) in tb.array[..arr_len].iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    json_encode_val(item, out, depth + 1)?;
+                }
+                out.push(']');
+            } else if !has_hash {
+                out.push_str("[]");
+            } else {
+                out.push('{');
+                let mut first = true;
+                for (i, item) in tb.array.iter().enumerate() {
+                    if matches!(item, Val::Nil) {
+                        continue;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    let k = (i + 1).to_string();
+                    json_push_str(k.as_bytes(), out);
+                    out.push(':');
+                    json_encode_val(item, out, depth + 1)?;
+                }
+                for (_, k, item) in &tb.entries {
+                    if matches!(item, Val::Nil) {
+                        continue;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    match k {
+                        Val::Str(ks) => json_push_str(ks, out),
+                        Val::Num(kn) => {
+                            let s = if kn.fract() == 0.0 {
+                                format!("{}", *kn as i64)
+                            } else {
+                                format!("{}", kn)
+                            };
+                            json_push_str(s.as_bytes(), out);
+                        }
+                        other => json_push_str(format!("{:?}", other).as_bytes(), out),
+                    }
+                    out.push(':');
+                    json_encode_val(item, out, depth + 1)?;
+                }
+                out.push('}');
+            }
+        }
+        _ => out.push_str("null"),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3715,6 +6494,192 @@ mod tests {
         // Translation invariance: shifting all control points preserves exact f32 length.
         let q1_shifted = Path2DSeg::Quad((0.0, 0.0), (3.0, 19.375), (-34.875, -3.0));
         assert_eq!(q1.length().to_bits(), q1_shifted.length().to_bits());
+    }
+
+    #[test]
+    fn parse_http_date_and_utc_parts_roundtrip() {
+        let secs = parse_http_date_unix_secs("Thu, 01 Jan 1970 00:00:00 GMT").expect("epoch");
+        assert_eq!(secs, 0);
+        assert_eq!(unix_ms_to_utc_parts(0), (1970, 1, 1, 0, 0, 0, 0));
+
+        let secs2 = parse_http_date_unix_secs("Fri, 01 Jan 2027 09:38:06 GMT").expect("2027 date");
+        assert_eq!(secs2, 1798796286);
+        assert_eq!(
+            unix_ms_to_utc_parts(secs2 * 1000 + 456),
+            (2027, 1, 1, 9, 38, 6, 456)
+        );
+        assert!(parse_http_date_unix_secs("invalid").is_none());
+        assert!(parse_http_date_unix_secs("Mon, 01 Bad 2027 00:00:00 GMT").is_none());
+    }
+
+    #[test]
+    fn base64_encode_decode_roundtrip() {
+        for sample in [b"".as_slice(), b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"] {
+            let enc = b64_encode(sample);
+            let dec = b64_decode(&enc).expect("b64 decode");
+            assert_eq!(dec, sample);
+        }
+        assert_eq!(b64_encode(b"foobar"), b"Zm9vYmFy");
+        assert!(b64_decode(b"Zm9!").is_err());
+    }
+
+    #[test]
+    fn json_encode_decode_roundtrip() {
+        let mut ev = Evaluator::new(1000);
+        let raw = br#"{"ok":true,"n":42,"arr":[1,"two",null],"nested":{"k":"v"}}"#;
+        let decoded = json_decode_val(&mut ev, raw).expect("json decode");
+        let Val::Table(ref t) = decoded else {
+            panic!("expected table");
+        };
+        assert!(matches!(t.borrow().raw_get_str(b"ok"), Val::Bool(true)));
+        assert!(matches!(t.borrow().raw_get_str(b"n"), Val::Num(n) if n == 42.0));
+        let mut encoded = String::new();
+        json_encode_val(&decoded, &mut encoded, 0).expect("json encode");
+        let redecoded = json_decode_val(&mut ev, encoded.as_bytes()).expect("json redecode");
+        let Val::Table(ref t2) = redecoded else {
+            panic!("expected table");
+        };
+        assert!(matches!(t2.borrow().raw_get_str(b"n"), Val::Num(n) if n == 42.0));
+        assert!(matches!(t2.borrow().raw_get_str(b"ok"), Val::Bool(true)));
+        let Val::Table(ref arr) = t2.borrow().raw_get_str(b"arr") else {
+            panic!("expected arr table");
+        };
+        assert!(matches!(arr.borrow().raw_get_int(1), Val::Num(n) if n == 1.0));
+        assert!(matches!(arr.borrow().raw_get_int(2), Val::Str(ref s) if s.as_slice() == b"two"));
+        assert!(json_decode_val(&mut ev, b"{bad").is_err());
+    }
+
+    #[test]
+    fn cframe_attachment_world_position_and_instance_name_coercion() {
+        let mut ev = Evaluator::new(1000);
+        let mut env = RobloxEnv::new(&mut ev);
+        let part = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"Part".to_vec())],
+            )
+            .expect("Part.new")[0]
+            .clone();
+        let att = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"Attachment".to_vec()), part.clone()],
+            )
+            .expect("Attachment.new")[0]
+            .clone();
+        let cf = env.new_cframe(
+            &mut ev,
+            [10.0, 20.0, 30.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        );
+        let Val::Userdata(part_id, "Instance", ref part_tbl) = part else {
+            panic!("expected part Instance");
+        };
+        let Val::Userdata(att_id, "Instance", ref att_tbl) = att else {
+            panic!("expected attachment Instance");
+        };
+        env.newindex_userdata(
+            part_id,
+            "Instance",
+            part_tbl.clone(),
+            Val::str_from(b"CFrame".to_vec()),
+            cf,
+        )
+        .expect("set part CFrame");
+        env.newindex_userdata(
+            att_id,
+            "Instance",
+            att_tbl.clone(),
+            Val::str_from(b"Position".to_vec()),
+            Val::Roblox(RobloxConst::Vector3(1.5, -2.5, 3.0)),
+        )
+        .expect("set attachment Position");
+        let wp = env
+            .index_userdata(
+                &mut ev,
+                att_id,
+                "Instance",
+                att_tbl.clone(),
+                Val::str_from(b"WorldPosition".to_vec()),
+            )
+            .expect("get WorldPosition");
+        match wp {
+            Val::Roblox(RobloxConst::Vector3(x, y, z)) => {
+                assert!((x - 11.5).abs() < 1e-5);
+                assert!((y - 17.5).abs() < 1e-5);
+                assert!((z - 33.0).abs() < 1e-5);
+            }
+            other => panic!("expected Vector3, got {:?}", other),
+        }
+        // Numeric write to Instance.Name coerces to Lua string (J2_055).
+        env.newindex_userdata(
+            part_id,
+            "Instance",
+            part_tbl.clone(),
+            Val::str_from(b"Name".to_vec()),
+            Val::Num(51914.0),
+        )
+        .expect("set numeric Name");
+        let nm = env
+            .index_userdata(
+                &mut ev,
+                part_id,
+                "Instance",
+                part_tbl.clone(),
+                Val::str_from(b"Name".to_vec()),
+            )
+            .expect("get Name");
+        assert!(matches!(nm, Val::Str(ref s) if s.as_slice() == b"51914"));
+    }
+
+    #[test]
+    fn shared_table_and_newproxy_metatable() {
+        use crate::deser::builtins::call_builtin;
+        use crate::deser::value::BuiltinId;
+        let mut ev = Evaluator::new(1000);
+        let mut env = RobloxEnv::new(&mut ev);
+        let st = env
+            .call_pure_host_fn(&mut ev, HostFnKind::SharedTableFn("new"), vec![])
+            .expect("SharedTable.new")[0]
+            .clone();
+        let prev = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::SharedTableFn("increment"),
+                vec![st.clone(), Val::str_from(b"hits".to_vec()), Val::Num(5.0)],
+            )
+            .expect("SharedTable.increment")[0]
+            .clone();
+        assert!(matches!(prev, Val::Num(n) if n == 0.0));
+        let prev2 = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::SharedTableFn("increment"),
+                vec![st, Val::str_from(b"hits".to_vec()), Val::Num(3.0)],
+            )
+            .expect("SharedTable.increment 2")[0]
+            .clone();
+        assert!(matches!(prev2, Val::Num(n) if n == 5.0));
+
+        let px = call_builtin(&mut ev, BuiltinId::Newproxy, vec![Val::Bool(true)])
+            .expect("newproxy(true)")[0]
+            .clone();
+        assert_eq!(px.type_name(), "userdata");
+        let mt = call_builtin(&mut ev, BuiltinId::Getmetatable, vec![px.clone()])
+            .expect("getmetatable(proxy)")[0]
+            .clone();
+        let Val::Table(ref mt_tbl) = mt else {
+            panic!("expected metatable table, got {:?}", mt);
+        };
+        let _ = mt_tbl.borrow_mut().raw_set(
+            Val::str_from(b"__metatable".to_vec()),
+            Val::str_from(b"locked".to_vec()),
+        );
+        let mt2 = call_builtin(&mut ev, BuiltinId::Getmetatable, vec![px])
+            .expect("getmetatable locked")[0]
+            .clone();
+        assert!(matches!(mt2, Val::Str(ref s) if s.as_slice() == b"locked"));
     }
 }
 

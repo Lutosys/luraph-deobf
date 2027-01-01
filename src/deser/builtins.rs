@@ -363,6 +363,17 @@ pub fn call_builtin_hosted<'h>(
             })?;
             let mt = match v {
                 Val::Table(t) => t.borrow().metatable.clone().map(Val::Table).unwrap_or(Val::Nil),
+                Val::Userdata(_, "userdata", t) => match t.borrow().metatable.clone() {
+                    Some(mt) => {
+                        let mm = mt.borrow().raw_get_str(b"__metatable");
+                        if matches!(mm, Val::Nil) {
+                            Val::Table(mt)
+                        } else {
+                            mm
+                        }
+                    }
+                    None => Val::Nil,
+                },
                 Val::Userdata(_, _, _) | Val::Roblox(_) => {
                     Val::str_from(b"The metatable is locked".to_vec())
                 }
@@ -429,7 +440,27 @@ pub fn call_builtin_hosted<'h>(
                 "loadstring called inside Stage-2 sandbox".into(),
             ))
         }
-        BuiltinId::Newproxy => Ok(vec![ev.new_table_val()]),
+        BuiltinId::Newproxy => {
+            let id = ev.next_id();
+            let mut tbl = LuaTable::new(id);
+            match args.first() {
+                None | Some(Val::Nil) | Some(Val::Bool(false)) => {}
+                Some(Val::Bool(true)) => {
+                    let mt_id = ev.next_id();
+                    tbl.metatable = Some(Rc::new(RefCell::new(LuaTable::new(mt_id))));
+                }
+                Some(Val::Userdata(_, "userdata", other)) => {
+                    tbl.metatable = other.borrow().metatable.clone();
+                }
+                Some(other) => {
+                    return Err(EvalError::Runtime(format!(
+                        "[string \"luraph\"]:1: invalid argument #1 to 'newproxy' (boolean or proxy expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            }
+            Ok(vec![Val::Userdata(id, "userdata", Rc::new(RefCell::new(tbl)))])
+        }
 
         // ---- buffer.* ----
         BuiltinId::BufferCreate => {
@@ -1909,9 +1940,40 @@ fn lua_format(fmt: &[u8], args: &[Val]) -> Result<Vec<u8>, EvalError> {
             i += 1;
             continue;
         }
-        // Skip flags/width/precision
-        while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.') {
+        let mut left_align = false;
+        let mut show_sign = false;
+        let mut space_sign = false;
+        let mut alt_form = false;
+        let mut zero_pad = false;
+        while i < fmt.len() {
+            match fmt[i] {
+                b'-' => left_align = true,
+                b'+' => show_sign = true,
+                b' ' => space_sign = true,
+                b'#' => alt_form = true,
+                b'0' => zero_pad = true,
+                _ => break,
+            }
             i += 1;
+        }
+        let mut width: Option<usize> = None;
+        if i < fmt.len() && fmt[i].is_ascii_digit() {
+            let mut w: usize = 0;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                w = w.saturating_mul(10).saturating_add((fmt[i] - b'0') as usize);
+                i += 1;
+            }
+            width = Some(w.min(4096));
+        }
+        let mut prec: Option<usize> = None;
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            let mut p: usize = 0;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                p = p.saturating_mul(10).saturating_add((fmt[i] - b'0') as usize);
+                i += 1;
+            }
+            prec = Some(p.min(4096));
         }
         if i >= fmt.len() {
             break;
@@ -1920,27 +1982,147 @@ fn lua_format(fmt: &[u8], args: &[Val]) -> Result<Vec<u8>, EvalError> {
         i += 1;
         let val = args.get(arg_i).cloned().unwrap_or(Val::Nil);
         arg_i += 1;
+        let pad_bytes = |dst: &mut Vec<u8>, bytes: &[u8], prefix: &[u8]| {
+            let total = prefix.len() + bytes.len();
+            let w = width.unwrap_or(0);
+            if total >= w {
+                dst.extend_from_slice(prefix);
+                dst.extend_from_slice(bytes);
+            } else if left_align {
+                dst.extend_from_slice(prefix);
+                dst.extend_from_slice(bytes);
+                for _ in 0..(w - total) {
+                    dst.push(b' ');
+                }
+            } else if zero_pad && prec.is_none() {
+                dst.extend_from_slice(prefix);
+                for _ in 0..(w - total) {
+                    dst.push(b'0');
+                }
+                dst.extend_from_slice(bytes);
+            } else {
+                for _ in 0..(w - total) {
+                    dst.push(b' ');
+                }
+                dst.extend_from_slice(prefix);
+                dst.extend_from_slice(bytes);
+            }
+        };
+        let pad_int = |dst: &mut Vec<u8>, digits: String, prefix: &[u8]| {
+            let mut d = digits;
+            if let Some(p) = prec {
+                if p == 0 && d == "0" {
+                    d.clear();
+                } else if d.len() < p {
+                    let zeros = "0".repeat(p - d.len());
+                    d.insert_str(0, &zeros);
+                }
+            }
+            pad_bytes(dst, d.as_bytes(), prefix);
+        };
         match spec {
-            b's' => out.extend_from_slice(&val.to_lua_string()),
+            b's' => {
+                let s = val.to_lua_string();
+                let sliced = match prec {
+                    Some(p) if p < s.len() => &s[..p],
+                    _ => &s[..],
+                };
+                let w = width.unwrap_or(0);
+                if sliced.len() >= w {
+                    out.extend_from_slice(sliced);
+                } else if left_align {
+                    out.extend_from_slice(sliced);
+                    for _ in 0..(w - sliced.len()) {
+                        out.push(b' ');
+                    }
+                } else {
+                    for _ in 0..(w - sliced.len()) {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(sliced);
+                }
+            }
             b'd' | b'i' => {
                 let n = val.as_num().unwrap_or(0.0) as i64;
-                out.extend_from_slice(format!("{}", n).as_bytes());
+                let (prefix, mag): (&[u8], u128) = if n < 0 {
+                    (b"-", (-(n as i128)) as u128)
+                } else if show_sign {
+                    (b"+", n as u128)
+                } else if space_sign {
+                    (b" ", n as u128)
+                } else {
+                    (b"", n as u128)
+                };
+                pad_int(&mut out, format!("{}", mag), prefix);
             }
             b'u' => {
                 let n = val.as_num().unwrap_or(0.0) as u64;
-                out.extend_from_slice(format!("{}", n).as_bytes());
+                pad_int(&mut out, format!("{}", n), b"");
+            }
+            b'o' => {
+                let n = val.as_num().unwrap_or(0.0) as u64;
+                let prefix: &[u8] = if alt_form && n != 0 { b"0" } else { b"" };
+                pad_int(&mut out, format!("{:o}", n), prefix);
             }
             b'x' => {
                 let n = val.as_num().unwrap_or(0.0) as u64;
-                out.extend_from_slice(format!("{:x}", n).as_bytes());
+                let prefix: &[u8] = if alt_form && n != 0 { b"0x" } else { b"" };
+                pad_int(&mut out, format!("{:x}", n), prefix);
             }
             b'X' => {
                 let n = val.as_num().unwrap_or(0.0) as u64;
-                out.extend_from_slice(format!("{:X}", n).as_bytes());
+                let prefix: &[u8] = if alt_form && n != 0 { b"0X" } else { b"" };
+                pad_int(&mut out, format!("{:X}", n), prefix);
             }
             b'f' | b'g' | b'e' | b'G' | b'E' => {
                 let n = val.as_num().unwrap_or(0.0);
-                out.extend_from_slice(format!("{}", n).as_bytes());
+                let s = match (spec, prec) {
+                    (b'f', Some(p)) => format!("{:.*}", p, n),
+                    (b'f', None) => format!("{:.6}", n),
+                    (b'e', Some(p)) => format!("{:.*e}", p, n),
+                    (b'E', Some(p)) => format!("{:.*E}", p, n),
+                    (b'e', None) => format!("{:.6e}", n),
+                    (b'E', None) => format!("{:.6E}", n),
+                    _ => format!("{}", n),
+                };
+                let (prefix, body) = if let Some(rest) = s.strip_prefix('-') {
+                    (b"-".as_slice(), rest.as_bytes())
+                } else if show_sign {
+                    (b"+".as_slice(), s.as_bytes())
+                } else if space_sign {
+                    (b" ".as_slice(), s.as_bytes())
+                } else {
+                    (b"".as_slice(), s.as_bytes())
+                };
+                let mut saved_prec = prec;
+                if matches!(spec, b'f' | b'e' | b'E' | b'g' | b'G') {
+                    saved_prec = None;
+                }
+                let _ = saved_prec;
+                let total = prefix.len() + body.len();
+                let w = width.unwrap_or(0);
+                if total >= w {
+                    out.extend_from_slice(prefix);
+                    out.extend_from_slice(body);
+                } else if left_align {
+                    out.extend_from_slice(prefix);
+                    out.extend_from_slice(body);
+                    for _ in 0..(w - total) {
+                        out.push(b' ');
+                    }
+                } else if zero_pad {
+                    out.extend_from_slice(prefix);
+                    for _ in 0..(w - total) {
+                        out.push(b'0');
+                    }
+                    out.extend_from_slice(body);
+                } else {
+                    for _ in 0..(w - total) {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(prefix);
+                    out.extend_from_slice(body);
+                }
             }
             b'c' => {
                 let n = val.as_num().unwrap_or(0.0) as u8;

@@ -1691,6 +1691,15 @@ impl Evaluator {
                 ))),
             },
             BinOp::Concat => {
+                if !matches!(&l, Val::Str(_) | Val::Num(_))
+                    || !matches!(&r, Val::Str(_) | Val::Num(_))
+                {
+                    return Err(EvalError::Runtime(format!(
+                        "[string \"luraph\"]:1: attempt to concatenate {} with {}",
+                        l.type_name(),
+                        r.type_name()
+                    )));
+                }
                 let mut out = l.to_lua_string();
                 out.extend_from_slice(&r.to_lua_string());
                 Ok(Val::str_from(out))

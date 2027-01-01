@@ -98,6 +98,7 @@ pub struct UnpackReport {
     pub user_root_args: Vec<Val>,
     pub user_chunk_id: Option<u64>,
     pub chunk1_id: u64,
+    pub bootstrap_chunks: HashSet<u64>,
     pub vm_steps: u64,
     pub bootstrap_proto_ids: HashSet<ProtoId>,
 }
@@ -219,6 +220,7 @@ pub struct BootstrapVm<'a> {
     pub outer_roles: HashMap<String, crate::deser::OuterEntryRole>,
     pub env: RobloxEnv,
     pub chunk1_id: u64,
+    pub bootstrap_chunks: HashSet<u64>,
     pub vm_steps: u64,
     pub max_vm_steps: u64,
     /// When true, calling ANY VM proto whose `chunk_id != chunk1_id` halts immediately with `UserEntryReached`.
@@ -249,6 +251,9 @@ pub struct BootstrapVm<'a> {
     int_col_table_ids: FxHashSet<u64>,
     chunk1_buf_ids: FxHashSet<u64>,
     self_wipe_writes: u32,
+    /// Optional buffer id protected against any VM write during brute-force descriptor probing
+    /// (halts immediately on the first destructive write from anti-tamper traps like `fn10`).
+    pub brute_guard_buf_id: Option<u64>,
     /// When true, halt immediately with `__PROBE_DYN_SALT__:<cid>` if a `DynamicOpUnpack`
     /// unpacks an unknown `salt_const_id` that is actually consumed (opcode col or read operand col).
     pub probe_unknown_salt: bool,
@@ -359,6 +364,11 @@ impl<'a> BootstrapVm<'a> {
             outer_roles: session.outer_roles.clone(),
             env,
             chunk1_id,
+            bootstrap_chunks: {
+                let mut s = HashSet::new();
+                s.insert(chunk1_id);
+                s
+            },
             vm_steps: 0,
             max_vm_steps: MAX_VM_STEPS,
             enforce_user_halt: true,
@@ -379,6 +389,7 @@ impl<'a> BootstrapVm<'a> {
             int_col_table_ids: FxHashSet::default(),
             chunk1_buf_ids: FxHashSet::default(),
             self_wipe_writes: 0,
+            brute_guard_buf_id: None,
             probe_unknown_salt: false,
             observed_disp_aliases: HashMap::new(),
             visited_pcs: None,
@@ -548,7 +559,7 @@ impl<'a> BootstrapVm<'a> {
             }
         });
         let chunk_id = chunk_tbl.as_ref().map(|t| t.borrow().id).unwrap_or(0);
-        if self.probe_snapshot_cols && chunk_id != self.chunk1_id {
+        if self.probe_snapshot_cols && !self.bootstrap_chunks.contains(&chunk_id) {
             for tbl_opt in &int_col_tables {
                 if let Some(tbl) = tbl_opt {
                     let tid = tbl.borrow().id;
@@ -600,7 +611,7 @@ impl<'a> BootstrapVm<'a> {
                 self.int_col_table_ids.insert(tbl.borrow().id);
             }
         }
-        if chunk_id == self.chunk1_id {
+        if self.bootstrap_chunks.contains(&chunk_id) {
             if let Some(ref ct) = chunk_tbl {
                 let ctb = ct.borrow();
                 for v in ctb
@@ -737,7 +748,7 @@ impl<'a> BootstrapVm<'a> {
         // STRICT SAFETY GATE: NEVER execute a single instruction of Chunk #2 (user code)!
                 if self.enforce_user_halt {
             let cid = self.chunk_id_of_proto(ev, pid);
-            if cid != Some(self.chunk1_id) {
+            if cid.map(|c| !self.bootstrap_chunks.contains(&c)).unwrap_or(true) {
                 static DBG_HALT: OnceLock<bool> = OnceLock::new();
                 if *DBG_HALT.get_or_init(|| std::env::var("LURAPH_DBG_HALT").is_ok()) {
                     let d: Vec<String> = args.iter().map(|v| match v {
@@ -1463,7 +1474,9 @@ impl<'a> BootstrapVm<'a> {
         let Some(fac) = self.lifted_factories.get(&cap.factory_key) else {
             return true;
         };
-        fac.total_handlers == 0 || fac.lifted_handlers * 4 < fac.total_handlers * 3
+        fac.roles.is_stack_vm
+            || fac.total_handlers == 0
+            || fac.lifted_handlers * 4 < fac.total_handlers * 3
     }
 
     fn exec_vm_proto_ast_fallback(
@@ -1481,7 +1494,7 @@ impl<'a> BootstrapVm<'a> {
         // executing user bytecode through the AST fallback!
         if self.enforce_user_halt {
             if let Some(cid) = self.chunk_id_of_proto(ev, pid) {
-                if cid != self.chunk1_id {
+                if !self.bootstrap_chunks.contains(&cid) {
                     static DBG_HALT_AST: OnceLock<bool> = OnceLock::new();
                     if *DBG_HALT_AST.get_or_init(|| std::env::var("LURAPH_DBG_HALT").is_ok()) {
                         eprintln!("[DBG HALT-AST] pid={} chunk={:?} argcount={}", pid, cid, args.len());
@@ -1547,6 +1560,11 @@ impl<'a> BootstrapVm<'a> {
                 }
                 if is_buffer_write_builtin(bid) {
                     if let Some(Val::Buf(buf_id, _)) = args.first() {
+                        if self.brute_guard_buf_id == Some(*buf_id) {
+                            return Err(EvalError::Runtime(
+                                "brute-force buffer write trap".into(),
+                            ));
+                        }
                         if self.chunk1_buf_ids.contains(buf_id) {
                             let k = args.get(1).cloned().unwrap_or(Val::Nil);
                             let nv = args.get(2).cloned().unwrap_or(Val::Nil);
@@ -1596,6 +1614,51 @@ impl<'a> BootstrapVm<'a> {
                 }
                 Some(Ok(vec![Val::Table(self.env.env_table.clone())]))
             }
+            BuiltinId::Setfenv => {
+                if let Some(Val::Num(n)) = args.first() {
+                    let level = *n as i64;
+                    if level < 0 {
+                        return Some(Err(EvalError::Runtime(
+                            "[string \"luraph\"]:1: invalid argument #1 to 'setfenv' (level must be non-negative)".into(),
+                        )));
+                    }
+                    if level >= 1 {
+                        let is_c = self
+                            .cur_coro()
+                            .ok()
+                            .and_then(|co| {
+                                let idx = level as usize;
+                                if idx <= co.debug_stack.len() {
+                                    Some(&co.debug_stack[co.debug_stack.len() - idx])
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(|v| matches!(v, Val::Builtin(_) | Val::HostFn(_, _)))
+                            .unwrap_or(false);
+                        if is_c {
+                            return Some(Err(EvalError::Runtime(
+                                "[string \"luraph\"]:1: 'setfenv' cannot change environment of given object".into(),
+                            )));
+                        }
+                    }
+                } else if matches!(args.first(), Some(Val::Builtin(_) | Val::HostFn(_, _))) {
+                    return Some(Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: 'setfenv' cannot change environment of given object".into(),
+                    )));
+                }
+                Some(Ok(vec![args.first().cloned().unwrap_or(Val::Nil)]))
+            }
+            BuiltinId::Rawset => {
+                if let Some(Val::Table(t)) = args.first() {
+                    if self.env.readonly_tables.contains(&t.borrow().id) {
+                        return Some(Err(EvalError::Runtime(
+                            "[string \"luraph\"]:1: attempt to modify a readonly table".into(),
+                        )));
+                    }
+                }
+                None
+            }
             BuiltinId::Pcall => Some(self.exec_pcall(ev, args)),
             BuiltinId::Xpcall => Some(self.exec_xpcall(ev, args)),
             BuiltinId::StringGmatch => {
@@ -1621,7 +1684,7 @@ impl<'a> BootstrapVm<'a> {
                 };
                 if !matches!(
                     entry_func,
-                    Val::Closure(_) | Val::Builtin(_) | Val::HostFn(_, _)
+                    Val::Closure(_) | Val::Builtin(_) | Val::HostFn(_, _) | Val::Thread(_, true)
                 ) {
                     return Some(Err(EvalError::Runtime(
                         "[string \"luraph\"]:1: invalid argument #1 to 'coroutine.create' (function expected)".into(),
@@ -1762,10 +1825,12 @@ impl<'a> BootstrapVm<'a> {
         let is_c_callee = matches!(func, Val::Builtin(_) | Val::HostFn(_, _));
         let res = self.call_value_sync(ev, func, call_args);
 
-        // Unwind any leftover VM frames if an error occurred
-        while self.cur_coro()?.frames.len() > saved_frames {
-            if let Some(mut f) = self.cur_coro_mut()?.frames.pop() {
-                self.close_frame_upvals(&mut f);
+        // Unwind any leftover VM frames if an error occurred (yields keep frames intact).
+        if !matches!(res, Err(EvalError::Yield(_))) {
+            while self.cur_coro()?.frames.len() > saved_frames {
+                if let Some(mut f) = self.cur_coro_mut()?.frames.pop() {
+                    self.close_frame_upvals(&mut f);
+                }
             }
         }
         {
@@ -1959,6 +2024,40 @@ impl<'a> BootstrapVm<'a> {
         }
 
         let caller_cid = self.active_coro;
+        let caller_c_depth = self
+            .coros
+            .get(&caller_cid)
+            .map(|c| c.c_call_depth)
+            .unwrap_or(0);
+        // Iteratively collapse nested `coroutine.wrap(coroutine.wrap(...))` chains
+        // in O(1) Rust stack space so 197 unhooked wrappers succeed (matching Luau's
+        // LUAI_MAXCCALLS=200 anti-hook check) while 200+ wrappers trigger `C stack overflow`.
+        let mut wrap_chain: Vec<u64> = Vec::new();
+        let mut target_cid = cid;
+        while let Some(inner) = self.coros.get(&target_cid).and_then(|c| {
+            if !c.started && c.status == CoroStatus::Suspended {
+                if let Val::Thread(inner, true) = c.entry_func {
+                    return Some(inner);
+                }
+            }
+            None
+        }) {
+            wrap_chain.push(target_cid);
+            if caller_c_depth + wrap_chain.len() >= LUAI_MAXCCALLS {
+                return Ok(vec![
+                    Val::Bool(false),
+                    Val::str_from(b"C stack overflow".to_vec()),
+                ]);
+            }
+            target_cid = inner;
+        }
+        let cid = target_cid;
+        for &wcid in &wrap_chain {
+            if let Some(wc) = self.coros.get_mut(&wcid) {
+                wc.started = true;
+                wc.status = CoroStatus::Dead;
+            }
+        }
         self.coro_mut(caller_cid)?.status = CoroStatus::Normal;
         self.coro_call_chain.push(caller_cid);
         self.active_coro = cid;
@@ -2277,11 +2376,25 @@ impl<'a> BootstrapVm<'a> {
                 let _ = tbl.raw_set(Val::str_from(b"func".to_vec()), target);
                 Ok(vec![Val::Table(Rc::new(RefCell::new(tbl)))])
             }
-            HostFnKind::ClonedFn(cid) => {
+            HostFnKind::ClonedFn(cid) | HostFnKind::CClosureWrap(cid) => {
                 let Some(orig) = self.env.cloned_fns.get(&cid).cloned() else {
                     return Err(EvalError::Runtime("missing cloned function".into()));
                 };
                 self.call_value_sync(ev, orig, args)
+            }
+            HostFnKind::SharedTableFn("update") => {
+                let Some(Val::Userdata(_, "SharedTable", st)) = args.first().cloned() else {
+                    return Err(EvalError::Runtime(
+                        "invalid argument #1 to 'SharedTable.update' (SharedTable expected)".into(),
+                    ));
+                };
+                let key = args.get(1).cloned().unwrap_or(Val::Nil);
+                let cb = args.get(2).cloned().unwrap_or(Val::Nil);
+                let old = st.borrow().raw_get(&key);
+                let res = self.call_value_sync(ev, cb, vec![old])?;
+                let new_val = res.into_iter().next().unwrap_or(Val::Nil);
+                let _ = st.borrow_mut().raw_set(key, new_val);
+                Ok(Vec::new())
             }
             HostFnKind::DebugTraceback => Ok(vec![Val::str_from(b"[string \"luraph\"]:1\n".to_vec())]),
             HostFnKind::TaskSpawn => {
@@ -2401,6 +2514,9 @@ impl<'a> BootstrapVm<'a> {
                         ));
                     }
                 }
+                if self.env.precheck_succeeded && self.coro_call_chain.is_empty() {
+                    return Ok(vec![Val::Num(0.016)]);
+                }
                 Err(EvalError::Yield(vec![Val::Num(0.0)]))
             }
             HostFnKind::SignalWait => {
@@ -2408,6 +2524,9 @@ impl<'a> BootstrapVm<'a> {
                     return Err(EvalError::Runtime(
                         "[string \"luraph\"]:1: Expected ':' not '.' calling member function Wait".into(),
                     ));
+                }
+                if self.env.precheck_succeeded && self.coro_call_chain.is_empty() {
+                    return Ok(vec![Val::Num(0.016)]);
                 }
                 Err(EvalError::Yield(Vec::new()))
             }
@@ -2439,7 +2558,18 @@ impl<'a> BootstrapVm<'a> {
                 "[string \"luraph\"]:1: missing argument to 'debug.info'".into(),
             ));
         }
-        let target_val = match &args[0] {
+        let (coro_id_opt, target_arg, opts_arg) = match &args[0] {
+            Val::Thread(tid, _) => {
+                if args.len() < 3 {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: missing argument #3 to 'debug.info'".into(),
+                    ));
+                }
+                (Some(*tid), &args[1], &args[2])
+            }
+            _ => (None, &args[0], &args[1]),
+        };
+        let target_val = match target_arg {
             Val::Num(n) => {
                 let level = *n as i64;
                 if level < 0 {
@@ -2447,27 +2577,50 @@ impl<'a> BootstrapVm<'a> {
                         "[string \"luraph\"]:1: invalid argument #1 to 'debug.info' (level must be non-negative)".into(),
                     ));
                 }
-                let stk = &self.cur_coro()?.debug_stack;
-                if level == 0 {
+                let co = match coro_id_opt {
+                    Some(tid) => self.coros.get(&tid).ok_or_else(|| {
+                        EvalError::Runtime("[string \"luraph\"]:1: invalid thread".into())
+                    })?,
+                    None => self.cur_coro()?,
+                };
+                let stk = &co.debug_stack;
+                let is_cur = coro_id_opt.is_none() || coro_id_opt == Some(self.active_coro);
+                if level == 0 && is_cur {
                     // level 0 = debug.info itself
                     Val::HostFn(0, "info")
+                } else if !is_cur {
+                    // External thread: level 0 = top of its stack (or entry_func if not yet started)
+                    if stk.is_empty() {
+                        if level == 0 && !co.started {
+                            co.entry_func.clone()
+                        } else {
+                            return Ok(Vec::new());
+                        }
+                    } else {
+                        let idx_from_end = (level as usize) + 1;
+                        if idx_from_end > stk.len() {
+                            return Ok(Vec::new());
+                        }
+                        stk[stk.len() - idx_from_end].clone()
+                    }
                 } else {
                     // level 1 = top of debug_stack (direct caller of debug.info)
                     let idx_from_end = level as usize;
                     if idx_from_end > stk.len() {
-                        return Ok(vec![Val::Nil]);
+                        return Ok(Vec::new());
                     }
                     stk[stk.len() - idx_from_end].clone()
                 }
             }
-            Val::Closure(_) | Val::Builtin(_) | Val::HostFn(_, _) => args[0].clone(),
-            _ => {
-                return Err(EvalError::Runtime(
-                    "[string \"luraph\"]:1: invalid argument #1 to 'debug.info'".into(),
-                ));
+            Val::Closure(_) | Val::Builtin(_) | Val::HostFn(_, _) => target_arg.clone(),
+            other => {
+                return Err(EvalError::Runtime(format!(
+                    "[string \"luraph\"]:1: invalid argument #1 to 'debug.info' (got {})",
+                    other.type_name()
+                )));
             }
         };
-        let opts = match &args[1] {
+        let opts = match opts_arg {
             Val::Str(s) => s.as_slice(),
             _ => {
                 return Err(EvalError::Runtime(
@@ -2490,7 +2643,15 @@ impl<'a> BootstrapVm<'a> {
         };
 
         let mut out = Vec::new();
+        let mut seen = [false; 256];
         for &ch in opts {
+            if seen[ch as usize] {
+                return Err(EvalError::Runtime(format!(
+                    "[string \"luraph\"]:1: duplicate option '{}' to 'debug.info'",
+                    ch as char
+                )));
+            }
+            seen[ch as usize] = true;
             match ch {
                 b's' => out.push(Val::str_from(src.as_bytes().to_vec())),
                 b'l' => out.push(Val::Num(line as f64)),
@@ -2558,7 +2719,12 @@ impl<'a> BootstrapVm<'a> {
             }
         }
         let saved_max = ev.max_steps;
-        ev.max_steps = ev.steps.saturating_add(10_000_000);
+        let next_max = ev.steps.saturating_add(10_000_000);
+        ev.max_steps = if self.brute_guard_buf_id.is_some() {
+            next_max.min(saved_max)
+        } else {
+            next_max
+        };
         let tbl_id_for_dbg = tbl.borrow().id;
         let res = ev.index_get_hosted(Val::Table(tbl), Val::Num(idx as f64), Some(self));
         ev.max_steps = saved_max;
@@ -4402,8 +4568,8 @@ impl<'a> BootstrapVm<'a> {
                 co.c_call_depth,
             )
         };
-        ev.max_steps = ev.steps.saturating_add(40_000_000);
-        self.max_vm_steps = self.max_vm_steps.max(self.vm_steps.saturating_add(8_000_000));
+        ev.max_steps = ev.steps.saturating_add(40_000_000).min(saved_ev_max);
+        self.max_vm_steps = self.vm_steps.saturating_add(2_000_000).min(saved_vm_max);
         let res = ev.index_get_hosted(
             Val::Table(const_table.clone()),
             Val::Num(pc as f64),
@@ -4725,17 +4891,134 @@ pub fn unpack_user_chunk_detailed<'a>(
 
     match exec_res {
         Err(EvalError::UserEntryReached(user_pid)) => {
-            let (pid, closure_val, user_chunk_id, user_root_args) = vm
+            let (mut pid, mut closure_val, mut user_chunk_id, mut user_root_args) = vm
                 .user_root_captured
                 .clone()
                 .unwrap_or((user_pid, Val::Nil, None, Vec::new()));
+            let mut bootstrap_chunk_ids = HashSet::new();
+            bootstrap_chunk_ids.insert(chunk1_id);
+
+            // Continue through Junkie's Chunk #2 inline-auth wrapper (`IA-*` / `whitelist/verify`)
+            // automatically when a live remote precheck succeeded, bounded to 6M extra VM steps.
+            // If Chunk #2 exits or errors before spawning a Chunk #3, restore its column/buffer
+            // snapshots for clean Stage-4 lifting while retaining newly captured protos and jump hints.
+            if vm.env.precheck_succeeded {
+                if let (Val::Closure(c2), Some(c2_id)) = (closure_val.clone(), user_chunk_id) {
+                    vm.env.enable_executor_globals(&mut session.evaluator);
+                    let mut c2_snap = Vec::new();
+                    let mut c2_buf_snap: Vec<(Rc<RefCell<Vec<u8>>>, Vec<u8>)> = Vec::new();
+                    if let Some(cap) = session.evaluator.captured_protos.get(pid) {
+                        if let Some(fac) = lifted_factories.get(&cap.factory_key) {
+                            for c in 0..4 {
+                                if let Some(aidx) = fac.roles.int_col_arg_idx[c] {
+                                    if let Some(Val::Table(tbl)) = cap.factory_args.get(aidx) {
+                                        c2_snap.push((tbl.clone(), tbl.borrow().snapshot()));
+                                    }
+                                }
+                            }
+                            if let Some(cidx) = fac.roles.chunk_arg_idx {
+                                if let Some(Val::Table(ct)) = cap.factory_args.get(cidx) {
+                                    let ctb = ct.borrow();
+                                    for v in ctb.array.iter().chain(ctb.entries.iter().map(|(_, _, v)| v)) {
+                                        if let Val::Buf(_, brc) = v {
+                                            c2_buf_snap.push((brc.clone(), brc.borrow().clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    bootstrap_chunk_ids.insert(c2_id);
+                    vm.bootstrap_chunks.insert(c2_id);
+                    vm.user_root_captured = None;
+                    let cap_before_c2 = session.evaluator.captured_protos.len();
+                    let saved_vm_max = vm.max_vm_steps;
+                    vm.max_vm_steps = vm.vm_steps.saturating_add(6_000_000);
+                    let saved_base = vm.cur_coro().map(|co| co.frames.len()).unwrap_or(0);
+                    let mut r2 = match vm.push_vm_frame(&mut session.evaluator, c2, pid, user_root_args.clone(), 0) {
+                        Ok(()) => vm.run_vm_until(&mut session.evaluator, saved_base),
+                        Err(e) => Err(e),
+                    };
+                    let mut yields = 0usize;
+                    while matches!(&r2, Err(EvalError::Yield(_))) && yields < 32 {
+                        yields += 1;
+                        let pending = match vm.cur_coro_mut() {
+                            Ok(co) => match co.frames.last_mut() {
+                                Some(f) => {
+                                    let fpid = f.proto_id;
+                                    let fpc = f.pc;
+                                    f.pending_call
+                                        .take()
+                                        .map(|(rets, next_disp, next_pc)| (fpid, fpc, rets, next_disp, next_pc))
+                                }
+                                None => None,
+                            },
+                            Err(_) => None,
+                        };
+                        let Some((fpid, fpc, rets, next_disp, next_pc)) = pending else {
+                            break;
+                        };
+                        let Ok(rt) = vm.proto_rt(fpid) else { break; };
+                        if vm.store_call_rets(&mut session.evaluator, &rt, fpc, &rets, vec![Val::Num(0.016)]).is_err() {
+                            break;
+                        }
+                        if let Ok(co) = vm.cur_coro_mut() {
+                            if let Some(f) = co.frames.last_mut() {
+                                f.disp_id = next_disp;
+                                f.pc = next_pc;
+                            }
+                        }
+                        r2 = vm.run_vm_until(&mut session.evaluator, saved_base);
+                    }
+                    vm.max_vm_steps = saved_vm_max;
+                    if std::env::var("LURAPH_DBG_HTTP").is_ok() {
+                        let cap_after_c2 = session.evaluator.captured_protos.len();
+                        let r_glob = vm.env.env_table.borrow().raw_get_str(b"r");
+                        eprintln!(
+                            "[DBG HTTP] c2 yields={} res={:?} r={:?} caps={}->{} jump_regs={} vm_steps={}",
+                            yields,
+                            r2.as_ref().map(|v| v.len()),
+                            match &r_glob {
+                                Val::Str(b) => String::from_utf8_lossy(b).into_owned(),
+                                other => format!("{:?}", other),
+                            },
+                            cap_before_c2,
+                            cap_after_c2,
+                            vm.observed_jump_regs.len(),
+                            vm.vm_steps,
+                        );
+                    }
+                    if let Err(EvalError::UserEntryReached(p3)) = r2 {
+                        let (npid, ncl, ncid, nargs) = vm
+                            .user_root_captured
+                            .clone()
+                            .unwrap_or((p3, Val::Nil, None, Vec::new()));
+                        pid = npid;
+                        closure_val = ncl;
+                        user_chunk_id = ncid;
+                        user_root_args = nargs;
+                    } else {
+                        for (tbl, ts) in &c2_snap {
+                            tbl.borrow_mut().restore(ts);
+                        }
+                        for (brc, orig) in &c2_buf_snap {
+                            *brc.borrow_mut() = orig.clone();
+                        }
+                        bootstrap_chunk_ids.remove(&c2_id);
+                    }
+                }
+            }
+
             // Collect all Chunk-1 bootstrap proto IDs so Stage 6 can hide them unless `--keep-bootstrap`!
             let mut bootstrap_proto_ids = HashSet::new();
             for cap in &session.evaluator.captured_protos {
                 if cap.id == pid {
                     continue;
                 }
-                let is_c1 = vm.chunk_id_of_proto(&session.evaluator, cap.id) == Some(chunk1_id)
+                let is_c1 = vm
+                    .chunk_id_of_proto(&session.evaluator, cap.id)
+                    .map(|cid| bootstrap_chunk_ids.contains(&cid))
+                    .unwrap_or(false)
                     || cap.kind == RawProtoKind::NativeJit && cap.id < pid;
                 if is_c1 {
                     bootstrap_proto_ids.insert(cap.id);
@@ -4748,6 +5031,7 @@ pub fn unpack_user_chunk_detailed<'a>(
                 user_root_args,
                 user_chunk_id,
                 chunk1_id,
+                bootstrap_chunks: bootstrap_chunk_ids,
                 vm_steps: vm.vm_steps,
                 bootstrap_proto_ids,
             };

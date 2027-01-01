@@ -765,6 +765,100 @@ fn try_lift_dispatch_switch(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<Vm
     })
 }
 
+fn match_repeat_tou32<'a>(body: &'a [Stmt], cond: &Expr) -> Option<(&'a str, &'a Expr)> {
+    if !matches!(cond.strip_parens(), Expr::Bool(true)) || body.len() != 3 {
+        return None;
+    }
+    let Stmt::Local { names, values } = &body[0] else {
+        return None;
+    };
+    if names.len() != 1 || values.len() != 1 {
+        return None;
+    }
+    let tmp = names[0].as_str();
+    let Expr::BinOp {
+        op: BinOp::Mod,
+        left: src,
+        right: modulus,
+    } = values[0].strip_parens()
+    else {
+        return None;
+    };
+    if modulus.as_i64() != Some(4294967296) {
+        return None;
+    }
+    let Stmt::If {
+        cond: if_cond,
+        then_body,
+        elseifs,
+        else_body,
+    } = &body[1]
+    else {
+        return None;
+    };
+    if !elseifs.is_empty() || else_body.is_some() || then_body.len() != 2 {
+        return None;
+    }
+    let Expr::BinOp {
+        op: BinOp::Ne,
+        left: l1,
+        right: r1,
+    } = if_cond.strip_parens()
+    else {
+        return None;
+    };
+    if l1.as_ident() != Some(tmp) || r1.as_ident() != Some(tmp) {
+        return None;
+    }
+    let Stmt::Assign {
+        targets: t1,
+        values: v1,
+    } = &then_body[0]
+    else {
+        return None;
+    };
+    if !matches!(then_body[1], Stmt::Break) || t1.len() != 1 || v1.len() != 1 {
+        return None;
+    }
+    let dst = t1[0].as_ident()?;
+    if v1[0].as_i64() != Some(0) {
+        return None;
+    }
+    let Stmt::Assign {
+        targets: t2,
+        values: v2,
+    } = &body[2]
+    else {
+        return None;
+    };
+    if t2.len() != 1 || v2.len() != 1 || t2[0].as_ident() != Some(dst) {
+        return None;
+    }
+    let Expr::BinOp {
+        op: BinOp::Sub,
+        left: sub_l,
+        right: sub_r,
+    } = v2[0].strip_parens()
+    else {
+        return None;
+    };
+    if sub_l.as_ident() != Some(tmp) {
+        return None;
+    }
+    let Expr::BinOp {
+        op: BinOp::Mod,
+        left: mod_l,
+        right: mod_r,
+    } = sub_r.strip_parens()
+    else {
+        return None;
+    };
+    if mod_l.as_ident() != Some(tmp) || mod_r.as_i64() != Some(1) {
+        return None;
+    }
+    Some((dst, src))
+}
+
 fn contains_num_const(stmts: &[Stmt], target: f64) -> bool {
     for s in stmts {
         match s {
@@ -1914,6 +2008,17 @@ impl<'a> SymLifter<'a> {
                     }
                 }
                 Err(format!("unsupported ForNum in handler: {:?}", stmt))
+            }
+            Stmt::Repeat { body, cond } => {
+                if let Some((dst_ident, src_expr)) = match_repeat_tou32(body, cond) {
+                    let src_val = self.eval_val(src_expr)?;
+                    self.locals.insert(
+                        dst_ident.to_string(),
+                        SymSlot::Val(TmplVal::UnOp(IrUnOp::ToU32, Box::new(src_val))),
+                    );
+                    return Ok(());
+                }
+                Err(format!("unsupported stmt in handler: {:?}", stmt))
             }
             _ => Err(format!("unsupported stmt in handler: {:?}", stmt)),
         }

@@ -6,7 +6,7 @@ Pure-Rust static deobfuscator and devirtualizer for **Luraph Obfuscator v15.2** 
 
 - **Stage 1 (`src/stage1/`)**: Strict Luau lexer/parser and custom LZMA unpacker for Stage-1 compressed payloads, standalone VM detection, and uncompressed Stage-2 scripts.
 - **Stage 2 (`src/deser/`)**: Sandboxed pure-data Luau deserializer extracting VM proto tables, constant pools, upvalue wiring, and `LPH_JIT` native functions.
-- **Stage 2.5 (`src/vm_exec/`)**: Stackless Chunk-1 bootstrap unpacker with a deterministic Roblox/Luau environment (`Path2D`, `Instance`, `Enum`, `Vector3`, `CFrame`, `UDim2`, `Random`, `utf8.nfcnormalize`/`nfdnormalize`, `coroutine`, `pcall`/`xpcall`). Halts strictly before executing any Chunk-2 user instruction (`EvalError::UserEntryReached`) and detects remote key-gated loaders without making network requests.
+- **Stage 2.5 (`src/vm_exec/`)**: Stackless Chunk-1 bootstrap unpacker with a deterministic Roblox/Luau environment (`Path2D`, `Instance`, `Enum`, `Vector3`, `CFrame`, `UDim2`, `Random`, `SharedTable`, `utf8.nfcnormalize`/`nfdnormalize`, `coroutine`, `pcall`/`xpcall`). Library calls stay offline by default (`ALLOW_PRECHECK_HTTP=false`). The CLI supports `api.jnkie.com` precheck and Chunk #2 continuation using `--script-key <KEY>` / `LURAPH_SCRIPT_KEY` (default `"KEYLESS"`), disabled via `--no-precheck` / `LURAPH_NO_PRECHECK=1`.
 - **Stage 3 (`src/vm/`)**: AST-to-IR VM dispatcher and opcode handler lifter (`XorshiftBlockDecrypt`, `DynamicOpUnpack`, `LazyBufferXor`, control-flow & arithmetic/table/call templates).
 - **Stage 4–5 (`src/cfg/`, `src/cff/`)**: Key-aware multi-dispatcher CFG builder, static SMC decryption, interprocedural key-weaving summaries, fallback `JumpReg` / dynamic-key hint recovery, and native `LPH_JIT` control-flow unflattening.
 - **Stage 6 (`src/opt/`, `src/structurer/`, `src/codegen/`)**: SSA dataflow & copy/expression propagation, Roblox API semantic typing (`roblox_api.rs`, `roblox_enums.rs`), dominator/post-dominator region structuring (`for`/`while`/`repeat`/`if-elseif-else`, guard-clause flattening, scoped `local` placement), precedence-aware Luau emission, and built-in Luau re-parse validation.
@@ -72,6 +72,9 @@ Deobfuscate an entire directory of `.lua` / `.luau` scripts in parallel:
 | `-j, --jobs <N>` | Number of worker threads in directory mode (default: available CPU parallelism). |
 | `--keep-bootstrap` | Keep Chunk-1 bootstrap/anti-tamper protos alongside unpacked Chunk-2 user protos. |
 | `--no-unpack` | Skip Stage-2.5 Chunk-2 unpacking and lift Chunk #1 directly. |
+| `--script-key <KEY>` | Script key for `api.jnkie.com` loaders (defaults to `KEYLESS`; also reads `LURAPH_SCRIPT_KEY`). |
+| `--no-precheck` | Disable remote `api.jnkie.com` precheck requests (offline mode; also reads `LURAPH_NO_PRECHECK=1`). |
+| `--progress` | Emit machine-readable `@@PROGRESS <pct> <stage>` lines on stderr. |
 | `--dump-stage2` | Print the Stage-1 LZMA-unpacked Stage-2 Luau VM wrapper to stdout and exit (single-file mode without `-o`), or write a `<stem>.stage2.luau` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |
 | `--dump-disasm` | Print lifted pre-optimization IR basic blocks and instructions to stdout and exit (single-file mode without `-o`), or write a `<stem>.disasm.txt` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |
 | `--dump-ir` | Print post-optimization IR to stdout and exit (single-file mode without `-o`), or write a `<stem>.ir.txt` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |

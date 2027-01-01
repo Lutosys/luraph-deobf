@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::deser::value::{TableKeyVal, TableSnapshot};
 use crate::deser::{BuiltinId, ClosureTag, LuaTable, OuterEntryRole, ProtoId, RawProtoKind, Stage2Session, Val};
@@ -184,7 +185,9 @@ pub fn remaining_proto_descriptor_cids(
 /// before Stage-4 SMC mutates the buffer. Used to brute-force XOR seeds for descriptor entries
 /// that no runtime path reached.
 pub struct PristineChunkSnapshot {
+    pub chunk_tbl: Rc<RefCell<LuaTable>>,
     pub off_tbl: Rc<RefCell<LuaTable>>,
+    pub buf_id: u64,
     pub buf_rc: Rc<RefCell<Vec<u8>>>,
     pub div: Val,
     pub magic_xor: u32,
@@ -225,10 +228,10 @@ pub fn snapshot_pristine_chunk(
     let chunk_idx = fac.roles.chunk_arg_idx?;
     let (off_slot, buf_slot, magic_xor) = find_root_lazy_cfg(session, lifted_factories, root_pid)?;
     let Val::Table(chunk) = cap.factory_args.get(chunk_idx)? else { return None; };
-    let (off_tbl, buf_rc, div) = {
+    let (off_tbl, buf_id, buf_rc, div) = {
         let cb = chunk.borrow();
         let off = match cb.raw_get_int(off_slot) { Val::Table(t) => t, _ => return None };
-        let buf = match cb.raw_get_int(buf_slot) { Val::Buf(_, b) => b, _ => return None };
+        let (bid, buf) = match cb.raw_get_int(buf_slot) { Val::Buf(id, b) => (id, b), _ => return None };
         let mt = cb.raw_get_int(4);
         let div = if let Val::Table(mt) = mt {
             let mb = mt.borrow();
@@ -240,7 +243,7 @@ pub fn snapshot_pristine_chunk(
         } else {
             Val::Nil
         };
-        (off, buf, div)
+        (off, bid, buf, div)
     };
     if !matches!(div, Val::Closure(_)) {
         return None;
@@ -260,7 +263,9 @@ pub fn snapshot_pristine_chunk(
         }
     }
     Some(PristineChunkSnapshot {
+        chunk_tbl: chunk.clone(),
         off_tbl,
+        buf_id,
         buf_rc,
         div,
         magic_xor,
@@ -428,6 +433,654 @@ fn build_p_to_t_cid_pairs_for(
     pairs
 }
 
+const PROTO_HDR_PREFIX: usize = 16;
+
+#[derive(Clone, Copy)]
+enum StreamIdxMode {
+    CidPlusK,
+    CidMinusK,
+    CidOnly,
+}
+
+struct StreamXorCal {
+    xd: [u32; 256],
+    k: u8,
+    mode: StreamIdxMode,
+    seen_b0: [u64; 4],
+    distinct_b0: u16,
+    min_b0: u8,
+    min_v0: usize,
+    max_v0: usize,
+}
+
+impl StreamXorCal {
+    #[inline]
+    fn idx(&self, cid: usize) -> usize {
+        match self.mode {
+            StreamIdxMode::CidPlusK => cid.wrapping_add(self.k as usize) & 255,
+            StreamIdxMode::CidMinusK => cid.wrapping_sub(self.k as usize) & 255,
+            StreamIdxMode::CidOnly => cid & 255,
+        }
+    }
+
+    #[inline]
+    fn contains_b0(&self, b: u8) -> bool {
+        (self.seen_b0[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+}
+
+fn collect_brute_cache_tables(
+    session: &Stage2Session,
+    pristine: &PristineChunkSnapshot,
+) -> Vec<Rc<RefCell<LuaTable>>> {
+    let off_id = pristine.off_tbl.borrow().id;
+    let outer_id = session.outer_table.borrow().id;
+    let mut out: Vec<Rc<RefCell<LuaTable>>> = Vec::new();
+    let mut seen_tbls: FxHashSet<u64> = FxHashSet::default();
+    let mut seen_cls: FxHashSet<u64> = FxHashSet::default();
+    let mut queue: VecDeque<(Val, u8)> = VecDeque::new();
+    queue.push_back((Val::Table(pristine.chunk_tbl.clone()), 0));
+    queue.push_back((pristine.div.clone(), 0));
+    while let Some((val, depth)) = queue.pop_front() {
+        if out.len() >= 256 {
+            break;
+        }
+        match val {
+            Val::Table(t) => {
+                let tid = t.borrow().id;
+                if !seen_tbls.insert(tid) {
+                    continue;
+                }
+                if tid != off_id && tid != outer_id {
+                    out.push(t.clone());
+                }
+                if depth < 3 {
+                    let tb = t.borrow();
+                    for v in tb.array.iter().take(64) {
+                        if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                            queue.push_back((v.clone(), depth + 1));
+                        }
+                    }
+                    for (_, _, v) in tb.entries.iter().take(128) {
+                        if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                            queue.push_back((v.clone(), depth + 1));
+                        }
+                    }
+                }
+            }
+            Val::Closure(c) => {
+                if !seen_cls.insert(c.id) {
+                    continue;
+                }
+                if depth < 3 {
+                    for (_, cell) in &c.upvals {
+                        let v = cell.borrow().clone();
+                        if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                            queue.push_back((v, depth + 1));
+                        }
+                    }
+                    if let Some(&pid) = session.evaluator.closure_to_proto.get(&c.id) {
+                        if let Some(cap) = session.evaluator.captured_protos.get(pid) {
+                            for v in &cap.factory_args {
+                                if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                                    queue.push_back((v.clone(), depth + 1));
+                                }
+                            }
+                            if let Some(ref ua) = cap.upval_args {
+                                for v in ua {
+                                    if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                                        queue.push_back((v.clone(), depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn find_stream_xor_tables(
+    session: &Stage2Session,
+    pristine: &PristineChunkSnapshot,
+) -> Vec<[u32; 256]> {
+    let mut xd_cands: Vec<[u32; 256]> = Vec::new();
+    let mut seen_tbls: FxHashSet<u64> = FxHashSet::default();
+    let mut seen_cls: FxHashSet<u64> = FxHashSet::default();
+    let mut queue: VecDeque<(Val, u8)> = VecDeque::new();
+    queue.push_back((Val::Table(session.outer_table.clone()), 0));
+    queue.push_back((Val::Table(pristine.chunk_tbl.clone()), 0));
+    queue.push_back((pristine.div.clone(), 0));
+    if let Val::Closure(ref c) = pristine.div {
+        if let Some(&pid) = session.evaluator.closure_to_proto.get(&c.id) {
+            if let Some(cap) = session.evaluator.captured_protos.get(pid) {
+                for v in &cap.factory_args {
+                    queue.push_back((v.clone(), 0));
+                }
+                if let Some(ref ua) = cap.upval_args {
+                    for v in ua {
+                        queue.push_back((v.clone(), 0));
+                    }
+                }
+            }
+        }
+    }
+    let mut visited_nodes = 0usize;
+    while let Some((val, depth)) = queue.pop_front() {
+        if visited_nodes >= 1024 {
+            break;
+        }
+        match val {
+            Val::Table(t) => {
+                let tid = t.borrow().id;
+                if !seen_tbls.insert(tid) {
+                    continue;
+                }
+                visited_nodes += 1;
+                let tb = t.borrow();
+                let total = tb.array.len() + tb.entries.len();
+                if (256..=300).contains(&total) {
+                    let mut arr32 = [0u32; 256];
+                    let mut max_val: u64 = 0;
+                    let mut ok0 = true;
+                    for i in 0..256usize {
+                        match tb.raw_get_int(i as i64).as_i64() {
+                            Some(n) if n >= 0 && n <= u32::MAX as i64 => {
+                                let u = n as u32;
+                                arr32[i] = u;
+                                if u as u64 > max_val {
+                                    max_val = u as u64;
+                                }
+                            }
+                            _ => {
+                                ok0 = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok0 && max_val > 65_535 {
+                        xd_cands.push(arr32);
+                        continue;
+                    }
+                    // Also check 1-based 256-entry tables (1..=256).
+                    let mut arr1 = [0u32; 256];
+                    let mut max_val1: u64 = 0;
+                    let mut ok1 = true;
+                    for i in 0..256usize {
+                        match tb.raw_get_int((i + 1) as i64).as_i64() {
+                            Some(n) if n >= 0 && n <= u32::MAX as i64 => {
+                                let u = n as u32;
+                                arr1[i] = u;
+                                if u as u64 > max_val1 {
+                                    max_val1 = u as u64;
+                                }
+                            }
+                            _ => {
+                                ok1 = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok1 && max_val1 > 65_535 {
+                        xd_cands.push(arr1);
+                        continue;
+                    }
+                }
+                if depth < 5 {
+                    for v in tb.array.iter().take(128) {
+                        if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                            queue.push_back((v.clone(), depth + 1));
+                        }
+                    }
+                    for (_, _, v) in tb.entries.iter().take(256) {
+                        if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                            queue.push_back((v.clone(), depth + 1));
+                        }
+                    }
+                }
+            }
+            Val::Closure(c) => {
+                if !seen_cls.insert(c.id) {
+                    continue;
+                }
+                visited_nodes += 1;
+                if depth < 5 {
+                    for (_, cell) in &c.upvals {
+                        let v = cell.borrow().clone();
+                        if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                            queue.push_back((v, depth + 1));
+                        }
+                    }
+                    if let Some(&pid) = session.evaluator.closure_to_proto.get(&c.id) {
+                        if let Some(cap) = session.evaluator.captured_protos.get(pid) {
+                            for v in &cap.factory_args {
+                                if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                                    queue.push_back((v.clone(), depth + 1));
+                                }
+                            }
+                            if let Some(ref ua) = cap.upval_args {
+                                for v in ua {
+                                    if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                                        queue.push_back((v.clone(), depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    xd_cands
+}
+
+struct ProtoHeaderProfile {
+    sample_count: usize,
+    max_sample_len: usize,
+    pos_count: [usize; PROTO_HDR_PREFIX],
+    seen: [[u64; 4]; PROTO_HDR_PREFIX],
+    distinct: [u16; PROTO_HDR_PREFIX],
+    min_byte: [u8; PROTO_HDR_PREFIX],
+    max_byte: [u8; PROTO_HDR_PREFIX],
+    varint0_bounded: bool,
+    max_varint0: usize,
+    varint1_bounded: bool,
+    max_varint1: usize,
+    stream_cal: Option<StreamXorCal>,
+}
+
+impl ProtoHeaderProfile {
+    fn from_live_buf(
+        session: &Stage2Session,
+        pristine: &PristineChunkSnapshot,
+        saved_live_buf: &[u8],
+        saved_live_off: &TableSnapshot,
+        raw_cids: &HashSet<usize>,
+    ) -> Self {
+        let mut prof = Self {
+            sample_count: 0,
+            max_sample_len: 0,
+            pos_count: [0; PROTO_HDR_PREFIX],
+            seen: [[0; 4]; PROTO_HDR_PREFIX],
+            distinct: [0; PROTO_HDR_PREFIX],
+            min_byte: [u8::MAX; PROTO_HDR_PREFIX],
+            max_byte: [0; PROTO_HDR_PREFIX],
+            varint0_bounded: true,
+            max_varint0: 0,
+            varint1_bounded: true,
+            max_varint1: 0,
+            stream_cal: None,
+        };
+        let buflen = pristine.buf_bytes.len() as i64;
+        // Collect already-decrypted 0x94 prototype descriptors (both non-lazy entries already plain
+        // in pristine.buf_bytes and lazy entries already decrypted in saved_live_buf).
+        let mut samples: Vec<(usize, usize, u32)> = Vec::with_capacity(256);
+        let mut record_sample = |cid: usize, len: usize, slice: &[u8]| {
+            if slice.len() < 4 {
+                return;
+            }
+            prof.sample_count += 1;
+            prof.max_sample_len = prof.max_sample_len.max(len);
+            if samples.len() < 512 {
+                let w0 = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                samples.push((cid, len, w0));
+            }
+            let n = slice.len().min(PROTO_HDR_PREFIX);
+            for (k, &b) in slice[..n].iter().enumerate() {
+                prof.pos_count[k] += 1;
+                let word = (b >> 6) as usize;
+                let mask = 1u64 << (b & 63);
+                if (prof.seen[k][word] & mask) == 0 {
+                    prof.seen[k][word] |= mask;
+                    prof.distinct[k] += 1;
+                }
+                if b < prof.min_byte[k] {
+                    prof.min_byte[k] = b;
+                }
+                if b > prof.max_byte[k] {
+                    prof.max_byte[k] = b;
+                }
+            }
+            let bound = len.saturating_mul(4).max(4096);
+            match decode_varint_78(slice, 0) {
+                Some((v0, p1)) if v0 <= bound => {
+                    prof.max_varint0 = prof.max_varint0.max(v0);
+                    match decode_varint_78(slice, p1) {
+                        Some((v1, _)) if v1 <= bound => {
+                            prof.max_varint1 = prof.max_varint1.max(v1);
+                        }
+                        _ => prof.varint1_bounded = false,
+                    }
+                }
+                _ => {
+                    prof.varint0_bounded = false;
+                    prof.varint1_bounded = false;
+                }
+            }
+        };
+        // 1. Non-lazy 0x94 descriptors already decrypted in pristine.buf_bytes.
+        let mut nonlazy_added = 0usize;
+        for (i, v) in pristine.off_snap.array.iter().enumerate() {
+            if nonlazy_added >= 512 {
+                break;
+            }
+            let Some(raw) = v.as_i64() else { continue; };
+            if raw < 0 || raw >= buflen {
+                continue;
+            }
+            let off = raw as usize;
+            if pristine.buf_bytes.get(off) != Some(&0x94) {
+                continue;
+            }
+            let Some((len, data_start)) = decode_varint_78(&pristine.buf_bytes, off + 1) else {
+                continue;
+            };
+            let data_end = data_start.saturating_add(len);
+            if len < 4 || data_end > pristine.buf_bytes.len() {
+                continue;
+            }
+            record_sample(i + 1, len, &pristine.buf_bytes[data_start..data_end]);
+            nonlazy_added += 1;
+        }
+        // 2. Lazy 0x94 descriptors already decrypted in saved_live_buf.
+        for &cid in &pristine.cids {
+            if raw_cids.contains(&cid) {
+                continue;
+            }
+            let raw_off = pristine
+                .off_snap
+                .array
+                .get(cid - 1)
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            if raw_off < buflen {
+                continue;
+            }
+            let dec_off = (raw_off as u32 ^ pristine.magic_xor) as usize;
+            let live_off = saved_live_off
+                .array
+                .get(cid - 1)
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    saved_live_off.entries.iter().find_map(|(k, _, v)| {
+                        if matches!(k, TableKeyVal::Int(i) if *i == cid as i64) {
+                            v.as_i64()
+                        } else {
+                            None
+                        }
+                    })
+                });
+            if live_off != Some(dec_off as i64) {
+                continue;
+            }
+            let Some((len, data_start)) = decode_varint_78(&pristine.buf_bytes, dec_off + 1) else {
+                continue;
+            };
+            let data_end = data_start.saturating_add(len);
+            if len < 4 || data_end > saved_live_buf.len() || data_end > pristine.buf_bytes.len() {
+                continue;
+            }
+            let s0 = saved_live_buf[data_start] ^ pristine.buf_bytes[data_start];
+            if s0 == 0
+                || (saved_live_buf[data_start + 1] ^ pristine.buf_bytes[data_start + 1]) != s0
+                || (saved_live_buf[data_start + len / 2]
+                    ^ pristine.buf_bytes[data_start + len / 2])
+                    != s0
+                || (saved_live_buf[data_end - 1] ^ pristine.buf_bytes[data_end - 1]) != s0
+            {
+                continue;
+            }
+            record_sample(cid, len, &saved_live_buf[data_start..data_end]);
+        }
+        if prof.sample_count == 0 {
+            prof.varint0_bounded = false;
+            prof.varint1_bounded = false;
+            return prof;
+        }
+        // Auto-calibrate Luraph's cid-dependent stream XOR table (W.XD[(cid + k) & 255] ^ k*0x01010101)
+        // against the collected decrypted 0x94 samples: on the true (xd, k), the first decoded
+        // varint (instruction/section count + fixed bias) clusters tightly across every sample.
+        if samples.len() >= 8 {
+            let xd_cands = find_stream_xor_tables(session, pristine);
+            let probe_n = samples.len().min(64);
+            let max_allowed_span = prof.max_sample_len.saturating_mul(4).max(65_536);
+            let mut best: Option<((u16, usize), StreamXorCal)> = None;
+            let modes = [
+                StreamIdxMode::CidPlusK,
+                StreamIdxMode::CidMinusK,
+                StreamIdxMode::CidOnly,
+            ];
+            for xd in xd_cands {
+                for mode in modes {
+                    for k in 0..=255u8 {
+                        let k32 = (k as u32).wrapping_mul(0x0101_0101);
+                        let mut min_v0 = usize::MAX;
+                        let mut max_v0 = 0usize;
+                        let mut ok = true;
+                        for &(cid, _, w0) in &samples[..probe_n] {
+                            let d0 = match mode {
+                                StreamIdxMode::CidPlusK => cid.wrapping_add(k as usize) & 255,
+                                StreamIdxMode::CidMinusK => cid.wrapping_sub(k as usize) & 255,
+                                StreamIdxMode::CidOnly => cid & 255,
+                            };
+                            let x0 = (w0 ^ k32 ^ xd[d0]).to_le_bytes();
+                            let Some((v0, _)) = decode_varint_78(&x0, 0) else {
+                                ok = false;
+                                break;
+                            };
+                            if v0 < min_v0 {
+                                min_v0 = v0;
+                            }
+                            if v0 > max_v0 {
+                                max_v0 = v0;
+                            }
+                            if max_v0.saturating_sub(min_v0) > max_allowed_span {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        let mut all_min = usize::MAX;
+                        let mut all_max = 0usize;
+                        let mut seen_b0 = [0u64; 4];
+                        let mut distinct_b0: u16 = 0;
+                        let mut min_b0: u8 = u8::MAX;
+                        for &(cid, _, w0) in &samples {
+                            let d0 = match mode {
+                                StreamIdxMode::CidPlusK => cid.wrapping_add(k as usize) & 255,
+                                StreamIdxMode::CidMinusK => cid.wrapping_sub(k as usize) & 255,
+                                StreamIdxMode::CidOnly => cid & 255,
+                            };
+                            let x0 = (w0 ^ k32 ^ xd[d0]).to_le_bytes();
+                            let Some((v0, _)) = decode_varint_78(&x0, 0) else {
+                                ok = false;
+                                break;
+                            };
+                            let b0 = x0[0];
+                            let word = (b0 >> 6) as usize;
+                            let mask = 1u64 << (b0 & 63);
+                            if (seen_b0[word] & mask) == 0 {
+                                seen_b0[word] |= mask;
+                                distinct_b0 += 1;
+                            }
+                            if b0 < min_b0 {
+                                min_b0 = b0;
+                            }
+                            if v0 < all_min {
+                                all_min = v0;
+                            }
+                            if v0 > all_max {
+                                all_max = v0;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        let span = all_max.saturating_sub(all_min);
+                        let key = (distinct_b0, span);
+                        if span <= max_allowed_span
+                            && best.as_ref().map_or(true, |(bk, _)| key < *bk)
+                        {
+                            best = Some((
+                                key,
+                                StreamXorCal {
+                                    xd,
+                                    k,
+                                    mode,
+                                    seen_b0,
+                                    distinct_b0,
+                                    min_b0,
+                                    min_v0: all_min,
+                                    max_v0: all_max,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some((_, cal)) = best {
+                prof.stream_cal = Some(cal);
+            }
+        }
+        prof
+    }
+
+    #[inline]
+    fn contains(&self, k: usize, b: u8) -> bool {
+        (self.seen[k][(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+
+    /// Classify a candidate XOR seed against the calibrated header profile.
+    /// Returns `None` if the decoded prefix is structurally invalid, or `Some((tier, misses))`
+    /// where `tier == 0` is an exact tight-domain match and `tier == 1` is a structurally valid
+    /// fallback sorted by ascending `misses`.
+    fn score_seed(
+        &self,
+        cid: usize,
+        orig_prefix: &[u8],
+        full_len: usize,
+        seed: u8,
+    ) -> Option<(u8, u8)> {
+        if let Some(ref cal) = self.stream_cal {
+            if orig_prefix.len() >= 4 {
+                let w0 = u32::from_le_bytes([
+                    orig_prefix[0],
+                    orig_prefix[1],
+                    orig_prefix[2],
+                    orig_prefix[3],
+                ]);
+                let s32 = (seed as u32).wrapping_mul(0x0101_0101);
+                let k32 = (cal.k as u32).wrapping_mul(0x0101_0101);
+                let d0 = cal.idx(cid);
+                let x0 = (w0 ^ s32 ^ k32 ^ cal.xd[d0]).to_le_bytes();
+                let (v0, _) = decode_varint_78(&x0, 0)?;
+                let lo = cal.min_v0.saturating_sub(256);
+                let span_hi = cal
+                    .max_v0
+                    .saturating_sub(cal.min_v0)
+                    .saturating_mul(4)
+                    .max(full_len.saturating_mul(4))
+                    .max(4096);
+                let hi = cal.min_v0.saturating_add(span_hi);
+                if v0 < lo || v0 > hi {
+                    return None;
+                }
+                let tight_lo = cal.min_v0.saturating_sub(16);
+                let tight_hi = cal
+                    .max_v0
+                    .saturating_add(full_len.saturating_mul(2).max(256));
+                let exact_b0 = cal.contains_b0(x0[0]);
+                let (tier, misses) = if exact_b0 && v0 >= tight_lo && v0 <= tight_hi {
+                    (0, 0)
+                } else if v0 >= tight_lo && v0 <= tight_hi {
+                    (1, x0[0].abs_diff(cal.min_b0))
+                } else {
+                    (2, x0[0].abs_diff(cal.min_b0))
+                };
+                return Some((tier, misses));
+            }
+        }
+        if self.sample_count < 8 {
+            return Some((0, 0));
+        }
+        let n = orig_prefix.len().min(PROTO_HDR_PREFIX);
+        let mut hdr = [0u8; PROTO_HDR_PREFIX];
+        for i in 0..n {
+            hdr[i] = orig_prefix[i] ^ seed;
+        }
+        if self.varint0_bounded {
+            let max_v0 = self
+                .max_varint0
+                .saturating_mul(8)
+                .max(full_len.saturating_mul(8))
+                .max(65_536);
+            let (v0, p1) = decode_varint_78(&hdr[..n], 0)?;
+            if v0 > max_v0 {
+                return None;
+            }
+            if self.varint1_bounded && p1 < n {
+                let max_v1 = self
+                    .max_varint1
+                    .saturating_mul(8)
+                    .max(full_len.saturating_mul(8))
+                    .max(65_536);
+                let (v1, _) = decode_varint_78(&hdr[..n], p1)?;
+                if v1 > max_v1 {
+                    return None;
+                }
+            }
+        }
+        let mut narrow_total: u8 = 0;
+        let mut narrow_miss: u8 = 0;
+        let mut tight_miss = false;
+        if self.sample_count >= 16 {
+            let larger_than_seen = full_len > self.max_sample_len;
+            let inv_tol: u8 = if larger_than_seen { 15 } else { 3 };
+            for k in 0..n {
+                let cnt = self.pos_count[k];
+                if cnt < 16 {
+                    continue;
+                }
+                let b = hdr[k];
+                let dist = self.distinct[k];
+                if dist == 1 {
+                    let c = self.min_byte[k];
+                    if b != c && b.wrapping_sub(c) > inv_tol && (b ^ c) > inv_tol {
+                        return None;
+                    }
+                } else if cnt >= 32
+                    && dist <= 8
+                    && self.max_byte[k] < 128
+                    && b >= 128
+                    && full_len <= self.max_sample_len.saturating_mul(2)
+                {
+                    return None;
+                }
+                if cnt >= 32 && dist <= 32 {
+                    narrow_total += 1;
+                    if !self.contains(k, b) {
+                        narrow_miss += 1;
+                    }
+                }
+                if dist <= 64 && !self.contains(k, b) {
+                    tight_miss = true;
+                }
+            }
+            if narrow_total >= 4 && (narrow_miss as u16) * 2 > narrow_total as u16 {
+                return None;
+            }
+        }
+        let tier = if !tight_miss && narrow_miss == 0 { 0 } else { 1 };
+        Some((tier, narrow_miss))
+    }
+}
+
 /// Try to brute-force the 8-bit lazy XOR seed for every descriptor cid that is still raw in the
 /// current offset table, then invoke the chunk decoder to instantiate its prototype closure.
 /// Returns the newly captured proto ids and writes descriptor slot tables into `upval_args`.
@@ -441,37 +1094,70 @@ pub fn brute_instantiate_raw_descriptors<'a>(
     let buflen = pristine.buf_bytes.len() as i64;
     // Cids whose offset-table entry still holds raw (encrypted) offset.
     let mut raw_cids: HashSet<usize> = HashSet::new();
+    let mut raw_list: Vec<usize> = Vec::new();
     {
         let ob = pristine.off_tbl.borrow();
         for &cid in &pristine.cids {
             if let Some(raw) = ob.raw_get_int(cid as i64).as_i64() {
                 if raw >= buflen {
-                    raw_cids.insert(cid);
+                    if raw_cids.insert(cid) {
+                        raw_list.push(cid);
+                    }
                 }
             }
         }
     }
-    if raw_cids.is_empty() {
+    if raw_list.is_empty() {
         return out;
     }
+    let dbg = std::env::var("LURAPH_DBG_MISSING").is_ok();
     let missing_p_cids: HashSet<i64> = raw_cids.iter().map(|&c| c as i64).collect();
     let p_to_t = build_p_to_t_cid_pairs_for(session, lifted_factories, pristine, &missing_p_cids);
-    if std::env::var("LURAPH_DBG_MISSING").is_ok() {
+    if dbg {
         eprintln!("[DBG BRUTE] p_to_t_pairs={}", p_to_t.len());
     }
     // Run seed attempts against the pristine chunk buffer/offset table (wrong seeds occasionally
     // trigger huge transient allocations when the buffer is already partially SMC-mutated).
     let saved_live_buf = pristine.buf_rc.borrow().clone();
     let saved_live_off = pristine.off_tbl.borrow().snapshot();
+    let hdr_profile = ProtoHeaderProfile::from_live_buf(
+        session,
+        pristine,
+        &saved_live_buf,
+        &saved_live_off,
+        &raw_cids,
+    );
+    let cache_tbls = collect_brute_cache_tables(session, pristine);
     pristine.off_tbl.borrow_mut().restore(&pristine.off_snap);
     pristine.buf_rc.borrow_mut().copy_from_slice(&pristine.buf_bytes);
     let mut successes: Vec<(usize, usize, usize, usize, Vec<u8>)> = Vec::new();
     let saved_ev_max = session.evaluator.max_steps;
-    session.evaluator.max_steps = session
-        .evaluator
-        .steps
-        .saturating_add(2_000_000_000);
-    let dbg = std::env::var("LURAPH_DBG_MISSING").is_ok();
+    let saved_vm_max = vm.as_ref().map(|v| v.max_vm_steps);
+    let saved_guard_buf = vm.as_ref().and_then(|v| v.brute_guard_buf_id);
+    if let Some(v) = vm.as_mut() {
+        v.brute_guard_buf_id = Some(pristine.buf_id);
+    }
+    let brute_ev_start = session.evaluator.steps;
+    let brute_vm_start = vm.as_ref().map(|v| v.vm_steps).unwrap_or(0);
+    let brute_t0 = Instant::now();
+    let brute_max_ev_steps: u64 = std::env::var("LURAPH_BRUTE_MAX_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40_000_000);
+    let brute_max_vm_steps: u64 = std::env::var("LURAPH_BRUTE_MAX_VM_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8_000_000);
+    let brute_max_wall = Duration::from_secs(
+        std::env::var("LURAPH_BRUTE_MAX_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15),
+    );
+    let mut total_seeds_rejected: usize = 0;
+    let mut total_seeds_tried: usize = 0;
+    let mut total_seeds_timed_out: usize = 0;
+    let mut budget_hit = false;
     let seed_hints: HashMap<i64, u32> = std::env::var("LURAPH_SEED_FILE")
         .ok()
         .and_then(|p| std::fs::read(p).ok())
@@ -506,9 +1192,32 @@ pub fn brute_instantiate_raw_descriptors<'a>(
             m
         })
         .unwrap_or_default();
-    for &cid in &pristine.cids {
-        if !raw_cids.contains(&cid) {
-            continue;
+    let total_cids = raw_list.len().max(1);
+    for (cid_idx, &cid) in raw_list.iter().enumerate() {
+        let ev_used = session.evaluator.steps.saturating_sub(brute_ev_start);
+        let vm_used = vm
+            .as_ref()
+            .map(|v| v.vm_steps.saturating_sub(brute_vm_start))
+            .unwrap_or(0);
+        if ev_used >= brute_max_ev_steps
+            || vm_used >= brute_max_vm_steps
+            || brute_t0.elapsed() >= brute_max_wall
+        {
+            budget_hit = true;
+            break;
+        }
+        if crate::progress::is_enabled() {
+            let pct = 80u8.saturating_add(((2 * (cid_idx + 1)) / total_cids).min(2) as u8);
+            crate::progress::emit_stage(
+                pct,
+                &format!(
+                    "Stage 4: Brute-forcing descriptor {}/{} (cid {}, {} recovered)",
+                    cid_idx + 1,
+                    total_cids,
+                    cid,
+                    out.len()
+                ),
+            );
         }
         let raw_off = pristine
             .off_snap
@@ -529,12 +1238,66 @@ pub fn brute_instantiate_raw_descriptors<'a>(
         }
         let orig_slice = pristine.buf_bytes[data_start..data_end].to_vec();
         let end_u32 = data_end - (len % 4);
+        let nil_cache_tbls: Vec<Rc<RefCell<LuaTable>>> = cache_tbls
+            .iter()
+            .filter(|t| matches!(t.borrow().raw_get_int(cid as i64), Val::Nil))
+            .cloned()
+            .collect();
         let mut ok = false;
-        let seeds: Vec<u32> = match seed_hints.get(&(cid as i64)) {
-            Some(&s) if (1..=255).contains(&s) => vec![s],
-            _ => (1..=255u32).collect(),
+        let seeds: Vec<(u8, u32)> = match seed_hints.get(&(cid as i64)) {
+            Some(&s) if (1..=255).contains(&s) => vec![(0, s)],
+            _ => {
+                let prefix = &orig_slice[..len.min(PROTO_HDR_PREFIX)];
+                let mut scored: Vec<(u8, u8, u32)> = Vec::with_capacity(16);
+                for s in 1..=255u32 {
+                    if let Some((tier, misses)) =
+                        hdr_profile.score_seed(cid, prefix, len, s as u8)
+                    {
+                        scored.push((tier, misses, s));
+                    } else {
+                        total_seeds_rejected += 1;
+                    }
+                }
+                scored.sort_unstable();
+                scored.into_iter().map(|(t, _, s)| (t, s)).collect()
+            }
         };
-        for seed in seeds {
+        let mut cid_timeouts: usize = 0;
+        for (tier, seed) in seeds {
+            if tier > 0 && cid_timeouts >= 4 {
+                break;
+            }
+            let seed_ev_budget: u64 = if tier == 0 {
+                (250_000u64)
+                    .saturating_add((len as u64).saturating_mul(256))
+                    .min(2_000_000)
+            } else {
+                (250_000u64)
+                    .saturating_add((len as u64).saturating_mul(128))
+                    .min(1_000_000)
+            };
+            let seed_vm_budget: u64 = if tier == 0 {
+                (50_000u64)
+                    .saturating_add((len as u64).saturating_mul(64))
+                    .min(500_000)
+            } else {
+                (50_000u64)
+                    .saturating_add((len as u64).saturating_mul(32))
+                    .min(200_000)
+            };
+            let ev_used = session.evaluator.steps.saturating_sub(brute_ev_start);
+            let vm_used = vm
+                .as_ref()
+                .map(|v| v.vm_steps.saturating_sub(brute_vm_start))
+                .unwrap_or(0);
+            if ev_used >= brute_max_ev_steps
+                || vm_used >= brute_max_vm_steps
+                || brute_t0.elapsed() >= brute_max_wall
+            {
+                budget_hit = true;
+                break;
+            }
+            total_seeds_tried += 1;
             {
                 let mut bb = pristine.buf_rc.borrow_mut();
                 let e32 = seed.wrapping_mul(16_843_009);
@@ -560,6 +1323,17 @@ pub fn brute_instantiate_raw_descriptors<'a>(
                 .off_tbl
                 .borrow_mut()
                 .raw_set_int(cid as i64, Val::Num(dec_off as f64));
+            let rem_ev = brute_max_ev_steps.saturating_sub(ev_used);
+            let rem_vm = brute_max_vm_steps.saturating_sub(vm_used);
+            session.evaluator.max_steps = session
+                .evaluator
+                .steps
+                .saturating_add(seed_ev_budget.min(rem_ev).max(1));
+            if let Some(v) = vm.as_mut() {
+                v.max_vm_steps = v
+                    .vm_steps
+                    .saturating_add(seed_vm_budget.min(rem_vm).max(1));
+            }
             let idmap_id = session.evaluator.next_id();
             let mut idmap = LuaTable::new(idmap_id);
             idmap.raw_set_int(1, Val::Num(cid as f64));
@@ -583,7 +1357,23 @@ pub fn brute_instantiate_raw_descriptors<'a>(
                     None,
                 ),
             };
+            if matches!(call_res, Err(crate::deser::EvalError::StepLimitExceeded)) {
+                total_seeds_timed_out += 1;
+                cid_timeouts += 1;
+            }
             let got_closure = matches!(call_res, Ok(ref vals) if matches!(vals.first(), Some(Val::Closure(_))));
+            if !got_closure {
+                if session.evaluator.captured_protos.len() > cap0 {
+                    session.evaluator.captured_protos.truncate(cap0);
+                }
+                // Roll back any cid cache slot poisoned by a wrong seed that decoded a non-closure.
+                for tbl in &nil_cache_tbls {
+                    let poisoned = !matches!(tbl.borrow().raw_get_int(cid as i64), Val::Nil);
+                    if poisoned {
+                        tbl.borrow_mut().raw_set_int(cid as i64, Val::Nil);
+                    }
+                }
+            }
             if got_closure && session.evaluator.captured_protos.len() > cap0 {
                 // Pair with the 0xE6 descriptor table via the parent proto's shared const-column
                 // row, then decode that table to recover the L2 slot template.
@@ -601,6 +1391,11 @@ pub fn brute_instantiate_raw_descriptors<'a>(
                             .off_tbl
                             .borrow_mut()
                             .raw_set(Val::Num(tcid as f64), Val::Num(traw as f64));
+                        session.evaluator.max_steps =
+                            session.evaluator.steps.saturating_add(500_000);
+                        if let Some(v) = vm.as_mut() {
+                            v.max_vm_steps = v.vm_steps.saturating_add(100_000);
+                        }
                         let t_idmap_rc = Rc::new(RefCell::new({
                             let mut m = LuaTable::new(session.evaluator.next_id());
                             let _ = m.raw_set(Val::Num(1.0), Val::Num(tcid as f64));
@@ -695,6 +1490,9 @@ pub fn brute_instantiate_raw_descriptors<'a>(
                 .borrow_mut()
                 .raw_set(Val::Num(cid as f64), Val::Num(raw_off as f64));
         }
+        if budget_hit {
+            break;
+        }
     }
     pristine.off_tbl.borrow_mut().restore_owned(saved_live_off);
     *pristine.buf_rc.borrow_mut() = saved_live_buf;
@@ -709,6 +1507,40 @@ pub fn brute_instantiate_raw_descriptors<'a>(
         }
     }
     session.evaluator.max_steps = saved_ev_max;
+    if let Some(v) = vm.as_mut() {
+        if let Some(m) = saved_vm_max {
+            v.max_vm_steps = m;
+        }
+        v.brute_guard_buf_id = saved_guard_buf;
+    }
+    if dbg {
+        let ev_used = session.evaluator.steps.saturating_sub(brute_ev_start);
+        let vm_used = vm
+            .as_ref()
+            .map(|v| v.vm_steps.saturating_sub(brute_vm_start))
+            .unwrap_or(0);
+        let cal_info = match &hdr_profile.stream_cal {
+            Some(c) => format!(
+                "k={} b0_dist={} v0=[{}..{}]",
+                c.k, c.distinct_b0, c.min_v0, c.max_v0
+            ),
+            None => "none".to_string(),
+        };
+        eprintln!(
+            "[DBG BRUTE SUMMARY] cids={} recovered={} hdr_samples={} stream_cal=({}) rejected={} tried={} timeouts={} ev_steps={} vm_steps={} elapsed_ms={:.1} budget_hit={}",
+            raw_list.len(),
+            out.len(),
+            hdr_profile.sample_count,
+            cal_info,
+            total_seeds_rejected,
+            total_seeds_tried,
+            total_seeds_timed_out,
+            ev_used,
+            vm_used,
+            brute_t0.elapsed().as_secs_f64() * 1000.0,
+            budget_hit,
+        );
+    }
     out
 }
 
@@ -1017,7 +1849,10 @@ fn build_module_cfg_inner<'a>(
     }
 
     // Helper: run CFG construction for every queued VM proto using current summaries & known upvalues.
+    let report_main_progress = crate::progress::is_enabled() && extra_pids.is_none() && !root_only;
     let mut pass = 0usize;
+    let mut pass_total = worklist.len().max(1);
+    let mut pass_done = 0usize;
     loop {
         while let Some(pid) = worklist.pop_front() {
             if stats.protos_lifted >= MAX_PROTOS_PER_MODULE && !func_idx_by_pid.contains_key(&pid) {
@@ -1026,14 +1861,30 @@ fn build_module_cfg_inner<'a>(
             if !keep_bootstrap && pid != root_pid && bootstrap_ids.contains(&pid) {
                 continue;
             }
-            if crate::progress::is_enabled() {
-                let done = func_idx_by_pid.len();
-                let total = (done + worklist.len() + 1).max(1);
-                let pct = 64u8.saturating_add(((18 * done) / total).min(18) as u8);
-                crate::progress::emit(
-                    pct,
-                    &format!("Stage 4: Building CFG & SMC ({}/{} protos)", done, total),
-                );
+            if report_main_progress {
+                if pass == 0 {
+                    let done = func_idx_by_pid.len();
+                    let total = (done + worklist.len() + 1).max(1);
+                    let pct = 64u8.saturating_add(((12 * done) / total).min(12) as u8);
+                    crate::progress::emit(
+                        pct,
+                        &format!("Stage 4: Building CFG & SMC ({}/{} protos)", done, total),
+                    );
+                } else {
+                    pass_done += 1;
+                    let pct = if pass == 1 && pass_done.saturating_mul(2) < pass_total {
+                        77
+                    } else {
+                        78
+                    };
+                    crate::progress::emit(
+                        pct,
+                        &format!(
+                            "Stage 4: Refinement pass {} ({}/{} protos)",
+                            pass, pass_done, pass_total
+                        ),
+                    );
+                }
             }
             let Some(cap) = session.evaluator.captured_protos.get(pid).cloned() else {
                 continue;
@@ -1414,6 +2265,19 @@ fn build_module_cfg_inner<'a>(
                 .map_or(false, |cs| cs.iter().any(|c| c != b && to_relift_set.contains(c)));
             a_calls_other.cmp(&b_calls_other).then_with(|| b.cmp(a))
         });
+        pass_total = to_relift.len().max(1);
+        pass_done = 0;
+        if report_main_progress {
+            let pct = if pass == 1 { 77 } else { 78 };
+            crate::progress::emit_stage(
+                pct,
+                &format!(
+                    "Stage 4: Refinement pass {} ({} protos)",
+                    pass,
+                    to_relift.len()
+                ),
+            );
+        }
         for pid in to_relift {
             worklist.push_back(pid);
         }
@@ -4345,6 +5209,7 @@ impl<'a, 'b> InstCtx<'a, 'b> {
         }
         // Cap per-constant decode steps so a corrupt/huge payload cannot stall!
         let before = self.session.evaluator.steps;
+        let before_vm = self.vm.as_ref().map(|v| v.vm_steps).unwrap_or(0);
         let saved_max = self.session.evaluator.max_steps;
         self.session.evaluator.max_steps = before.saturating_add(MAX_SINGLE_CONST_EVAL_STEPS);
         let res = if let Some(ref mut vm) = self.vm {
@@ -4354,7 +5219,12 @@ impl<'a, 'b> InstCtx<'a, 'b> {
         };
         self.session.evaluator.max_steps = saved_max;
         let dt_ev = self.session.evaluator.steps - before;
-        self.stats.const_eval_steps += dt_ev;
+        let dt_vm = self
+            .vm
+            .as_ref()
+            .map(|v| v.vm_steps.saturating_sub(before_vm))
+            .unwrap_or(0);
+        self.stats.const_eval_steps += dt_ev.saturating_add(dt_vm.saturating_mul(4));
         match res {
             Ok(v) => {
                 self.stats.const_ok += 1;
@@ -5107,7 +5977,9 @@ impl<'a, 'b> InstCtx<'a, 'b> {
                 exit_target,
             } => {
                 let br = self.eval_u32(base_reg);
-                let var_regs = (0..*num_vars as u32).map(|i| br + i).collect();
+                let var_regs = (0..(*num_vars as u32).min(256))
+                    .map(|i| br.saturating_add(i))
+                    .collect();
                 let b_pc = (self.eval_const_i64(body_target).unwrap_or(-1) + 1).max(0) as usize;
                 let e_pc = (self.eval_const_i64(exit_target).unwrap_or(-1) + 1).max(0) as usize;
                 RawEdgeTerm::ForGenStep {

@@ -11,7 +11,8 @@ use std::time::Instant;
 use luraph_deobf::cff::lift_native_protos;
 use luraph_deobf::cfg::{
     build_extra_module_cfg_with_hints, build_module_cfg, build_module_cfg_with_hints,
-    build_module_cfg_with_vm, build_root_only_cfg_with_vm_hints, brute_instantiate_raw_descriptors,
+    build_module_cfg_with_vm, build_module_cfg_with_vm_and_hints,
+    build_root_only_cfg_with_vm_hints, brute_instantiate_raw_descriptors,
     collect_probe_game_ids, collect_probe_place_ids, count_remaining_proto_descriptors,
     format_ir_module, remaining_proto_descriptor_cids, snapshot_pristine_chunk, CfgBuildStats,
     PristineChunkSnapshot,
@@ -38,6 +39,8 @@ struct CliArgs {
     dump_ir: bool,
     keep_bootstrap: bool,
     no_unpack: bool,
+    no_precheck: bool,
+    script_key: Option<String>,
     jobs: usize,
     stats: bool,
     progress: bool,
@@ -45,7 +48,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: luraph_deobf <input.lua|dir> [-o <out_file|out_dir>] [--dump-stage2] [--dump-disasm] [--dump-ir] [--keep-bootstrap] [--no-unpack] [--jobs N] [--stats] [--progress]"
+        "Usage: luraph_deobf <input.lua|dir> [-o <out_file|out_dir>] [--dump-stage2] [--dump-disasm] [--dump-ir] [--keep-bootstrap] [--no-unpack] [--no-precheck] [--script-key KEY] [--jobs N] [--stats] [--progress]"
     );
 }
 
@@ -63,6 +66,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut dump_ir = false;
     let mut keep_bootstrap = false;
     let mut no_unpack = false;
+    let mut no_precheck = false;
+    let mut script_key: Option<String> = None;
     let mut jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -84,6 +89,14 @@ fn parse_args() -> Result<CliArgs, String> {
             "--dump-ir" => dump_ir = true,
             "--keep-bootstrap" => keep_bootstrap = true,
             "--no-unpack" => no_unpack = true,
+            "--no-precheck" => no_precheck = true,
+            "--script-key" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing key after --script-key".into());
+                }
+                script_key = Some(args[i].clone());
+            }
             "-j" | "--jobs" => {
                 i += 1;
                 if i >= args.len() {
@@ -119,6 +132,8 @@ fn parse_args() -> Result<CliArgs, String> {
         dump_ir,
         keep_bootstrap,
         no_unpack,
+        no_precheck,
+        script_key,
         jobs,
         stats,
         progress: progress_flag,
@@ -277,6 +292,15 @@ fn try_probe_extra_module<'a>(
         eprintln!("[DBG PROBE] place_ids={:?} preferred_place={}", place_ids, preferred_place_id);
     }
     for (pidx, &gid) in ids.iter().enumerate() {
+        progress::emit_stage(
+            78,
+            &format!(
+                "Stage 4: Probing {} missing descriptors (profile {}/{})",
+                missing,
+                pidx + 1,
+                ids.len()
+            ),
+        );
         vm.env.data_model_game_id = gid;
         vm.env.data_model_place_id = if pidx == 0 { preferred_place_id } else { saved_place_id };
         let before = session.evaluator.captured_protos.len();
@@ -307,6 +331,13 @@ fn try_probe_extra_module<'a>(
         }
     }
     if env::var("LURAPH_NO_EXPLORE").is_err() && any_profile {
+        progress::emit_stage(
+            79,
+            &format!(
+                "Stage 4: Exploring closures (+{} protos)",
+                session.evaluator.captured_protos.len().saturating_sub(cap_start)
+            ),
+        );
         let calls: usize = env::var("LURAPH_EXPLORE_CALLS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -414,6 +445,7 @@ fn try_probe_extra_module<'a>(
             .collect();
         if !new_pids.is_empty() {
             let nm = new_pids.len();
+            progress::emit_stage(79, &format!("Stage 4: Lifting {} probed prototypes", nm));
             let (extra_mod, extra_native, extra_stats) = build_extra_module_cfg_with_hints(
                 session,
                 lifted_factories,
@@ -460,6 +492,10 @@ fn try_brute_remaining_descriptors<'a>(
     if missing.is_empty() {
         return false;
     }
+    progress::emit_stage(
+        80,
+        &format!("Stage 4: Recovering {} remaining descriptors", missing.len()),
+    );
     let dbg = env::var("LURAPH_DBG_MISSING").is_ok();
     let new_pids = brute_instantiate_raw_descriptors(session, lifted_factories, pristine, Some(vm));
     if dbg {
@@ -476,6 +512,10 @@ fn try_brute_remaining_descriptors<'a>(
         jump_regs: HashMap::new(),
         dyn_keys: vm.observed_dyn_keys.clone(),
     };
+    progress::emit_stage(
+        82,
+        &format!("Stage 4: Lifting {} brute-recovered prototypes", new_pids.len()),
+    );
     let (extra_mod, extra_native, extra_stats) = build_extra_module_cfg_with_hints(
         session,
         lifted_factories,
@@ -540,6 +580,18 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
         }
     };
     luraph_deobf::vm_exec::roblox_env::set_builtin_game_id(builtin_profile_game_id(&fname, &bytes));
+    let allow_precheck = !cli.no_precheck && env::var("LURAPH_NO_PRECHECK").is_err();
+    let eff_script_key = if allow_precheck {
+        Some(
+            cli.script_key
+                .clone()
+                .or_else(|| env::var("LURAPH_SCRIPT_KEY").ok())
+                .unwrap_or_else(|| "KEYLESS".to_string()),
+        )
+    } else {
+        None
+    };
+    luraph_deobf::vm_exec::roblox_env::set_precheck_config(allow_precheck, eff_script_key);
     progress::reset();
     progress::emit(2, "Parsing Luau source");
 
@@ -692,7 +744,53 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
         build_module_cfg(&mut session, &lifted_factories)
     } else {
         progress::emit(34, "Stage 2.5: Unpacking Chunk #2 bootstrap");
-        match unpack_user_chunk_detailed(&mut session, &lifted_factories, false) {
+        let unpack_outcome = match unpack_user_chunk_detailed(&mut session, &lifted_factories, false)
+        {
+            Ok(ok) => Ok(ok),
+            Err((unpack_err, mut fallback_hints)) => {
+                // If bootstrap failed because the script unconditionally calls an executor global
+                // (e.g. `getgenv()`), retry once on a pristine Stage-2 session with executor globals enabled.
+                let err_str = format!("{}", unpack_err);
+                let retry_with_exec = (err_str.contains("attempt to call a nil value")
+                    || err_str.contains("assertion failed")
+                    || err_str.contains("G[identifyexecutor]"))
+                    && (err_str.contains("G[getgenv]")
+                        || err_str.contains("G[getrenv]")
+                        || err_str.contains("G[identifyexecutor]")
+                        || err_str.contains("G[clonefunction]")
+                        || err_str.contains("G[newcclosure]")
+                        || err_str.contains("G[getrawmetatable]")
+                        || err_str.contains("G[islclosure]")
+                        || err_str.contains("G[iscclosure]")
+                        || err_str.contains("G[request]"));
+                let mut final_err = err_str;
+                let mut retry_res = None;
+                if retry_with_exec {
+                    let fresh_res = if let Some(ref p) = pristine_session {
+                        Ok(p.deep_clone())
+                    } else {
+                        deserialize_stage2(&stage2_chunk, ext_bc.as_deref())
+                    };
+                    if let Ok(mut fresh) = fresh_res {
+                        match unpack_user_chunk_detailed(&mut fresh, &lifted_factories, true) {
+                            Ok(ok) => {
+                                session = fresh;
+                                retry_res = Some(ok);
+                            }
+                            Err((e2, hints2)) => {
+                                final_err = format!("{}", e2);
+                                fallback_hints.merge(hints2);
+                            }
+                        }
+                    }
+                }
+                match retry_res {
+                    Some(ok) => Ok(ok),
+                    None => Err((final_err, fallback_hints)),
+                }
+            }
+        };
+        match unpack_outcome {
             Ok((mut vm, report)) => {
                 progress::emit(63, "Stage 2.5: Chunk #2 unpacked");
                 let pristine_chunk = snapshot_pristine_chunk(
@@ -705,12 +803,34 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
                     &lifted_factories,
                     report.user_root_proto_id,
                 );
-                let (mut module, mut npids, mut st) = build_module_cfg_with_vm(
-                    &mut session,
-                    &lifted_factories,
-                    Some((&mut vm, &report)),
-                    cli.keep_bootstrap,
-                );
+                let vm_hints = if vm
+                    .observed_jump_regs
+                    .keys()
+                    .any(|&(p, _, _)| p == report.user_root_proto_id)
+                {
+                    Some(FallbackHints {
+                        jump_regs: vm.observed_jump_regs.clone(),
+                        dyn_keys: vm.observed_dyn_keys.clone(),
+                    })
+                } else {
+                    None
+                };
+                let (mut module, mut npids, mut st) = if vm_hints.is_some() {
+                    build_module_cfg_with_vm_and_hints(
+                        &mut session,
+                        &lifted_factories,
+                        Some((&mut vm, &report)),
+                        cli.keep_bootstrap,
+                        vm_hints.as_ref(),
+                    )
+                } else {
+                    build_module_cfg_with_vm(
+                        &mut session,
+                        &lifted_factories,
+                        Some((&mut vm, &report)),
+                        cli.keep_bootstrap,
+                    )
+                };
                 if try_probe_extra_module(
                     &mut session,
                     &lifted_factories,
@@ -734,7 +854,7 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
                         &mut st,
                         pristine,
                     ) {
-                        progress::emit(82, "Stage 4: Brute-seeded prototype descriptors lifted");
+                        progress::emit_stage(82, "Stage 4: Brute-seeded prototype descriptors lifted");
                     }
                 }
                 if env::var("LURAPH_DBG_MISSING").is_ok() {
@@ -756,69 +876,24 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
                 }
                 (module, npids, st)
             }
-            Err((unpack_err, mut fallback_hints)) => {
-                // If bootstrap failed because the script unconditionally calls an executor global
-                // (e.g. `getgenv()`), retry once on a pristine Stage-2 session with executor globals enabled.
-                let err_str = format!("{}", unpack_err);
-                let retry_with_exec = (err_str.contains("attempt to call a nil value")
-                    || err_str.contains("assertion failed")
-                    || err_str.contains("G[identifyexecutor]"))
-                    && (err_str.contains("G[getgenv]")
-                        || err_str.contains("G[getrenv]")
-                        || err_str.contains("G[identifyexecutor]")
-                        || err_str.contains("G[clonefunction]")
-                        || err_str.contains("G[newcclosure]")
-                        || err_str.contains("G[getrawmetatable]")
-                        || err_str.contains("G[islclosure]")
-                        || err_str.contains("G[iscclosure]")
-                        || err_str.contains("G[request]"));
-                let mut final_err = err_str.clone();
-                let mut retry_ok = None;
-                if retry_with_exec {
-                    let fresh_res = if let Some(ref p) = pristine_session {
-                        Ok(p.deep_clone())
-                    } else {
-                        deserialize_stage2(&stage2_chunk, ext_bc.as_deref())
-                    };
-                    if let Ok(mut fresh) = fresh_res {
-                        match unpack_user_chunk_detailed(&mut fresh, &lifted_factories, true) {
-                            Ok((mut vm, report)) => {
-                                session = fresh;
-                                retry_ok = Some(build_module_cfg_with_vm(
-                                    &mut session,
-                                    &lifted_factories,
-                                    Some((&mut vm, &report)),
-                                    cli.keep_bootstrap,
-                                ));
-                            }
-                            Err((e2, hints2)) => {
-                                final_err = format!("{}", e2);
-                                fallback_hints.merge(hints2);
-                            }
-                        }
-                    }
+            Err((final_err, fallback_hints)) => {
+                // Restore pristine Stage-2 session before falling back to Chunk #1,
+                // passing Stage-2.5's runtime-resolved JumpReg targets so CFG continues past Path2D!
+                if let Some(p) = pristine_session {
+                    session = p;
+                } else if let Ok(fresh) = deserialize_stage2(&stage2_chunk, ext_bc.as_deref()) {
+                    session = fresh;
                 }
-                if let Some(res_tuple) = retry_ok {
-                    res_tuple
+                let hints_ref = if fallback_hints.is_empty() {
+                    None
                 } else {
-                    // Restore pristine Stage-2 session before falling back to Chunk #1,
-                    // passing Stage-2.5's runtime-resolved JumpReg targets so CFG continues past Path2D!
-                    if let Some(p) = pristine_session {
-                        session = p;
-                    } else if let Ok(fresh) = deserialize_stage2(&stage2_chunk, ext_bc.as_deref()) {
-                        session = fresh;
-                    }
-                    let hints_ref = if fallback_hints.is_empty() {
-                        None
-                    } else {
-                        Some(&fallback_hints)
-                    };
-                    progress::emit(63, "Stage 4: Fallback to Chunk #1 CFG");
-                    let (m, np, mut st) =
-                        build_module_cfg_with_hints(&mut session, &lifted_factories, hints_ref);
-                    st.unpack_note = Some(final_err);
-                    (m, np, st)
-                }
+                    Some(&fallback_hints)
+                };
+                progress::emit(63, "Stage 4: Fallback to Chunk #1 CFG");
+                let (m, np, mut st) =
+                    build_module_cfg_with_hints(&mut session, &lifted_factories, hints_ref);
+                st.unpack_note = Some(final_err);
+                (m, np, st)
             }
         }
     };
