@@ -209,14 +209,14 @@ impl RobloxEnv {
 
         let game_id = ev.next_id();
         let game_tbl = Rc::new(RefCell::new(LuaTable::new(game_id)));
-        let _ = game_tbl.borrow_mut().raw_set(Val::Str(b"Name".to_vec()), Val::Str(b"Ugc".to_vec()));
-        let _ = game_tbl.borrow_mut().raw_set(Val::Str(b"ClassName".to_vec()), Val::Str(b"DataModel".to_vec()));
+        let _ = game_tbl.borrow_mut().raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(b"Ugc".to_vec()));
+        let _ = game_tbl.borrow_mut().raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(b"DataModel".to_vec()));
         let game_val = Val::Userdata(game_id, "Instance", game_tbl);
 
         let ws_id = ev.next_id();
         let ws_tbl = Rc::new(RefCell::new(LuaTable::new(ws_id)));
-        let _ = ws_tbl.borrow_mut().raw_set(Val::Str(b"Name".to_vec()), Val::Str(b"Workspace".to_vec()));
-        let _ = ws_tbl.borrow_mut().raw_set(Val::Str(b"ClassName".to_vec()), Val::Str(b"Workspace".to_vec()));
+        let _ = ws_tbl.borrow_mut().raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(b"Workspace".to_vec()));
+        let _ = ws_tbl.borrow_mut().raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(b"Workspace".to_vec()));
         let workspace_val = Val::Userdata(ws_id, "Instance", ws_tbl);
 
         let enum_root_id = ev.next_id();
@@ -314,7 +314,7 @@ impl RobloxEnv {
         let _ = self
             .env_table
             .borrow_mut()
-            .raw_set(Val::Str(name.as_bytes().to_vec()), val);
+            .raw_set(Val::str_from(name.as_bytes().to_vec()), val);
     }
 
     fn populate_globals(&mut self, ev: &mut Evaluator) {
@@ -330,7 +330,7 @@ impl RobloxEnv {
                 self.set_global(name, Val::Builtin(bid));
             }
         }
-        self.set_global("_VERSION", Val::Str(b"Luau".to_vec()));
+        self.set_global("_VERSION", Val::str_from(b"Luau".to_vec()));
         self.set_global("_G", Val::Table(self.env_table.clone()));
         self.set_global("shared", ev.new_table_val());
         let f_print = self.alloc_host_fn(ev, "print", HostFnKind::Print);
@@ -402,7 +402,7 @@ impl RobloxEnv {
             for &m in methods {
                 let full = format!("{}.{}", lib_name, m);
                 if let Some(bid) = BuiltinId::from_name(&full) {
-                    let _ = tbl.raw_set(Val::Str(m.as_bytes().to_vec()), Val::Builtin(bid));
+                    let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), Val::Builtin(bid));
                 }
             }
             if lib_name == "math" {
@@ -413,14 +413,14 @@ impl RobloxEnv {
                 ];
                 for &m in extra_math {
                     let f = self.alloc_host_fn(ev, m, HostFnKind::MathExtra(m));
-                    let _ = tbl.raw_set(Val::Str(m.as_bytes().to_vec()), f);
+                    let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), f);
                 }
-                let _ = tbl.raw_set(Val::Str(b"huge".to_vec()), Val::Num(f64::INFINITY));
-                let _ = tbl.raw_set(Val::Str(b"pi".to_vec()), Val::Num(std::f64::consts::PI));
+                let _ = tbl.raw_set(Val::str_from(b"huge".to_vec()), Val::Num(f64::INFINITY));
+                let _ = tbl.raw_set(Val::str_from(b"pi".to_vec()), Val::Num(std::f64::consts::PI));
             } else if lib_name == "table" {
                 for &m in &["foreach", "foreachi", "freeze", "isfrozen"] {
                     let f = self.alloc_host_fn(ev, m, HostFnKind::StdStub(m));
-                    let _ = tbl.raw_set(Val::Str(m.as_bytes().to_vec()), f);
+                    let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), f);
                 }
             } else if lib_name == "vector" {
                 for &m in &[
@@ -428,14 +428,14 @@ impl RobloxEnv {
                     "magnitude", "max", "min", "normalize", "sign",
                 ] {
                     let f = self.alloc_host_fn(ev, m, HostFnKind::StdStub(m));
-                    let _ = tbl.raw_set(Val::Str(m.as_bytes().to_vec()), f);
+                    let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), f);
                 }
                 let _ = tbl.raw_set(
-                    Val::Str(b"zero".to_vec()),
+                    Val::str_from(b"zero".to_vec()),
                     Val::Roblox(RobloxConst::Vector(0.0, 0.0, 0.0)),
                 );
                 let _ = tbl.raw_set(
-                    Val::Str(b"one".to_vec()),
+                    Val::str_from(b"one".to_vec()),
                     Val::Roblox(RobloxConst::Vector(1.0, 1.0, 1.0)),
                 );
             }
@@ -448,7 +448,7 @@ impl RobloxEnv {
             let mut tbl = LuaTable::new(id);
             for &m in &["clock", "date", "difftime", "time"] {
                 let f = self.alloc_host_fn(ev, m, HostFnKind::StdStub(m));
-                let _ = tbl.raw_set(Val::Str(m.as_bytes().to_vec()), f);
+                let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), f);
             }
             self.set_global("os", Val::Table(Rc::new(RefCell::new(tbl))));
         }
@@ -457,16 +457,16 @@ impl RobloxEnv {
         {
             let id = ev.next_id();
             let mut tbl = LuaTable::new(id);
-            let _ = tbl.raw_set(Val::Str(b"new".to_vec()), Val::Builtin(BuiltinId::Vector3New));
+            let _ = tbl.raw_set(Val::str_from(b"new".to_vec()), Val::Builtin(BuiltinId::Vector3New));
             let f_axis = self.alloc_host_fn(ev, "FromAxis", HostFnKind::Vector3FromAxis);
             let f_norm = self.alloc_host_fn(ev, "FromNormalId", HostFnKind::Vector3FromNormalId);
-            let _ = tbl.raw_set(Val::Str(b"FromAxis".to_vec()), f_axis);
-            let _ = tbl.raw_set(Val::Str(b"FromNormalId".to_vec()), f_norm);
-            let _ = tbl.raw_set(Val::Str(b"zero".to_vec()), Val::Roblox(RobloxConst::Vector3(0.0, 0.0, 0.0)));
-            let _ = tbl.raw_set(Val::Str(b"one".to_vec()), Val::Roblox(RobloxConst::Vector3(1.0, 1.0, 1.0)));
-            let _ = tbl.raw_set(Val::Str(b"xAxis".to_vec()), Val::Roblox(RobloxConst::Vector3(1.0, 0.0, 0.0)));
-            let _ = tbl.raw_set(Val::Str(b"yAxis".to_vec()), Val::Roblox(RobloxConst::Vector3(0.0, 1.0, 0.0)));
-            let _ = tbl.raw_set(Val::Str(b"zAxis".to_vec()), Val::Roblox(RobloxConst::Vector3(0.0, 0.0, 1.0)));
+            let _ = tbl.raw_set(Val::str_from(b"FromAxis".to_vec()), f_axis);
+            let _ = tbl.raw_set(Val::str_from(b"FromNormalId".to_vec()), f_norm);
+            let _ = tbl.raw_set(Val::str_from(b"zero".to_vec()), Val::Roblox(RobloxConst::Vector3(0.0, 0.0, 0.0)));
+            let _ = tbl.raw_set(Val::str_from(b"one".to_vec()), Val::Roblox(RobloxConst::Vector3(1.0, 1.0, 1.0)));
+            let _ = tbl.raw_set(Val::str_from(b"xAxis".to_vec()), Val::Roblox(RobloxConst::Vector3(1.0, 0.0, 0.0)));
+            let _ = tbl.raw_set(Val::str_from(b"yAxis".to_vec()), Val::Roblox(RobloxConst::Vector3(0.0, 1.0, 0.0)));
+            let _ = tbl.raw_set(Val::str_from(b"zAxis".to_vec()), Val::Roblox(RobloxConst::Vector3(0.0, 0.0, 1.0)));
             self.set_global("Vector3", Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
@@ -489,10 +489,10 @@ impl RobloxEnv {
             ];
             for &name in &ctors {
                 let f = self.alloc_host_fn(ev, name, HostFnKind::CFrameCtor(name));
-                let _ = tbl.raw_set(Val::Str(name.as_bytes().to_vec()), f);
+                let _ = tbl.raw_set(Val::str_from(name.as_bytes().to_vec()), f);
             }
             let ident = self.new_cframe(ev, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-            let _ = tbl.raw_set(Val::Str(b"identity".to_vec()), ident);
+            let _ = tbl.raw_set(Val::str_from(b"identity".to_vec()), ident);
             self.set_global("CFrame", Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
@@ -501,7 +501,7 @@ impl RobloxEnv {
             let id = ev.next_id();
             let mut tbl = LuaTable::new(id);
             let f = self.alloc_host_fn(ev, "new", HostFnKind::RandomNew);
-            let _ = tbl.raw_set(Val::Str(b"new".to_vec()), f);
+            let _ = tbl.raw_set(Val::str_from(b"new".to_vec()), f);
             self.set_global("Random", Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
@@ -510,14 +510,14 @@ impl RobloxEnv {
             let id = ev.next_id();
             let mut tbl = LuaTable::new(id);
             let f = self.alloc_host_fn(ev, "new", HostFnKind::InstanceNew);
-            let _ = tbl.raw_set(Val::Str(b"new".to_vec()), f);
+            let _ = tbl.raw_set(Val::str_from(b"new".to_vec()), f);
             self.set_global("Instance", Val::Table(Rc::new(RefCell::new(tbl))));
         }
         {
             let id = ev.next_id();
             let mut tbl = LuaTable::new(id);
             let f = self.alloc_host_fn(ev, "new", HostFnKind::Path2DControlPointNew);
-            let _ = tbl.raw_set(Val::Str(b"new".to_vec()), f);
+            let _ = tbl.raw_set(Val::str_from(b"new".to_vec()), f);
             self.set_global("Path2DControlPoint", Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
@@ -527,8 +527,8 @@ impl RobloxEnv {
             let mut tbl = LuaTable::new(id);
             let f_info = self.alloc_host_fn(ev, "info", HostFnKind::DebugInfo);
             let f_tb = self.alloc_host_fn(ev, "traceback", HostFnKind::DebugTraceback);
-            let _ = tbl.raw_set(Val::Str(b"info".to_vec()), f_info);
-            let _ = tbl.raw_set(Val::Str(b"traceback".to_vec()), f_tb);
+            let _ = tbl.raw_set(Val::str_from(b"info".to_vec()), f_info);
+            let _ = tbl.raw_set(Val::str_from(b"traceback".to_vec()), f_tb);
             for &m in &[
                 "profilebegin",
                 "profileend",
@@ -541,7 +541,7 @@ impl RobloxEnv {
                 "loadmodule",
             ] {
                 let f = self.alloc_host_fn(ev, m, HostFnKind::StdStub(m));
-                let _ = tbl.raw_set(Val::Str(m.as_bytes().to_vec()), f);
+                let _ = tbl.raw_set(Val::str_from(m.as_bytes().to_vec()), f);
             }
             self.set_global("debug", Val::Table(Rc::new(RefCell::new(tbl))));
         }
@@ -562,11 +562,11 @@ impl RobloxEnv {
             ];
             for &(name, kind) in entries {
                 let f = self.alloc_host_fn(ev, name, kind);
-                let _ = tbl.raw_set(Val::Str(name.as_bytes().to_vec()), f);
+                let _ = tbl.raw_set(Val::str_from(name.as_bytes().to_vec()), f);
             }
             let _ = tbl.raw_set(
-                Val::Str(b"charpattern".to_vec()),
-                Val::Str(b"[\x00-\x7F\xC2-\xF4][\x80-\xBF]*".to_vec()),
+                Val::str_from(b"charpattern".to_vec()),
+                Val::str_from(b"[\x00-\x7F\xC2-\xF4][\x80-\xBF]*".to_vec()),
             );
             self.set_global("utf8", Val::Table(Rc::new(RefCell::new(tbl))));
         }
@@ -586,7 +586,7 @@ impl RobloxEnv {
             ];
             for &(name, kind) in entries {
                 let f = self.alloc_host_fn(ev, name, kind);
-                let _ = tbl.raw_set(Val::Str(name.as_bytes().to_vec()), f);
+                let _ = tbl.raw_set(Val::str_from(name.as_bytes().to_vec()), f);
             }
             self.set_global("task", Val::Table(Rc::new(RefCell::new(tbl))));
         }
@@ -610,15 +610,15 @@ impl RobloxEnv {
         let mut mt = LuaTable::new(mt_id);
         let f_idx = self.alloc_host_fn(ev, "__probe_index", HostFnKind::ProbeProxy);
         let f_call = self.alloc_host_fn(ev, "__probe_call", HostFnKind::ProbeProxy);
-        let _ = mt.raw_set(Val::Str(b"__index".to_vec()), f_idx);
-        let _ = mt.raw_set(Val::Str(b"__call".to_vec()), f_call);
+        let _ = mt.raw_set(Val::str_from(b"__index".to_vec()), f_idx);
+        let _ = mt.raw_set(Val::str_from(b"__call".to_vec()), f_call);
         proxy.borrow_mut().metatable = Some(Rc::new(RefCell::new(mt)));
         let proxy_val = Val::Table(proxy);
         self.probe_proxy_val = Some(proxy_val);
         let emt_id = ev.next_id();
         let mut emt = LuaTable::new(emt_id);
         let f_env = self.alloc_host_fn(ev, "__probe_global", HostFnKind::ProbeProxy);
-        let _ = emt.raw_set(Val::Str(b"__index".to_vec()), f_env);
+        let _ = emt.raw_set(Val::str_from(b"__index".to_vec()), f_env);
         self.env_table.borrow_mut().metatable = Some(Rc::new(RefCell::new(emt)));
     }
 
@@ -667,7 +667,7 @@ impl RobloxEnv {
         if let Val::Table(dbg_tbl) = self.env_table.borrow().raw_get_str(b"debug") {
             let _ = dbg_tbl
                 .borrow_mut()
-                .raw_set(Val::Str(b"getinfo".to_vec()), f_gi);
+                .raw_set(Val::str_from(b"getinfo".to_vec()), f_gi);
         }
     }
 
@@ -719,10 +719,10 @@ impl RobloxEnv {
         let tbl = Rc::new(RefCell::new(LuaTable::new(id)));
         let _ = tbl
             .borrow_mut()
-            .raw_set(Val::Str(b"Name".to_vec()), Val::Str(display_name.as_bytes().to_vec()));
+            .raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(display_name.as_bytes().to_vec()));
         let _ = tbl
             .borrow_mut()
-            .raw_set(Val::Str(b"ClassName".to_vec()), Val::Str(svc_name.as_bytes().to_vec()));
+            .raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(svc_name.as_bytes().to_vec()));
         let val = Val::Userdata(id, "Instance", tbl);
         self.instances.insert(
             id,
@@ -898,7 +898,7 @@ impl RobloxEnv {
             "EnumItem" => {
                 if let Some((ename, iname, iv)) = self.enum_items.get(&id).cloned() {
                     match kstr.as_ref() {
-                        "Name" => Ok(Val::Str(iname.into_bytes())),
+                        "Name" => Ok(Val::str_from(iname.into_bytes())),
                         "Value" => Ok(Val::Num(iv as f64)),
                         "EnumType" => Ok(self.get_or_create_enum_type(ev, &ename)),
                         "IsA" => Ok(self.cached_method(ev, "EnumItem", "IsA", HostFnKind::EnumItemIsA)),
@@ -1145,7 +1145,7 @@ impl RobloxEnv {
                             .get(&id)
                             .map(|i| i.name.clone())
                             .unwrap_or_default();
-                        Ok(Val::Str(n.into_bytes()))
+                        Ok(Val::str_from(n.into_bytes()))
                     }
                     "ClassName" => {
                         let n = self
@@ -1153,7 +1153,7 @@ impl RobloxEnv {
                             .get(&id)
                             .map(|i| i.class_name.clone())
                             .unwrap_or_default();
-                        Ok(Val::Str(n.into_bytes()))
+                        Ok(Val::str_from(n.into_bytes()))
                     }
                     "Size" => {
                         let s = self
@@ -1197,7 +1197,7 @@ impl RobloxEnv {
                                 let sig_name = format!("Signal {}", self.signals[&sid].1);
                                 let _ = stbl
                                     .borrow_mut()
-                                    .raw_set(Val::Str(b"Name".to_vec()), Val::Str(sig_name.into_bytes()));
+                                    .raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(sig_name.into_bytes()));
                                 Ok(Val::Userdata(sid, "RBXScriptSignal", stbl))
                             } else if let Some(cid) = child_match {
                                 Ok(self.inst_val(cid))
@@ -1213,7 +1213,7 @@ impl RobloxEnv {
                                 match pty {
                                     "bool" => Ok(Val::Bool(kstr.as_ref() == "Archivable")),
                                     "int" | "float" | "double" | "int64" => Ok(Val::Num(0.0)),
-                                    "string" => Ok(Val::Str(Vec::new())),
+                                    "string" => Ok(Val::str_from(Vec::new())),
                                     _ => Ok(self.probe_proxy_val.clone().unwrap_or(Val::Nil)),
                                 }
                             } else if let Some(p) = self.probe_proxy_val.clone() {
@@ -1692,14 +1692,14 @@ impl RobloxEnv {
                 let out = nfc_normalize(&s).ok_or_else(|| {
                     EvalError::Runtime("[string \"luraph\"]:1: invalid UTF-8 string".into())
                 })?;
-                Ok(vec![Val::Str(out)])
+                Ok(vec![Val::str_from(out)])
             }
             HostFnKind::Utf8NfdNormalize => {
                 let s = arg_str(&args, 0, "utf8.nfdnormalize")?;
                 let out = nfd_normalize(&s).ok_or_else(|| {
                     EvalError::Runtime("[string \"luraph\"]:1: invalid UTF-8 string".into())
                 })?;
-                Ok(vec![Val::Str(out)])
+                Ok(vec![Val::str_from(out)])
             }
             HostFnKind::Utf8Char => {
                 let mut out = Vec::new();
@@ -1711,7 +1711,7 @@ impl RobloxEnv {
                     let mut buf = [0u8; 4];
                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
-                Ok(vec![Val::Str(out)])
+                Ok(vec![Val::str_from(out)])
             }
             HostFnKind::Utf8Codepoint => {
                 let s = arg_str(&args, 0, "utf8.codepoint")?;
@@ -1786,7 +1786,7 @@ impl RobloxEnv {
             HostFnKind::Utf8Codes => {
                 let s = arg_str(&args, 0, "utf8.codes")?;
                 let iter = self.cached_method(ev, "utf8", "codes_iter", HostFnKind::Utf8CodesIter);
-                Ok(vec![iter, Val::Str(s), Val::Num(0.0)])
+                Ok(vec![iter, Val::str_from(s), Val::Num(0.0)])
             }
             HostFnKind::Utf8CodesIter => {
                 let s = arg_str(&args, 0, "utf8.codes")?;
@@ -1907,17 +1907,17 @@ impl RobloxEnv {
                     let f_nidx = self.alloc_host_fn(ev, "__newindex", HostFnKind::NoopMethod);
                     let f_nc = self.alloc_host_fn(ev, "__namecall", HostFnKind::NoopMethod);
                     let f_ts = self.alloc_host_fn(ev, "__tostring", HostFnKind::NoopMethod);
-                    let _ = mt.raw_set(Val::Str(b"__index".to_vec()), f_idx);
-                    let _ = mt.raw_set(Val::Str(b"__newindex".to_vec()), f_nidx);
-                    let _ = mt.raw_set(Val::Str(b"__namecall".to_vec()), f_nc);
-                    let _ = mt.raw_set(Val::Str(b"__tostring".to_vec()), f_ts);
+                    let _ = mt.raw_set(Val::str_from(b"__index".to_vec()), f_idx);
+                    let _ = mt.raw_set(Val::str_from(b"__newindex".to_vec()), f_nidx);
+                    let _ = mt.raw_set(Val::str_from(b"__namecall".to_vec()), f_nc);
+                    let _ = mt.raw_set(Val::str_from(b"__tostring".to_vec()), f_ts);
                     let _ = mt.raw_set(
-                        Val::Str(b"__metatable".to_vec()),
-                        Val::Str(b"The metatable is locked".to_vec()),
+                        Val::str_from(b"__metatable".to_vec()),
+                        Val::str_from(b"The metatable is locked".to_vec()),
                     );
                     let _ = mt.raw_set(
-                        Val::Str(b"__type".to_vec()),
-                        Val::Str(ty.as_bytes().to_vec()),
+                        Val::str_from(b"__type".to_vec()),
+                        Val::str_from(ty.as_bytes().to_vec()),
                     );
                     let mt_rc = Rc::new(RefCell::new(mt));
                     t.borrow_mut().metatable = Some(mt_rc.clone());
@@ -1940,8 +1940,8 @@ impl RobloxEnv {
             HostFnKind::Setreadonly => Ok(vec![]),
             HostFnKind::Isreadonly => Ok(vec![Val::Bool(false)]),
             HostFnKind::IdentifyExecutor => Ok(vec![
-                Val::Str(b"Wave".to_vec()),
-                Val::Str(b"1.0".to_vec()),
+                Val::str_from(b"Wave".to_vec()),
+                Val::str_from(b"1.0".to_vec()),
             ]),
             HostFnKind::Islclosure => {
                 let target = match args.first() {
@@ -2000,10 +2000,10 @@ impl RobloxEnv {
                 let tbl = Rc::new(RefCell::new(LuaTable::new(id)));
                 let _ = tbl
                     .borrow_mut()
-                    .raw_set(Val::Str(b"Name".to_vec()), Val::Str(cls.as_bytes().to_vec()));
+                    .raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(cls.as_bytes().to_vec()));
                 let _ = tbl
                     .borrow_mut()
-                    .raw_set(Val::Str(b"ClassName".to_vec()), Val::Str(cls.as_bytes().to_vec()));
+                    .raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(cls.as_bytes().to_vec()));
                 self.instances.insert(
                     id,
                     MockInstance {
@@ -2140,7 +2140,7 @@ impl RobloxEnv {
                     }
                 }
                 parts.reverse();
-                Ok(vec![Val::Str(parts.join(".").into_bytes())])
+                Ok(vec![Val::str_from(parts.join(".").into_bytes())])
             }
             HostFnKind::InstanceIsDescendantOf => {
                 let Some(Val::Userdata(mut cur, "Instance", _)) = args.first().cloned() else {
@@ -2279,10 +2279,10 @@ impl RobloxEnv {
                     let ntbl = Rc::new(RefCell::new(LuaTable::new(nid)));
                     let _ = ntbl
                         .borrow_mut()
-                        .raw_set(Val::Str(b"Name".to_vec()), Val::Str(inst.name.as_bytes().to_vec()));
+                        .raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(inst.name.as_bytes().to_vec()));
                     let _ = ntbl
                         .borrow_mut()
-                        .raw_set(Val::Str(b"ClassName".to_vec()), Val::Str(inst.class_name.as_bytes().to_vec()));
+                        .raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(inst.class_name.as_bytes().to_vec()));
                     inst.parent = None;
                     inst.children.clear();
                     self.instances.insert(nid, inst);
@@ -2444,8 +2444,8 @@ impl RobloxEnv {
                 self.signals.insert(sid, (*id, format!("Changed:{}", prop)));
                 let stbl = Rc::new(RefCell::new(LuaTable::new(sid)));
                 let _ = stbl.borrow_mut().raw_set(
-                    Val::Str(b"Name".to_vec()),
-                    Val::Str(format!("Signal {}", prop).into_bytes()),
+                    Val::str_from(b"Name".to_vec()),
+                    Val::str_from(format!("Signal {}", prop).into_bytes()),
                 );
                 Ok(vec![Val::Userdata(sid, "RBXScriptSignal", stbl)])
             }
@@ -2455,7 +2455,7 @@ impl RobloxEnv {
                         "[string \"luraph\"]:1: Expected ':' not '.' calling member function GetDebugId".into(),
                     ));
                 };
-                Ok(vec![Val::Str(format!("inst_{}", id).into_bytes())])
+                Ok(vec![Val::str_from(format!("inst_{}", id).into_bytes())])
             }
             HostFnKind::CollectionGetTagged => {
                 if !matches!(args.first(), Some(Val::Userdata(_, "Instance", _))) {
@@ -2564,7 +2564,7 @@ impl RobloxEnv {
                 let mut out = LuaTable::new(out_id);
                 if let Some(inst) = self.instances.get(&target_id) {
                     for (i, t) in inst.tags.iter().enumerate() {
-                        let _ = out.raw_set(Val::Num((i + 1) as f64), Val::Str(t.as_bytes().to_vec()));
+                        let _ = out.raw_set(Val::Num((i + 1) as f64), Val::str_from(t.as_bytes().to_vec()));
                     }
                 }
                 Ok(vec![Val::Table(Rc::new(RefCell::new(out)))])
@@ -2614,7 +2614,7 @@ impl RobloxEnv {
                 let mut out = LuaTable::new(out_id);
                 if let Some(inst) = self.instances.get(id) {
                     for (k, v) in &inst.attributes {
-                        let _ = out.raw_set(Val::Str(k.as_bytes().to_vec()), v.clone());
+                        let _ = out.raw_set(Val::str_from(k.as_bytes().to_vec()), v.clone());
                     }
                 }
                 Ok(vec![Val::Table(Rc::new(RefCell::new(out)))])
@@ -2641,7 +2641,7 @@ impl RobloxEnv {
                 let ctbl = Rc::new(RefCell::new(LuaTable::new(cid)));
                 let _ = ctbl
                     .borrow_mut()
-                    .raw_set(Val::Str(b"Name".to_vec()), Val::Str(b"Connection".to_vec()));
+                    .raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(b"Connection".to_vec()));
                 Ok(vec![Val::Userdata(cid, "RBXScriptConnection", ctbl)])
             }
             HostFnKind::SignalWait => {
@@ -3327,9 +3327,9 @@ impl RobloxEnv {
                         entry.2 = next_pos;
                     }
                     if caps.is_empty() {
-                        Ok(vec![Val::Str(s[a..b].to_vec())])
+                        Ok(vec![Val::str_from(s[a..b].to_vec())])
                     } else {
-                        Ok(caps.into_iter().map(Val::Str).collect())
+                        Ok(caps.into_iter().map(Val::str_from).collect())
                     }
                 } else {
                     if let Some(entry) = self.gmatch_iters.get_mut(&gid) {

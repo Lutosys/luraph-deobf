@@ -172,7 +172,7 @@ pub fn apply_dynamic_unpack(
 /// Guarded by `decrypted_consts: HashSet<(chunk_table_id, const_id)>` so no constant slice
 /// is ever double-XORed even across multiple prototypes sharing the same chunk.
 #[allow(clippy::too_many_arguments)]
-pub fn apply_lazy_buf_xor(
+pub fn apply_lazy_buf_xor<S: std::hash::BuildHasher>(
     cols: &mut [Vec<i64>; 4],
     pc: usize,
     chunk_tbl: Option<&Rc<RefCell<LuaTable>>>,
@@ -185,7 +185,7 @@ pub fn apply_lazy_buf_xor(
     varint: VarintScheme,
     patches: &[(u8, i64)],
     keys: [Option<u32>; 3],
-    decrypted_consts: &mut HashSet<(u64, i64)>,
+    decrypted_consts: &mut HashSet<(u64, i64), S>,
 ) -> Result<(), String> {
     let raw_seed = resolve_seed(key_source, cols, pc, keys)?;
     let (const_id, seed_key) = if packed_shift8 {
@@ -226,8 +226,7 @@ pub fn apply_lazy_buf_xor(
         } else {
             off_tbl
                 .borrow_mut()
-                .raw_set(Val::Num(const_id as f64), Val::Num(dec_off as f64))
-                .map_err(|e| format!("failed to update off_tbl[{}]: {}", const_id, e))?;
+                .raw_set_int(const_id, Val::Num(dec_off as f64));
 
             {
                 let mut buf = buf_rc.borrow_mut();
@@ -257,7 +256,8 @@ pub fn apply_lazy_buf_xor(
                 for b in &mut buf[end_u32..data_end] {
                     *b ^= y8;
                 }
-                if std::env::var("LURAPH_DBG_LAZY").is_ok() {
+                static DBG_LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *DBG_LAZY.get_or_init(|| std::env::var("LURAPH_DBG_LAZY").is_ok()) {
                     let probe: Vec<u32> = buf[data_start..data_end.min(data_start + 24)]
                         .chunks(4)
                         .map(|c| {

@@ -1,9 +1,10 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::rc::Rc;
 
+use crate::fast_hash::FxHashMap;
 use crate::luau::ast::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -589,12 +590,155 @@ impl fmt::Debug for Closure {
     }
 }
 
+/// Reference-counted immutable Lua byte string (`Rc<Vec<u8>>`).
+/// Cloning is O(1) (refcount increment, zero bytes copied), avoiding multi-GB copies
+/// when Stage-2 deserializers pass multi-megabyte bytecode strings into string builtins.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LuaStr(Rc<Vec<u8>>);
+
+impl LuaStr {
+    #[inline]
+    pub fn new(v: Vec<u8>) -> Self {
+        Self(Rc::new(v))
+    }
+
+    #[inline]
+    pub fn from_slice(s: &[u8]) -> Self {
+        Self(Rc::new(s.to_vec()))
+    }
+
+    #[inline]
+    pub fn empty() -> Self {
+        Self(Rc::new(Vec::new()))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<u8> {
+        (*self.0).clone()
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        Rc::try_unwrap(self.0).unwrap_or_else(|r| (*r).clone())
+    }
+}
+
+impl Deref for LuaStr {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for LuaStr {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for LuaStr {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl Hash for LuaStr {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_slice().hash(state);
+    }
+}
+
+impl fmt::Debug for LuaStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", String::from_utf8_lossy(&self.0))
+    }
+}
+
+impl From<Vec<u8>> for LuaStr {
+    #[inline]
+    fn from(v: Vec<u8>) -> Self {
+        Self(Rc::new(v))
+    }
+}
+
+impl From<&[u8]> for LuaStr {
+    #[inline]
+    fn from(s: &[u8]) -> Self {
+        Self(Rc::new(s.to_vec()))
+    }
+}
+
+impl<const N: usize> From<&[u8; N]> for LuaStr {
+    #[inline]
+    fn from(s: &[u8; N]) -> Self {
+        Self(Rc::new(s.to_vec()))
+    }
+}
+
+impl From<&str> for LuaStr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self(Rc::new(s.as_bytes().to_vec()))
+    }
+}
+
+impl From<String> for LuaStr {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self(Rc::new(s.into_bytes()))
+    }
+}
+
+impl PartialEq<[u8]> for LuaStr {
+    #[inline]
+    fn eq(&self, other: &[u8]) -> bool {
+        self.0.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for LuaStr {
+    #[inline]
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.0.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<[u8; N]> for LuaStr {
+    #[inline]
+    fn eq(&self, other: &[u8; N]) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for LuaStr {
+    #[inline]
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<u8>> for LuaStr {
+    #[inline]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
 #[derive(Clone)]
 pub enum Val {
     Nil,
     Bool(bool),
     Num(f64),
-    Str(Vec<u8>),
+    Str(LuaStr),
     Buf(u64, Rc<RefCell<Vec<u8>>>),
     Table(Rc<RefCell<LuaTable>>),
     Closure(Rc<Closure>),
@@ -633,6 +777,11 @@ impl fmt::Debug for Val {
 }
 
 impl Val {
+    #[inline]
+    pub fn str_from(s: impl Into<LuaStr>) -> Self {
+        Val::Str(s.into())
+    }
+
     #[inline]
     pub fn is_truthy(&self) -> bool {
         !matches!(self, Val::Nil | Val::Bool(false))
@@ -712,7 +861,7 @@ impl Val {
                     format!("{}", n).into_bytes()
                 }
             }
-            Val::Str(s) => s.clone(),
+            Val::Str(s) => s.to_vec(),
             Val::Buf(id, _) => format!("buffer: 0x{:x}", id).into_bytes(),
             Val::Table(t) => format!("table: 0x{:x}", t.borrow().id).into_bytes(),
             Val::Closure(c) => format!("function: 0x{:x}", c.id).into_bytes(),
@@ -729,7 +878,7 @@ impl Val {
             }
             Val::Userdata(id, ty, tbl) => {
                 if let Val::Str(name) = tbl.borrow().raw_get_str(b"Name") {
-                    name
+                    name.to_vec()
                 } else {
                     format!("{}: 0x{:x}", ty, id).into_bytes()
                 }
@@ -779,7 +928,7 @@ impl Val {
             Val::Closure(c) => Some(TableKeyVal::Closure(c.id)),
             Val::Builtin(b) => Some(TableKeyVal::Builtin(*b)),
             Val::ForCoro(c) => Some(TableKeyVal::Coro(c.borrow().id)),
-            Val::Roblox(r) => Some(TableKeyVal::Str(r.luau_expr().into_bytes())),
+            Val::Roblox(r) => Some(TableKeyVal::Str(LuaStr::from(r.luau_expr().into_bytes()))),
             Val::HostFn(id, _) => Some(TableKeyVal::HostFn(*id)),
             Val::Thread(id, _) => Some(TableKeyVal::Thread(*id)),
             Val::Userdata(id, _, _) => Some(TableKeyVal::Userdata(*id)),
@@ -793,7 +942,7 @@ pub enum TableKeyVal {
     Bool(bool),
     Int(i64),
     Float(u64),
-    Str(Vec<u8>),
+    Str(LuaStr),
     Buf(u64),
     Table(u64),
     Closure(u64),
@@ -838,13 +987,24 @@ impl TableKeyVal {
     }
 }
 
+#[derive(Clone)]
+pub struct TableSnapshot {
+    pub array: Vec<Val>,
+    pub entries: Vec<(TableKeyVal, Val, Val)>,
+    pub int_index: FxHashMap<i64, usize>,
+    pub str_index: FxHashMap<LuaStr, usize>,
+    pub other_index: FxHashMap<TableKeyVal, usize>,
+}
+
 pub struct LuaTable {
     pub id: u64,
     /// Dense 1-based array slots: `array[i]` corresponds to Lua key `i + 1`.
     pub array: Vec<Val>,
     /// Insertion-ordered hash entries with tombstones (`Val::Nil`) so `next()` works across deletions.
     pub entries: Vec<(TableKeyVal, Val, Val)>, // (hash_key, original_val_key, value)
-    pub index: HashMap<TableKeyVal, usize>,
+    pub int_index: FxHashMap<i64, usize>,
+    pub str_index: FxHashMap<LuaStr, usize>,
+    pub other_index: FxHashMap<TableKeyVal, usize>,
     pub metatable: Option<Rc<RefCell<LuaTable>>>,
 }
 
@@ -854,7 +1014,9 @@ impl LuaTable {
             id,
             array: Vec::new(),
             entries: Vec::new(),
-            index: HashMap::new(),
+            int_index: FxHashMap::default(),
+            str_index: FxHashMap::default(),
+            other_index: FxHashMap::default(),
             metatable: None,
         }
     }
@@ -871,110 +1033,256 @@ impl LuaTable {
             id,
             array,
             entries: Vec::new(),
-            index: HashMap::new(),
+            int_index: FxHashMap::default(),
+            str_index: FxHashMap::default(),
+            other_index: FxHashMap::default(),
             metatable: None,
         }
     }
 
-    pub fn raw_get(&self, key: &Val) -> Val {
-        if let Some(idx) = key.as_i64() {
-            if idx >= 1 && (idx as usize) <= self.array.len() {
-                return self.array[(idx - 1) as usize].clone();
-            }
-        }
-        let Some(tk) = key.to_table_key() else {
-            return Val::Nil;
-        };
-        if let Some(&pos) = self.index.get(&tk) {
-            self.entries[pos].2.clone()
-        } else {
-            Val::Nil
+    pub fn with_nil_array(id: u64, len: usize) -> Self {
+        let safe_len = len.min(1_048_576);
+        Self {
+            id,
+            array: vec![Val::Nil; safe_len],
+            entries: Vec::new(),
+            int_index: FxHashMap::default(),
+            str_index: FxHashMap::default(),
+            other_index: FxHashMap::default(),
+            metatable: None,
         }
     }
 
+    pub fn snapshot(&self) -> TableSnapshot {
+        TableSnapshot {
+            array: self.array.clone(),
+            entries: self.entries.clone(),
+            int_index: self.int_index.clone(),
+            str_index: self.str_index.clone(),
+            other_index: self.other_index.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, snap: &TableSnapshot) {
+        self.array = snap.array.clone();
+        self.entries = snap.entries.clone();
+        self.int_index = snap.int_index.clone();
+        self.str_index = snap.str_index.clone();
+        self.other_index = snap.other_index.clone();
+    }
+
+    pub fn restore_owned(&mut self, snap: TableSnapshot) {
+        self.array = snap.array;
+        self.entries = snap.entries;
+        self.int_index = snap.int_index;
+        self.str_index = snap.str_index;
+        self.other_index = snap.other_index;
+    }
+
+    pub fn clone_with_id(&self, id: u64) -> Self {
+        Self {
+            id,
+            array: self.array.clone(),
+            entries: self.entries.clone(),
+            int_index: self.int_index.clone(),
+            str_index: self.str_index.clone(),
+            other_index: self.other_index.clone(),
+            metatable: self.metatable.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn raw_get(&self, key: &Val) -> Val {
+        match key {
+            Val::Num(n) => {
+                if n.is_finite() && n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                    return self.raw_get_int(*n as i64);
+                }
+                if n.is_nan() {
+                    return Val::Nil;
+                }
+                if let Some(&pos) = self.other_index.get(&TableKeyVal::Float(n.to_bits())) {
+                    self.entries[pos].2.clone()
+                } else {
+                    Val::Nil
+                }
+            }
+            Val::Str(s) => self.raw_get_str(s.as_slice()),
+            Val::Nil => Val::Nil,
+            _ => {
+                let Some(tk) = key.to_table_key() else {
+                    return Val::Nil;
+                };
+                if let Some(&pos) = self.other_index.get(&tk) {
+                    self.entries[pos].2.clone()
+                } else {
+                    Val::Nil
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn raw_get_int_ref(&self, idx: i64) -> Option<&Val> {
+        if idx >= 1 && (idx as usize) <= self.array.len() {
+            return Some(&self.array[(idx - 1) as usize]);
+        }
+        if !self.int_index.is_empty() {
+            if let Some(&pos) = self.int_index.get(&idx) {
+                return Some(&self.entries[pos].2);
+            }
+        }
+        None
+    }
+
+    #[inline]
     pub fn raw_get_int(&self, idx: i64) -> Val {
         if idx >= 1 && (idx as usize) <= self.array.len() {
             return self.array[(idx - 1) as usize].clone();
         }
-        if let Some(&pos) = self.index.get(&TableKeyVal::Int(idx)) {
-            self.entries[pos].2.clone()
-        } else {
-            Val::Nil
-        }
-    }
-
-    pub fn raw_get_str(&self, s: &[u8]) -> Val {
-        if let Some(&pos) = self.index.get(&TableKeyVal::Str(s.to_vec())) {
-            self.entries[pos].2.clone()
-        } else {
-            Val::Nil
-        }
-    }
-
-    pub fn raw_set(&mut self, key: Val, val: Val) -> Result<(), String> {
-        if matches!(key, Val::Nil) {
-            return Err("table index is nil".into());
-        }
-        if let Val::Num(n) = key {
-            if n.is_nan() {
-                return Err("table index is NaN".into());
+        if !self.int_index.is_empty() {
+            if let Some(&pos) = self.int_index.get(&idx) {
+                return self.entries[pos].2.clone();
             }
-            if n.fract() == 0.0 && n >= 1.0 && n <= (u32::MAX as f64) {
-                let idx = n as usize;
-                if idx <= self.array.len() {
-                    self.array[idx - 1] = val;
-                    return Ok(());
-                } else if !matches!(val, Val::Nil)
-                    && idx <= self.array.len().saturating_add(64)
-                    && idx <= 2_000_000
-                {
-                    let old_len = self.array.len();
-                    self.array.resize(idx, Val::Nil);
-                    // Migrate any hash-part keys now covered by the expanded array range
-                    for k in (old_len + 1)..idx {
-                        if let Some(&pos) = self.index.get(&TableKeyVal::Int(k as i64)) {
+        }
+        Val::Nil
+    }
+
+    #[inline]
+    pub fn raw_get_str_ref(&self, s: &[u8]) -> Option<&Val> {
+        if self.str_index.is_empty() {
+            return None;
+        }
+        self.str_index.get(s).map(|&pos| &self.entries[pos].2)
+    }
+
+    #[inline]
+    pub fn raw_get_str(&self, s: &[u8]) -> Val {
+        if self.str_index.is_empty() {
+            return Val::Nil;
+        }
+        if let Some(&pos) = self.str_index.get(s) {
+            self.entries[pos].2.clone()
+        } else {
+            Val::Nil
+        }
+    }
+
+    #[inline]
+    pub fn raw_set_int(&mut self, idx: i64, val: Val) {
+        if idx >= 1 && idx <= (u32::MAX as i64) {
+            let uidx = idx as usize;
+            if uidx <= self.array.len() {
+                self.array[uidx - 1] = val;
+                return;
+            } else if !matches!(val, Val::Nil)
+                && uidx <= self.array.len().saturating_add(64)
+                && uidx <= 2_000_000
+            {
+                let old_len = self.array.len();
+                self.array.resize(uidx, Val::Nil);
+                if !self.int_index.is_empty() {
+                    for k in (old_len + 1)..uidx {
+                        if let Some(&pos) = self.int_index.get(&(k as i64)) {
                             let moved = std::mem::replace(&mut self.entries[pos].2, Val::Nil);
                             self.array[k - 1] = moved;
                         }
                     }
-                    if let Some(&pos) = self.index.get(&TableKeyVal::Int(idx as i64)) {
+                    if let Some(&pos) = self.int_index.get(&idx) {
                         self.entries[pos].2 = Val::Nil;
                     }
-                    self.array[idx - 1] = val;
-                    // Promote consecutive keys immediately following `idx` from hash
-                    while let Some(&pos) =
-                        self.index.get(&TableKeyVal::Int((self.array.len() + 1) as i64))
-                    {
+                }
+                self.array[uidx - 1] = val;
+                if !self.int_index.is_empty() {
+                    while let Some(&pos) = self.int_index.get(&((self.array.len() + 1) as i64)) {
                         let v = std::mem::replace(&mut self.entries[pos].2, Val::Nil);
                         if matches!(v, Val::Nil) {
                             break;
                         }
                         self.array.push(v);
                     }
-                    return Ok(());
                 }
+                return;
             }
         }
-        let tk = match &key {
-            // A table can be used as its own key (`t[t] = v`). `to_table_key` would try to
-            // immutably borrow the table while we already hold a mutable borrow of it, so
-            // resolve that case via pointer identity and `self.id`.
-            Val::Table(t) if std::ptr::eq(RefCell::as_ptr(t), self as *const LuaTable) => {
-                TableKeyVal::Table(self.id)
-            }
-            _ => match key.to_table_key() {
-                Some(tk) => tk,
-                None => return Err("invalid table index".into()),
-            },
-        };
-        if let Some(&pos) = self.index.get(&tk) {
+        if let Some(&pos) = self.int_index.get(&idx) {
             self.entries[pos].2 = val;
         } else if !matches!(val, Val::Nil) {
             let pos = self.entries.len();
-            self.entries.push((tk.clone(), key, val));
-            self.index.insert(tk, pos);
+            self.entries
+                .push((TableKeyVal::Int(idx), Val::Num(idx as f64), val));
+            self.int_index.insert(idx, pos);
         }
-        Ok(())
+    }
+
+    #[inline]
+    pub fn raw_set_str(&mut self, key: LuaStr, val: Val) {
+        if let Some(&pos) = self.str_index.get(key.as_slice()) {
+            self.entries[pos].2 = val;
+        } else if !matches!(val, Val::Nil) {
+            let pos = self.entries.len();
+            self.entries
+                .push((TableKeyVal::Str(key.clone()), Val::Str(key.clone()), val));
+            self.str_index.insert(key, pos);
+        }
+    }
+
+    pub fn raw_set(&mut self, key: Val, val: Val) -> Result<(), String> {
+        match key {
+            Val::Nil => return Err("table index is nil".into()),
+            Val::Num(n) => {
+                if n.is_nan() {
+                    return Err("table index is NaN".into());
+                }
+                if n == 0.0 {
+                    self.raw_set_int(0, val);
+                    return Ok(());
+                }
+                if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
+                    self.raw_set_int(n as i64, val);
+                    return Ok(());
+                }
+                let tk = TableKeyVal::Float(n.to_bits());
+                if let Some(&pos) = self.other_index.get(&tk) {
+                    self.entries[pos].2 = val;
+                } else if !matches!(val, Val::Nil) {
+                    let pos = self.entries.len();
+                    self.entries.push((tk.clone(), Val::Num(n), val));
+                    self.other_index.insert(tk, pos);
+                }
+                return Ok(());
+            }
+            Val::Str(s) => {
+                self.raw_set_str(s, val);
+                return Ok(());
+            }
+            other_key => {
+                let tk = match &other_key {
+                    // A table can be used as its own key (`t[t] = v`). `to_table_key` would try to
+                    // immutably borrow the table while we already hold a mutable borrow of it, so
+                    // resolve that case via pointer identity and `self.id`.
+                    Val::Table(t) if std::ptr::eq(RefCell::as_ptr(t), self as *const LuaTable) => {
+                        TableKeyVal::Table(self.id)
+                    }
+                    _ => match other_key.to_table_key() {
+                        Some(tk) => tk,
+                        None => return Err("invalid table index".into()),
+                    },
+                };
+                if let TableKeyVal::Str(s) = tk {
+                    self.raw_set_str(s, val);
+                    return Ok(());
+                }
+                if let Some(&pos) = self.other_index.get(&tk) {
+                    self.entries[pos].2 = val;
+                } else if !matches!(val, Val::Nil) {
+                    let pos = self.entries.len();
+                    self.entries.push((tk.clone(), other_key, val));
+                    self.other_index.insert(tk, pos);
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn raw_len(&self) -> usize {
@@ -983,10 +1291,9 @@ impl LuaTable {
         while n > 0 && matches!(self.array[n - 1], Val::Nil) {
             n -= 1;
         }
-        if n == self.array.len() {
+        if n == self.array.len() && !self.int_index.is_empty() {
             loop {
-                let next_k = TableKeyVal::Int((n + 1) as i64);
-                if let Some(&pos) = self.index.get(&next_k) {
+                if let Some(&pos) = self.int_index.get(&((n + 1) as i64)) {
                     if !matches!(self.entries[pos].2, Val::Nil) {
                         n += 1;
                         continue;
@@ -1001,7 +1308,9 @@ impl LuaTable {
     pub fn clear(&mut self) {
         self.array.clear();
         self.entries.clear();
-        self.index.clear();
+        self.int_index.clear();
+        self.str_index.clear();
+        self.other_index.clear();
     }
 
     pub fn next(&self, prev: &Val) -> Result<(Val, Val), String> {
@@ -1036,10 +1345,23 @@ impl LuaTable {
             }
         }
 
-        let Some(tk) = prev.to_table_key() else {
-            return Err("invalid key to 'next'".into());
+        let pos_opt = match prev {
+            Val::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) => {
+                self.int_index.get(&(*n as i64)).copied()
+            }
+            Val::Str(s) => self.str_index.get(s.as_slice()).copied(),
+            _ => {
+                let Some(tk) = prev.to_table_key() else {
+                    return Err("invalid key to 'next'".into());
+                };
+                match &tk {
+                    TableKeyVal::Int(i) => self.int_index.get(i).copied(),
+                    TableKeyVal::Str(s) => self.str_index.get(s.as_slice()).copied(),
+                    _ => self.other_index.get(&tk).copied(),
+                }
+            }
         };
-        let Some(&pos) = self.index.get(&tk) else {
+        let Some(pos) = pos_opt else {
             return Err("invalid key to 'next'".into());
         };
         for i in (pos + 1)..self.entries.len() {

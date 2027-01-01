@@ -229,6 +229,15 @@ pub fn normalize_duplicate_for_steps_in_place(func: &mut IrFunc) -> bool {
 }
 
 fn normalize_duplicate_for_steps(func: &IrFunc) -> Option<IrFunc> {
+    let has_for_step = func.blocks.iter().any(|bb| {
+        matches!(
+            bb.term,
+            Terminator::ForNumStep { .. } | Terminator::ForGenStep { .. }
+        )
+    });
+    if !has_for_step {
+        return None;
+    }
     let mut cloned = func.clone();
     if normalize_duplicate_for_steps_in_place(&mut cloned) {
         Some(cloned)
@@ -245,11 +254,22 @@ pub fn structure_func(
     proto_names: HashMap<ProtoId, String>,
     sem_info: Option<&FuncSemInfo>,
 ) -> StructuredFunc {
+    let reserved: crate::fast_hash::FxHashSet<&str> =
+        proto_names.values().map(|s| s.as_str()).collect();
+    structure_func_with_reserved(orig_func, &proto_names, &reserved, sem_info)
+}
+
+pub fn structure_func_with_reserved(
+    orig_func: &IrFunc,
+    proto_names: &HashMap<ProtoId, String>,
+    reserved_names: &crate::fast_hash::FxHashSet<&str>,
+    sem_info: Option<&FuncSemInfo>,
+) -> StructuredFunc {
     let normalized = normalize_duplicate_for_steps(orig_func);
     let func = normalized.as_ref().unwrap_or(orig_func);
     let dom = CfgAnalysis::compute(func);
     let global_uses = count_global_reg_uses(func);
-    let mut lower = FuncLowerState::build(func, proto_names, sem_info);
+    let mut lower = FuncLowerState::build(func, proto_names, reserved_names, sem_info);
 
     // Lower every reachable block's straight-line ops AND terminator expressions once
     let mut lowered_blocks: Vec<LoweredBlock> = Vec::with_capacity(func.blocks.len());
@@ -400,11 +420,11 @@ pub fn structure_func(
     }
 }
 
-struct RegionStructurer<'a> {
+struct RegionStructurer<'a, 'p> {
     func: &'a IrFunc,
     dom: &'a CfgAnalysis,
     lowered: &'a [LoweredBlock],
-    lower: &'a mut FuncLowerState,
+    lower: &'a mut FuncLowerState<'p>,
     for_num_info: &'a HashMap<BlockId, (OutExpr, OutExpr, OutExpr)>,
     for_gen_info: &'a HashMap<BlockId, Vec<OutExpr>>,
     structured_irred: HashSet<usize>,
@@ -416,7 +436,7 @@ struct RegionStructurer<'a> {
 
 const MAX_STRUCT_DEPTH: usize = 48;
 
-impl<'a> RegionStructurer<'a> {
+impl<'a, 'p> RegionStructurer<'a, 'p> {
     fn is_in_loop(&self, b: BlockId, loop_ctx: Option<LoopCtx>) -> bool {
         match loop_ctx {
             Some(lctx) => self

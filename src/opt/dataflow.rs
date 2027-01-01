@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::deser::{BuiltinId, ProtoId};
+use crate::fast_hash::FxHashSet;
 use crate::ir::{
     BasicBlock, BlockId, CallArgs, CallRets, ConstVal, IrBinOp, IrCond, IrFunc, IrModule, IrOp,
     IrUnOp, IrVal, ReturnVals, Terminator, UpvalCaptureSpec,
 };
 use crate::opt::{
-    collect_op_read_regs, collect_term_read_regs, is_valid_luau_ident, op_written_regs,
-    MAX_REG_RANGE,
+    collect_op_read_regs, collect_term_read_regs, for_each_op_written_reg, is_valid_luau_ident,
+    op_written_regs, MAX_REG_RANGE,
 };
 use crate::roblox_api;
 
@@ -367,9 +368,7 @@ pub fn simplify_cfg(func: &mut IrFunc) -> bool {
         changed = true;
     }
     for bb in &mut func.blocks {
-        let before = bb.term.clone();
-        remap_term(&mut bb.term, |b| resolve(b, &alias));
-        if bb.term != before {
+        if remap_term(&mut bb.term, |b| resolve(b, &alias)) {
             changed = true;
         }
         if let Terminator::CondJump {
@@ -474,14 +473,29 @@ pub fn simplify_cfg(func: &mut IrFunc) -> bool {
     changed || func.blocks.len() != orig_n
 }
 
-fn remap_term<F: Fn(BlockId) -> BlockId>(term: &mut Terminator, f: F) {
+fn remap_term<F: Fn(BlockId) -> BlockId>(term: &mut Terminator, f: F) -> bool {
+    let mut changed = false;
     match term {
-        Terminator::Jump(b) => *b = f(*b),
+        Terminator::Jump(b) => {
+            let nb = f(*b);
+            if nb != *b {
+                *b = nb;
+                changed = true;
+            }
+        }
         Terminator::CondJump {
             then_bb, else_bb, ..
         } => {
-            *then_bb = f(*then_bb);
-            *else_bb = f(*else_bb);
+            let nt = f(*then_bb);
+            let ne = f(*else_bb);
+            if nt != *then_bb {
+                *then_bb = nt;
+                changed = true;
+            }
+            if ne != *else_bb {
+                *else_bb = ne;
+                changed = true;
+            }
         }
         Terminator::ForNumStep {
             body_bb, exit_bb, ..
@@ -489,16 +503,29 @@ fn remap_term<F: Fn(BlockId) -> BlockId>(term: &mut Terminator, f: F) {
         | Terminator::ForGenStep {
             body_bb, exit_bb, ..
         } => {
-            *body_bb = f(*body_bb);
-            *exit_bb = f(*exit_bb);
+            let nb = f(*body_bb);
+            let ne = f(*exit_bb);
+            if nb != *body_bb {
+                *body_bb = nb;
+                changed = true;
+            }
+            if ne != *exit_bb {
+                *exit_bb = ne;
+                changed = true;
+            }
         }
         Terminator::IndirectJump { targets, .. } => {
             for (_, b) in targets {
-                *b = f(*b);
+                let nb = f(*b);
+                if nb != *b {
+                    *b = nb;
+                    changed = true;
+                }
             }
         }
         Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable => {}
     }
+    changed
 }
 
 /// Fuse `MethodPrep { dst_base, obj, method: Str(m) }` + optional `Move` copies + `Call`
@@ -1099,18 +1126,14 @@ fn transfer_op(
             }
         }
         IrOp::Call { .. } | IrOp::MethodCall { .. } => {
-            for w in op_written_regs(op) {
-                invalidate_reg(env, w);
-            }
+            for_each_op_written_reg(op, |w| invalidate_reg(env, w));
             invalidate_captured_open(env, captured_open);
         }
         IrOp::MoveDyn { .. } => {
             env.clear();
         }
         _ => {
-            for w in op_written_regs(op) {
-                invalidate_reg(env, w);
-            }
+            for_each_op_written_reg(op, |w| invalidate_reg(env, w));
         }
     }
 }
@@ -1338,8 +1361,7 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
         let bb = &mut func.blocks[b];
 
         for (_, op) in &mut bb.ops {
-            let before = op.clone();
-            subst_op_reads(op, &env);
+            let mut op_changed = subst_op_reads(op, &env);
 
             // Rewrite LoadGlobal of immutable standard global -> Move(Const(GlobalPath))
             let rewritten = match op {
@@ -1457,6 +1479,7 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
             };
             if let Some(new_op) = rewritten {
                 *op = new_op;
+                op_changed = true;
             }
             // Drop redundant constant stores `Move { dst, src: Const(c) }` when `dst` ALREADY holds `c`
             // (e.g. `v13 = nil` at function entry where VM registers are already `nil`!).
@@ -1468,10 +1491,11 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
                 if let Some(KnownVal::Const(prev)) = env.get(dst) {
                     if const_val_eq(prev, c) {
                         *op = IrOp::Nop;
+                        op_changed = true;
                     }
                 }
             }
-            if *op != before {
+            if op_changed {
                 changed = true;
             }
 
@@ -1489,8 +1513,7 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
         }
 
         kill_term_writes(&bb.term, &mut env);
-        let term_before = bb.term.clone();
-        subst_term_reads(&mut bb.term, &env);
+        let mut term_changed = subst_term_reads(&mut bb.term, &env);
         if let Terminator::CondJump {
             cond,
             then_bb,
@@ -1500,9 +1523,10 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
             if let Some(res) = fold_const_cond(cond) {
                 let tgt = if res { *then_bb } else { *else_bb };
                 bb.term = Terminator::Jump(tgt);
+                term_changed = true;
             }
         }
-        if bb.term != term_before {
+        if term_changed {
             changed = true;
         }
     }
@@ -1518,10 +1542,7 @@ fn thread_constant_branches(func: &mut IrFunc, captured_open: &HashSet<u32>) -> 
     if func_has_dyn_reg(func) || func.blocks.len() < 2 {
         return false;
     }
-    let gmut = collect_global_mutations(func);
-    let (_, out_states) = compute_forward_states(func, &gmut, captured_open);
-
-    // Identify pure small dispatch blocks eligible for threading
+    // Identify pure small dispatch blocks eligible for threading BEFORE running dataflow
     let is_pure_dispatch: Vec<bool> = func
         .blocks
         .iter()
@@ -1539,6 +1560,11 @@ fn thread_constant_branches(func: &mut IrFunc, captured_open: &HashSet<u32>) -> 
                 })
         })
         .collect();
+    if !is_pure_dispatch.iter().any(|&x| x) {
+        return false;
+    }
+    let gmut = collect_global_mutations(func);
+    let (_, out_states) = compute_forward_states(func, &gmut, captured_open);
 
     let eval_dispatch = |start_bb: BlockId,
                          base_env: &HashMap<u32, KnownVal>|
@@ -1562,7 +1588,9 @@ fn thread_constant_branches(func: &mut IrFunc, captured_open: &HashSet<u32>) -> 
                 } => {
                     let mut c = cond.clone();
                     match &mut c {
-                        IrCond::Truthy(v) | IrCond::Falsy(v) => subst_val(v, &env),
+                        IrCond::Truthy(v) | IrCond::Falsy(v) => {
+                            subst_val(v, &env);
+                        }
                         IrCond::Cmp { lhs, rhs, .. } => {
                             subst_val(lhs, &env);
                             subst_val(rhs, &env);
@@ -1613,18 +1641,16 @@ fn thread_constant_branches(func: &mut IrFunc, captured_open: &HashSet<u32>) -> 
                 let mut new_then = *then_bb;
                 let mut new_else = *else_bb;
 
-                // Enrich arm-specific known values from simple `r == K` / `Truthy(r)` guards
-                let mut then_env = env.clone();
-                let mut else_env = env.clone();
-                refine_env_from_cond(cond, true, &mut then_env);
-                refine_env_from_cond(cond, false, &mut else_env);
-
-                if *then_bb != b {
+                if *then_bb != b && *then_bb < is_pure_dispatch.len() && is_pure_dispatch[*then_bb] {
+                    let mut then_env = env.clone();
+                    refine_env_from_cond(cond, true, &mut then_env);
                     if let Some(nt) = eval_dispatch(*then_bb, &then_env) {
                         new_then = nt;
                     }
                 }
-                if *else_bb != b {
+                if *else_bb != b && *else_bb < is_pure_dispatch.len() && is_pure_dispatch[*else_bb] {
+                    let mut else_env = env.clone();
+                    refine_env_from_cond(cond, false, &mut else_env);
                     if let Some(ne) = eval_dispatch(*else_bb, &else_env) {
                         new_else = ne;
                     }
@@ -1679,18 +1705,23 @@ fn refine_env_from_cond(cond: &IrCond, is_true: bool, env: &mut HashMap<u32, Kno
     }
 }
 
-fn subst_val(v: &mut IrVal, env: &HashMap<u32, KnownVal>) {
+fn subst_val(v: &mut IrVal, env: &HashMap<u32, KnownVal>) -> bool {
     match v {
         IrVal::Reg(r) => {
             if let Some(rep) = resolve_known(*r, env) {
-                *v = rep;
+                if rep != *v {
+                    *v = rep;
+                    return true;
+                }
             }
+            false
         }
         IrVal::DynReg(a, b) => {
-            subst_val(a, env);
-            subst_val(b, env);
+            let ca = subst_val(a, env);
+            let cb = subst_val(b, env);
+            ca || cb
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1709,26 +1740,31 @@ fn resolve_reg_copy_only(r: u32, env: &HashMap<u32, KnownVal>) -> Option<u32> {
     if changed { Some(cur) } else { None }
 }
 
-fn subst_call_args(args: &mut CallArgs, env: &HashMap<u32, KnownVal>) {
+fn subst_call_args(args: &mut CallArgs, env: &HashMap<u32, KnownVal>) -> bool {
+    let mut changed = false;
     match args {
         CallArgs::Fixed(vs) => {
             for v in vs {
-                subst_val(v, env);
+                changed |= subst_val(v, env);
             }
         }
         CallArgs::RangeWithPack { fixed, pack_reg } => {
             for v in fixed {
-                subst_val(v, env);
+                changed |= subst_val(v, env);
             }
             if let Some(src) = resolve_reg_copy_only(*pack_reg, env) {
-                *pack_reg = src;
+                if src != *pack_reg {
+                    *pack_reg = src;
+                    changed = true;
+                }
             }
         }
         CallArgs::Range { .. } | CallArgs::RangeOpen { .. } => {}
     }
+    changed
 }
 
-fn subst_op_reads(op: &mut IrOp, env: &HashMap<u32, KnownVal>) {
+fn subst_op_reads(op: &mut IrOp, env: &HashMap<u32, KnownVal>) -> bool {
     match op {
         IrOp::Move { src, .. } => subst_val(src, env),
         IrOp::MoveDyn {
@@ -1736,23 +1772,27 @@ fn subst_op_reads(op: &mut IrOp, env: &HashMap<u32, KnownVal>) {
             dst_off,
             src,
         } => {
-            subst_val(dst_base, env);
-            subst_val(dst_off, env);
-            subst_val(src, env);
+            let a = subst_val(dst_base, env);
+            let b = subst_val(dst_off, env);
+            let c = subst_val(src, env);
+            a || b || c
         }
         IrOp::LoadGlobal { key, .. } => subst_val(key, env),
         IrOp::SetGlobal { key, val } => {
-            subst_val(key, env);
-            subst_val(val, env);
+            let a = subst_val(key, env);
+            let b = subst_val(val, env);
+            a || b
         }
         IrOp::GetTable { tbl, key, .. } => {
-            subst_val(tbl, env);
-            subst_val(key, env);
+            let a = subst_val(tbl, env);
+            let b = subst_val(key, env);
+            a || b
         }
         IrOp::SetTable { tbl, key, val } => {
-            subst_val(tbl, env);
-            subst_val(key, env);
-            subst_val(val, env);
+            let a = subst_val(tbl, env);
+            let b = subst_val(key, env);
+            let c = subst_val(val, env);
+            a || b || c
         }
         IrOp::SetListFixed {
             tbl,
@@ -1760,89 +1800,117 @@ fn subst_op_reads(op: &mut IrOp, env: &HashMap<u32, KnownVal>) {
             vararg_reg,
             ..
         } => {
-            subst_val(tbl, env);
+            let mut ch = subst_val(tbl, env);
             for e in elems {
-                subst_val(e, env);
+                ch |= subst_val(e, env);
             }
             if let Some(vr) = vararg_reg {
                 if let Some(src) = resolve_reg_copy_only(*vr, env) {
-                    *vr = src;
+                    if src != *vr {
+                        *vr = src;
+                        ch = true;
+                    }
                 }
             }
+            ch
         }
         IrOp::PackSlice { src_pack_reg, .. } => {
             if let Some(src) = resolve_reg_copy_only(*src_pack_reg, env) {
-                *src_pack_reg = src;
+                if src != *src_pack_reg {
+                    *src_pack_reg = src;
+                    return true;
+                }
             }
+            false
         }
         IrOp::BinOp { lhs, rhs, .. } => {
-            subst_val(lhs, env);
-            subst_val(rhs, env);
+            let a = subst_val(lhs, env);
+            let b = subst_val(rhs, env);
+            a || b
         }
         IrOp::UnOp { val, .. } => subst_val(val, env),
         IrOp::BuiltinCall { args, .. } => {
+            let mut ch = false;
             for a in args {
-                subst_val(a, env);
+                ch |= subst_val(a, env);
             }
+            ch
         }
         IrOp::MethodPrep { obj, method, .. } => {
-            subst_val(obj, env);
-            subst_val(method, env);
+            let a = subst_val(obj, env);
+            let b = subst_val(method, env);
+            a || b
         }
         IrOp::Call { func, args, .. } => {
-            subst_val(func, env);
-            subst_call_args(args, env);
+            let a = subst_val(func, env);
+            let b = subst_call_args(args, env);
+            a || b
         }
         IrOp::MethodCall { obj, args, .. } => {
-            subst_val(obj, env);
-            subst_call_args(args, env);
+            let a = subst_val(obj, env);
+            let b = subst_call_args(args, env);
+            a || b
         }
         IrOp::SetUpval { val, .. } => subst_val(val, env),
         IrOp::GetUpvalTable { key, .. } => subst_val(key, env),
         IrOp::SetUpvalTable { key, val, .. } => {
-            subst_val(key, env);
-            subst_val(val, env);
+            let a = subst_val(key, env);
+            let b = subst_val(val, env);
+            a || b
         }
         IrOp::SetKey { val, .. } => subst_val(val, env),
-        _ => {}
+        _ => false,
     }
 }
 
-fn subst_term_reads(term: &mut Terminator, env: &HashMap<u32, KnownVal>) {
+fn subst_term_reads(term: &mut Terminator, env: &HashMap<u32, KnownVal>) -> bool {
     match term {
         Terminator::CondJump { cond, .. } => match cond {
             IrCond::Truthy(v) | IrCond::Falsy(v) => subst_val(v, env),
             IrCond::Cmp { lhs, rhs, .. } => {
-                subst_val(lhs, env);
-                subst_val(rhs, env);
+                let a = subst_val(lhs, env);
+                let b = subst_val(rhs, env);
+                a || b
             }
         },
         Terminator::Return(rv) => match rv {
             ReturnVals::Fixed(vs) => {
+                let mut ch = false;
                 for v in vs {
-                    subst_val(v, env);
+                    ch |= subst_val(v, env);
                 }
+                ch
             }
             ReturnVals::Pack(pack_reg) => {
                 if let Some(src) = resolve_reg_copy_only(*pack_reg, env) {
-                    *pack_reg = src;
+                    if src != *pack_reg {
+                        *pack_reg = src;
+                        return true;
+                    }
                 }
+                false
             }
             ReturnVals::FixedPlusPack { fixed, pack_reg } => {
+                let mut ch = false;
                 for v in fixed {
-                    subst_val(v, env);
+                    ch |= subst_val(v, env);
                 }
                 if let Some(src) = resolve_reg_copy_only(*pack_reg, env) {
-                    *pack_reg = src;
+                    if src != *pack_reg {
+                        *pack_reg = src;
+                        ch = true;
+                    }
                 }
+                ch
             }
-            _ => {}
+            _ => false,
         },
         Terminator::TailCall { func, args } => {
-            subst_val(func, env);
-            subst_call_args(args, env);
+            let a = subst_val(func, env);
+            let b = subst_call_args(args, env);
+            a || b
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -2200,34 +2268,36 @@ fn backward_liveness_dse(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
     }
 
     // 1. Compute per-block `use` (upward-exposed reads) and `def` (unconditional writes)
-    let mut b_use: Vec<HashSet<u32>> = vec![HashSet::new(); n];
-    let mut b_def: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+    let mut b_use: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); n];
+    let mut b_def: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); n];
     let mut dummy_dyn = false;
+    let mut reads_buf: HashSet<u32> = HashSet::new();
+    let mut defined: FxHashSet<u32> = FxHashSet::default();
 
     for bb in &func.blocks {
-        let mut defined = HashSet::new();
+        defined.clear();
         for (_, op) in &bb.ops {
-            let mut reads = HashSet::new();
-            collect_op_read_regs(op, &mut reads, &mut dummy_dyn);
+            reads_buf.clear();
+            collect_op_read_regs(op, &mut reads_buf, &mut dummy_dyn);
             if matches!(op, IrOp::Call { .. } | IrOp::MethodCall { .. }) {
-                reads.extend(captured_open.iter().copied());
+                reads_buf.extend(captured_open.iter().copied());
             }
-            for r in reads {
+            for &r in &reads_buf {
                 if !defined.contains(&r) {
                     b_use[bb.id].insert(r);
                 }
             }
-            for w in op_written_regs(op) {
+            for_each_op_written_reg(op, |w| {
                 defined.insert(w);
                 b_def[bb.id].insert(w);
-            }
+            });
         }
-        let mut tread = HashSet::new();
-        collect_term_read_regs(&bb.term, &mut tread, &mut dummy_dyn);
+        reads_buf.clear();
+        collect_term_read_regs(&bb.term, &mut reads_buf, &mut dummy_dyn);
         if matches!(bb.term, Terminator::TailCall { .. } | Terminator::Return(_)) {
-            tread.extend(captured_open.iter().copied());
+            reads_buf.extend(captured_open.iter().copied());
         }
-        for r in tread {
+        for &r in &reads_buf {
             if !defined.contains(&r) {
                 b_use[bb.id].insert(r);
             }
@@ -2238,13 +2308,13 @@ fn backward_liveness_dse(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
     let (mut order, _) = compute_rpo_and_preds(func);
     order.reverse();
 
-    let mut live_in: Vec<HashSet<u32>> = vec![HashSet::new(); n];
-    let mut live_out: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+    let mut live_in: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); n];
+    let mut live_out: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); n];
 
     for _ in 0..64 {
         let mut any = false;
         for &b in &order {
-            let mut lo = HashSet::new();
+            let mut lo = FxHashSet::default();
             for s in func.blocks[b].term.successors() {
                 if s < n {
                     lo.extend(live_in[s].iter().copied());
@@ -2271,31 +2341,37 @@ fn backward_liveness_dse(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
     let mut changed = false;
     for b in 0..n {
         let mut live = live_out[b].clone();
-        let mut tread = HashSet::new();
-        collect_term_read_regs(&func.blocks[b].term, &mut tread, &mut dummy_dyn);
+        reads_buf.clear();
+        collect_term_read_regs(&func.blocks[b].term, &mut reads_buf, &mut dummy_dyn);
         if matches!(
             func.blocks[b].term,
             Terminator::TailCall { .. } | Terminator::Return(_)
         ) {
-            tread.extend(captured_open.iter().copied());
+            reads_buf.extend(captured_open.iter().copied());
         }
-        live.extend(tread);
+        live.extend(reads_buf.iter().copied());
 
         let ops_len = func.blocks[b].ops.len();
         let mut keep = vec![true; ops_len];
 
         for i in (0..ops_len).rev() {
             let op = &mut func.blocks[b].ops[i].1;
-            let written = op_written_regs(op);
 
             // Dead pure op whose outputs are all dead -> delete!
-            if op_is_dead_eliminable(op)
-                && !written.is_empty()
-                && written.iter().all(|w| !live.contains(w))
-            {
-                keep[i] = false;
-                changed = true;
-                continue;
+            if op_is_dead_eliminable(op) {
+                let mut any_written = false;
+                let mut any_live = false;
+                for_each_op_written_reg(op, |w| {
+                    any_written = true;
+                    if live.contains(&w) {
+                        any_live = true;
+                    }
+                });
+                if any_written && !any_live {
+                    keep[i] = false;
+                    changed = true;
+                    continue;
+                }
             }
 
             // Trim unused return registers on Call / MethodCall so `v4 = foo()` becomes `foo()`
@@ -2326,15 +2402,15 @@ fn backward_liveness_dse(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
             }
 
             // Update `live` backwards: remove written regs, add read regs
-            for w in op_written_regs(op) {
+            for_each_op_written_reg(op, |w| {
                 live.remove(&w);
-            }
-            let mut reads = HashSet::new();
-            collect_op_read_regs(op, &mut reads, &mut dummy_dyn);
+            });
+            reads_buf.clear();
+            collect_op_read_regs(op, &mut reads_buf, &mut dummy_dyn);
             if matches!(op, IrOp::Call { .. } | IrOp::MethodCall { .. }) {
-                reads.extend(captured_open.iter().copied());
+                reads_buf.extend(captured_open.iter().copied());
             }
-            live.extend(reads);
+            live.extend(reads_buf.iter().copied());
         }
 
         if keep.iter().any(|&k| !k) {

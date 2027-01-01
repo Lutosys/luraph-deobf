@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use crate::deser::value::TableKeyVal;
 use crate::deser::{ClosureTag, LuaTable, ProtoId, RawProtoCapture, Stage2Session, Val};
 use crate::ir::{
     BasicBlock, BlockId, CallArgs, CallRets, ConstVal, IrBinOp, IrCond, IrFunc, IrOp, IrUnOp,
@@ -69,10 +68,13 @@ fn site_deps_differ(site: &StackSite, state: &RegState) -> bool {
 fn needs_state_propagation(
     key: SiteKey,
     state: &RegState,
-    decoded: &HashMap<SiteKey, StackSite>,
+    decoded: &FxHashMap<SiteKey, StackSite>,
+    stack: &mut Vec<SiteKey>,
+    seen: &mut FxHashSet<SiteKey>,
 ) -> bool {
-    let mut stack = vec![key];
-    let mut seen: HashSet<SiteKey> = HashSet::new();
+    stack.clear();
+    seen.clear();
+    stack.push(key);
     let mut budget = 512usize;
     while let Some(cur) = stack.pop() {
         if !seen.insert(cur) {
@@ -118,6 +120,15 @@ fn needs_state_propagation(
     false
 }
 
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+/// Zero-allocation, order-independent state fingerprint for `(RegState, keys)`.
 fn state_fingerprint(state: &RegState, keys: [Option<u32>; 3]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mut mix = |x: u64| {
@@ -127,48 +138,62 @@ fn state_fingerprint(state: &RegState, keys: [Option<u32>; 3]) -> u64 {
     mix(keys[0].map_or(0, |v| v as u64 + 1));
     mix(keys[1].map_or(0, |v| v as u64 + 1));
     mix(keys[2].map_or(0, |v| v as u64 + 1));
-    let mut cs: Vec<(u32, i64)> = state.consts.iter().filter(|(&k, _)| k < 100_000).map(|(&k, &v)| (k, v)).collect();
-    cs.sort_unstable();
-    mix(cs.len() as u64);
-    for (k, v) in cs {
-        mix(k as u64);
-        mix(v as u64);
+
+    let (mut c_sum, mut c_xor, mut c_cnt) = (0u64, 0u64, 0u64);
+    for (&k, &v) in &state.consts {
+        if k < 100_000 {
+            let e = splitmix64(((k as u64) << 32) ^ splitmix64(v as u64));
+            c_sum = c_sum.wrapping_add(e);
+            c_xor ^= e.rotate_left(17);
+            c_cnt += 1;
+        }
     }
-    let mut ts: Vec<(u32, bool)> = state.truthy.iter().filter(|(&k, _)| k < 100_000).map(|(&k, &v)| (k, v)).collect();
-    ts.sort_unstable();
-    mix(ts.len() as u64);
-    for (k, v) in ts {
-        mix(k as u64);
-        mix(if v { 1 } else { 2 });
+    mix(c_cnt);
+    mix(c_sum);
+    mix(c_xor);
+
+    let (mut t_sum, mut t_xor, mut t_cnt) = (0u64, 0u64, 0u64);
+    for (&k, &v) in &state.truthy {
+        if k < 100_000 {
+            let e = splitmix64(((k as u64) << 2) | if v { 1 } else { 2 });
+            t_sum = t_sum.wrapping_add(e);
+            t_xor ^= e.rotate_left(23);
+            t_cnt += 1;
+        }
     }
-    let mut fs: Vec<(u32, u64)> = state.floats.iter().filter(|(&k, _)| k < 100_000).map(|(&k, &v)| (k, v.to_bits())).collect();
-    fs.sort_unstable();
-    mix(fs.len() as u64);
-    for (k, v) in fs {
-        mix(k as u64);
-        mix(v);
+    mix(t_cnt);
+    mix(t_sum);
+    mix(t_xor);
+
+    let (mut f_sum, mut f_xor, mut f_cnt) = (0u64, 0u64, 0u64);
+    for (&k, &v) in &state.floats {
+        if k < 100_000 {
+            let e = splitmix64(((k as u64) << 32) ^ splitmix64(v.to_bits()));
+            f_sum = f_sum.wrapping_add(e);
+            f_xor ^= e.rotate_left(29);
+            f_cnt += 1;
+        }
     }
-    let mut extras: Vec<u32> = Vec::new();
-    extras.extend(state.strs.keys().copied().filter(|&k| k < 100_000));
-    extras.extend(state.table_id.keys().copied().filter(|&k| k < 100_000));
-    extras.extend(state.obj_id.keys().copied().filter(|&k| k < 100_000));
-    extras.extend(state.known_fn.keys().copied().filter(|&k| k < 100_000));
-    extras.extend(state.known_builtin.keys().copied().filter(|&k| k < 100_000));
-    extras.extend(state.proto_ref.keys().copied().filter(|&k| k < 100_000));
-    extras.sort_unstable();
-    extras.dedup();
-    mix(extras.len() as u64);
-    for k in extras {
-        mix(k as u64);
-        let mut flags = 0u64;
-        if state.strs.contains_key(&k) { flags |= 1; }
-        if state.table_id.contains_key(&k) { flags |= 2; }
-        if state.obj_id.contains_key(&k) { flags |= 4; }
-        if state.known_fn.contains_key(&k) { flags |= 8; }
-        if state.known_builtin.contains_key(&k) { flags |= 16; }
-        if state.proto_ref.contains_key(&k) { flags |= 32; }
-        mix(flags);
-    }
+    mix(f_cnt);
+    mix(f_sum);
+    mix(f_xor);
+
+    let (mut e_sum, mut e_xor) = (0u64, 0u64);
+    let mut acc_tag = |k: u32, tag: u64| {
+        if k < 100_000 {
+            let e = splitmix64(((k as u64) << 6) | tag);
+            e_sum = e_sum.wrapping_add(e);
+            e_xor ^= e.rotate_left(31);
+        }
+    };
+    for &k in state.strs.keys() { acc_tag(k, 1); }
+    for &k in state.table_id.keys() { acc_tag(k, 2); }
+    for &k in state.obj_id.keys() { acc_tag(k, 4); }
+    for &k in state.known_fn.keys() { acc_tag(k, 8); }
+    for &k in state.known_builtin.keys() { acc_tag(k, 16); }
+    for &k in state.proto_ref.keys() { acc_tag(k, 32); }
+    mix(e_sum);
+    mix(e_xor);
     h
 }
 
@@ -239,7 +264,7 @@ enum EdgeRewrite {
 }
 
 fn rewrite_site_edge(
-    decoded: &mut HashMap<SiteKey, StackSite>,
+    decoded: &mut FxHashMap<SiteKey, StackSite>,
     from: SiteKey,
     old: SiteKey,
     new: SiteKey,
@@ -322,8 +347,8 @@ struct StackBuilder<'a, 'b> {
     cur_param_consts: Option<&'a HashMap<usize, i64>>,
     observed_captures: &'a mut CaptureObs,
     proto_l2_args: &'a mut HashMap<ProtoId, Vec<Val>>,
-    failed_consts: &'a mut HashMap<(u64, usize), bool>,
-    const_pool_cache: &'a mut HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>>,
+    failed_consts: &'a mut FxHashMap<(u64, usize), bool>,
+    const_pool_cache: &'a mut ConstPoolCache,
     stats: &'a mut CfgBuildStats,
     discovered_protos: &'a mut Vec<ProtoId>,
     next_temp_reg: &'a mut u32,
@@ -461,7 +486,7 @@ impl<'a, 'b> StackBuilder<'a, 'b> {
             Val::Nil => ConstVal::Nil,
             Val::Bool(b) => ConstVal::Bool(b),
             Val::Num(n) => ConstVal::Num(n),
-            Val::Str(s) => ConstVal::Str(s),
+            Val::Str(s) => ConstVal::Str(s.into_vec()),
             Val::Roblox(r) => ConstVal::Roblox(r),
             Val::Builtin(b) => ConstVal::Builtin(b),
             Val::Closure(c) => {
@@ -502,6 +527,30 @@ enum HVal {
     Ir(IrVal),
 }
 
+#[derive(Default)]
+struct SiteDecScratch {
+    env: FxHashMap<String, HVal>,
+    written_slots: FxHashSet<u32>,
+    local_consts: FxHashMap<u32, i64>,
+    local_truthy: FxHashMap<u32, bool>,
+    slot_origin: FxHashMap<String, u32>,
+    pending_pack_locals: FxHashSet<String>,
+    cond_dep_slots: FxHashSet<u32>,
+}
+
+impl SiteDecScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.env.clear();
+        self.written_slots.clear();
+        self.local_consts.clear();
+        self.local_truthy.clear();
+        self.slot_origin.clear();
+        self.pending_pack_locals.clear();
+        self.cond_dep_slots.clear();
+    }
+}
+
 #[allow(dead_code)]
 struct SiteDec<'x, 'a, 'b> {
     ctx: &'x mut StackBuilder<'a, 'b>,
@@ -511,16 +560,16 @@ struct SiteDec<'x, 'a, 'b> {
     disp_id: u32,
     sp: i64,
     pc_cur: i64,
-    env: HashMap<String, HVal>,
+    env: &'x mut FxHashMap<String, HVal>,
     out_ops: Vec<IrOp>,
     term: Option<StackRawTerm>,
     next_sp: Option<i64>,
-    written_slots: HashSet<u32>,
-    local_consts: HashMap<u32, i64>,
-    local_truthy: HashMap<u32, bool>,
-    slot_origin: HashMap<String, u32>,
-    pending_pack_locals: HashSet<String>,
-    cond_dep_slots: HashSet<u32>,
+    written_slots: &'x mut FxHashSet<u32>,
+    local_consts: &'x mut FxHashMap<u32, i64>,
+    local_truthy: &'x mut FxHashMap<u32, bool>,
+    slot_origin: &'x mut FxHashMap<String, u32>,
+    pending_pack_locals: &'x mut FxHashSet<String>,
+    cond_dep_slots: &'x mut FxHashSet<u32>,
     disable_static_cond: bool,
     disable_state_consts: bool,
 }
@@ -1576,9 +1625,9 @@ fn branch_effect_scan(
 
 fn simulate_branch_pc_sp(&mut self, stmts: &[Stmt]) -> Option<(i64, i64)> {
     // Allow assigning ordinary local variables as scratch (e.g., `o = 1`), but only track Pc / sp.
-    let mut env_save = self.env.clone();
+    let env_save = self.env.clone();
     let res = self.branch_effect_scan(stmts, self.pc_cur, self.sp);
-    self.env = std::mem::take(&mut env_save);
+    *self.env = env_save;
     res
 }
 
@@ -3399,15 +3448,15 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
                 }
             }
         }
-        self.env = save_env;
+        *self.env = save_env;
         self.sp = save_sp;
         self.pc_cur = save_pc;
         self.out_ops.truncate(save_ops_len);
-        self.written_slots = save_written;
-        self.local_consts = save_local_consts;
-        self.local_truthy = save_local_truthy;
-        self.slot_origin = save_slot_origin;
-        self.pending_pack_locals = save_pending;
+        *self.written_slots = save_written;
+        *self.local_consts = save_local_consts;
+        *self.local_truthy = save_local_truthy;
+        *self.slot_origin = save_slot_origin;
+        *self.pending_pack_locals = save_pending;
         Ok(result)
     }
 
@@ -3786,11 +3835,11 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
     cur_param_consts: Option<&HashMap<usize, i64>>,
     observed_captures: &mut CaptureObs,
-    pristine_cols: &mut HashMap<ProtoId, [Vec<i64>; 4]>,
+    pristine_cols: &mut FxHashMap<ProtoId, [Vec<i64>; 4]>,
     proto_l2_args: &mut HashMap<ProtoId, Vec<Val>>,
-    decrypted_consts: &mut HashSet<(u64, i64)>,
-    failed_consts: &mut HashMap<(u64, usize), bool>,
-    const_pool_cache: &mut HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>>,
+    decrypted_consts: &mut FxHashSet<(u64, i64)>,
+    failed_consts: &mut FxHashMap<(u64, usize), bool>,
+    const_pool_cache: &mut ConstPoolCache,
     stats: &mut CfgBuildStats,
 ) -> (IrFunc, Vec<ProtoId>) {
     let roles = &factory.roles;
@@ -3806,14 +3855,14 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
             }
         }
     }
-    let pristine = pristine_cols
-        .entry(proto_id)
-        .or_insert_with(|| cols.clone())
-        .clone();
-    cols = pristine.clone();
-    let max_len0 = cols.iter().map(|c| c.len()).max().unwrap_or(0);
-    if max_len0 > 1 {
-        sync_int_cols_to_tables(&cols, &int_col_tables, 1, max_len0);
+    if let Some(pristine) = pristine_cols.get(&proto_id) {
+        cols = pristine.clone();
+        let max_len0 = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+        if max_len0 > 1 {
+            sync_int_cols_to_tables(&cols, &int_col_tables, 1, max_len0);
+        }
+    } else {
+        pristine_cols.insert(proto_id, cols.clone());
     }
 
     let mut const_cols: [Option<Rc<RefCell<LuaTable>>>; 4] = [None, None, None, None];
@@ -3921,12 +3970,10 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
 
     let mut next_temp_reg: u32 = 100_000;
     let mut discovered_protos: Vec<ProtoId> = Vec::new();
-    let mut total_lifted = 0usize;
-    let mut unlifted_cnt = 0usize;
-    let mut decoded: HashMap<SiteKey, StackSite> = HashMap::new();
+    let mut decoded: FxHashMap<SiteKey, StackSite> = FxHashMap::default();
     let mut jump_targets: BTreeSet<SiteKey> = BTreeSet::new();
-    let mut edge_pop_targets: HashMap<(SiteKey, SiteKey), EdgePopInfo> = HashMap::new();
-    let mut fired_skip: HashMap<(u32, usize), usize> = HashMap::new();
+    let mut edge_pop_targets: FxHashMap<(SiteKey, SiteKey), EdgePopInfo> = FxHashMap::default();
+    let mut fired_skip: FxHashMap<(u32, usize), usize> = FxHashMap::default();
 
     let mut builder = StackBuilder {
         proto_id,
@@ -3963,9 +4010,12 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
     };
 
     let mut queue: VecDeque<StackWorkItem> = VecDeque::new();
-    let mut visited_states: HashSet<(u32, usize, i64, [Option<u32>; 3])> = HashSet::new();
-    let mut visit_counts: HashMap<SiteKey, usize> = HashMap::new();
-    let mut site_seen_sigs: HashMap<SiteKey, HashSet<u64>> = HashMap::new();
+    let mut visited_states: FxHashSet<(u32, usize, i64, [Option<u32>; 3])> = FxHashSet::default();
+    let mut visit_counts: FxHashMap<SiteKey, usize> = FxHashMap::default();
+    let mut site_seen_sigs: FxHashMap<SiteKey, FxHashSet<u64>> = FxHashMap::default();
+    let mut sd_scratch = SiteDecScratch::default();
+    let mut prop_stack: Vec<SiteKey> = Vec::new();
+    let mut prop_seen: FxHashSet<SiteKey> = FxHashSet::default();
     let mut total_steps = 0usize;
     jump_targets.insert((init_disp, entry_pc, stack_base));
     queue.push_back(StackWorkItem {
@@ -4044,7 +4094,7 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
             let mut dyn_patched = false;
             loop {
                 let raw_op = cols[op_col][pc] as u32;
-                let sem = disp.handlers.get(&raw_op);
+                let sem = disp.get_handler(raw_op);
                 match sem {
                     Some(VmHandlerSemantics::DynamicOpUnpack {
                         key_idx,
@@ -4105,7 +4155,7 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
             }
             let opcode = cols[op_col][pc] as u32;
             // Structured meta handlers (xorshift / lazy buffer xor / nop / switch fallthrough).
-            if let Some(sem) = disp.handlers.get(&opcode) {
+            if let Some(sem) = disp.get_handler(opcode) {
                 match sem {
                     VmHandlerSemantics::Nop => {
                         if !decoded.contains_key(&(disp_id, pc, item.sp)) {
@@ -4267,7 +4317,7 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                                         };
                                         builder
                                             .const_pool_cache
-                                            .retain(|(ch, c, _), _| !(*ch == chunk_id && *c == cid));
+                                            .invalidate_cid(chunk_id, cid);
                                     }
                                 }
                                 sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
@@ -4360,7 +4410,6 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                             cond_deps: Vec::new(),
                         },
                     );
-                    unlifted_cnt += 1;
                 }
                 item.pc = pc + 1;
                 item.forward_depth += 1;
@@ -4433,7 +4482,13 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                                 .get(&target_key)
                                 .map_or(false, |ss| ss.contains(&next_sig));
                             let needs_state = !target_seen
-                                && needs_state_propagation(target_key, &item.state, &decoded);
+                                && needs_state_propagation(
+                                    target_key,
+                                    &item.state,
+                                    &decoded,
+                                    &mut prop_stack,
+                                    &mut prop_seen,
+                                );
                             if add && !target_seen || needs_state {
                                 queue.push_back(StackWorkItem {
                                     disp_id,
@@ -4450,14 +4505,13 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                     }
                     break;
                 }
-                let mut term = existing.term.clone();
-                let mut existing_ops = existing.ops.clone();
-                let cond_deps = existing.cond_deps.clone();
-                let deps_changed = !cond_deps.is_empty()
-                    && cond_deps
+                let deps_changed = !existing.cond_deps.is_empty()
+                    && existing
+                        .cond_deps
                         .iter()
                         .any(|(slot, sig)| slot_sig(&item.state, *slot) != *sig);
                 if deps_changed {
+                    sd_scratch.clear();
                     let mut sd = SiteDec {
                         ctx: &mut builder,
                         cols: &cols,
@@ -4466,36 +4520,30 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                         disp_id,
                         sp: item.sp,
                         pc_cur: pc as i64,
-                        env: HashMap::new(),
+                        env: &mut sd_scratch.env,
                         out_ops: Vec::new(),
                         term: None,
                         next_sp: None,
-                        written_slots: HashSet::new(),
-                        local_consts: HashMap::new(),
-                        local_truthy: HashMap::new(),
-                        slot_origin: HashMap::new(),
-                        pending_pack_locals: HashSet::new(),
-                        cond_dep_slots: HashSet::new(),
+                        written_slots: &mut sd_scratch.written_slots,
+                        local_consts: &mut sd_scratch.local_consts,
+                        local_truthy: &mut sd_scratch.local_truthy,
+                        slot_origin: &mut sd_scratch.slot_origin,
+                        pending_pack_locals: &mut sd_scratch.pending_pack_locals,
+                        cond_dep_slots: &mut sd_scratch.cond_dep_slots,
                         disable_static_cond: true,
                         disable_state_consts: true,
                     };
                     if let Ok(new_term) = sd.decode_handler(&ast.stmts) {
                         let new_ops = std::mem::take(&mut sd.out_ops);
-                        let replaced = if let Some(site) = decoded.get_mut(&(disp_id, pc, item.sp)) {
-                            site.ops = new_ops.clone();
-                            site.term = new_term.clone();
+                        if let Some(site) = decoded.get_mut(&(disp_id, pc, item.sp)) {
+                            site.ops = new_ops;
+                            site.term = new_term;
                             site.cond_deps.clear();
-                            true
-                        } else {
-                            false
-                        };
-                        if replaced {
-                            term = new_term;
-                            existing_ops = new_ops;
                         }
                     }
                 }
-                for op in &existing_ops {
+                let site_ref = &decoded[&(disp_id, pc, item.sp)];
+                for op in &site_ref.ops {
                     step_const_prop(
                         op,
                         &mut item.state,
@@ -4507,18 +4555,15 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                         builder.outer,
                     );
                 }
-                let (next_item, term_act) = transition_stack_term(
-                    term,
-                    &item,
+                let term_act = transition_stack_term(
+                    &site_ref.term,
+                    &mut item,
                     &mut builder,
                     &mut jump_targets,
                     &mut queue,
                 );
                 match term_act {
-                    StackTermAction::Continue => {
-                        item = next_item;
-                        continue;
-                    }
+                    StackTermAction::Continue => continue,
                     StackTermAction::Stop => break,
                 }
             }
@@ -4555,6 +4600,7 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                 .or_default()
                 .insert(state_fingerprint(&item.state, item.keys));
             let (decode_res, out_ops, term, dep_slots) = {
+                sd_scratch.clear();
                 let mut sd = SiteDec {
                     ctx: &mut builder,
                     cols: &cols,
@@ -4563,16 +4609,16 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                     disp_id,
                     sp: item.sp,
                     pc_cur: pc as i64,
-                    env: HashMap::new(),
+                    env: &mut sd_scratch.env,
                     out_ops: Vec::new(),
                     term: None,
                     next_sp: None,
-                    written_slots: HashSet::new(),
-                    local_consts: HashMap::new(),
-                    local_truthy: HashMap::new(),
-                    slot_origin: HashMap::new(),
-                    pending_pack_locals: HashSet::new(),
-                    cond_dep_slots: HashSet::new(),
+                    written_slots: &mut sd_scratch.written_slots,
+                    local_consts: &mut sd_scratch.local_consts,
+                    local_truthy: &mut sd_scratch.local_truthy,
+                    slot_origin: &mut sd_scratch.slot_origin,
+                    pending_pack_locals: &mut sd_scratch.pending_pack_locals,
+                    cond_dep_slots: &mut sd_scratch.cond_dep_slots,
                     disable_static_cond: false,
                     disable_state_consts: false,
                 };
@@ -4676,39 +4722,32 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                 }
                 _ => {}
             }
-            if !is_unlifted {
-                total_lifted += 1;
-            } else {
-                unlifted_cnt += 1;
-            }
+            let cur_sp = item.sp;
+            let action = transition_stack_term(
+                &site_term,
+                &mut item,
+                &mut builder,
+                &mut jump_targets,
+                &mut queue,
+            );
             decoded.insert(
-                (disp_id, pc, item.sp),
+                (disp_id, pc, cur_sp),
                 StackSite {
-                    ops: site_ops.clone(),
-                    term: site_term.clone(),
+                    ops: site_ops,
+                    term: site_term,
                     is_unlifted,
                     is_nop: false,
                     cond_deps,
                 },
             );
-            let (next_item, action) = transition_stack_term(
-                site_term,
-                &item,
-                &mut builder,
-                &mut jump_targets,
-                &mut queue,
-            );
             match action {
-                StackTermAction::Continue => {
-                    item = next_item;
-                    continue;
-                }
+                StackTermAction::Continue => continue,
                 StackTermAction::Stop => break,
             }
         }
     } // end while
-    total_lifted = decoded.values().filter(|s| !s.is_unlifted).count();
-    unlifted_cnt = decoded.values().filter(|s| s.is_unlifted).count();
+    let total_lifted = decoded.values().filter(|s| !s.is_unlifted).count();
+    let unlifted_cnt = decoded.values().filter(|s| s.is_unlifted).count();
     // Second pass: safely thread pop-jump sites whose every recorded incoming edge resolves
     // to one and the same target value.
     {
@@ -4999,39 +5038,42 @@ enum StackTermAction {
 }
 
 fn transition_stack_term(
-    term: StackRawTerm,
-    item: &StackWorkItem,
+    term: &StackRawTerm,
+    item: &mut StackWorkItem,
     builder: &mut StackBuilder<'_, '_>,
     jump_targets: &mut BTreeSet<SiteKey>,
     queue: &mut VecDeque<StackWorkItem>,
-) -> (StackWorkItem, StackTermAction) {
+) -> StackTermAction {
+    let cur_disp = item.disp_id;
+    let cur_pc = item.pc;
+    let cur_sp = item.sp;
     match term {
         StackRawTerm::Fallthrough { disp, pc, sp } => {
-            let mut next = item.clone();
-            next.disp_id = disp;
-            next.pc = pc;
-            next.sp = sp;
-            next.pred = None;
-            next.forward_depth += 1;
-            next.from = Some((item.disp_id, item.pc, item.sp));
-            if disp != item.disp_id {
-                next.keys = builder.keys_for_disp(item.disp_id, disp, item.keys);
+            if *disp != cur_disp {
+                item.keys = builder.keys_for_disp(cur_disp, *disp, item.keys);
             }
-            (next, StackTermAction::Continue)
+            item.disp_id = *disp;
+            item.pc = *pc;
+            item.sp = *sp;
+            item.pred = None;
+            item.forward_depth += 1;
+            item.from = Some((cur_disp, cur_pc, cur_sp));
+            StackTermAction::Continue
         }
         StackRawTerm::Jump { disp, pc, sp } => {
-            jump_targets.insert((disp, pc, sp));
+            jump_targets.insert((*disp, *pc, *sp));
+            let state = std::mem::take(&mut item.state);
             queue.push_back(StackWorkItem {
-                disp_id: disp,
-                pc,
-                sp,
-                keys: builder.keys_for_disp(item.disp_id, disp, item.keys),
-                state: item.state.clone(),
+                disp_id: *disp,
+                pc: *pc,
+                sp: *sp,
+                keys: builder.keys_for_disp(cur_disp, *disp, item.keys),
+                state,
                 pred: None,
                 forward_depth: 0,
-                from: Some((item.disp_id, item.pc, item.sp)),
+                from: Some((cur_disp, cur_pc, cur_sp)),
             });
-            (item.clone(), StackTermAction::Stop)
+            StackTermAction::Stop
         }
         StackRawTerm::CondJump {
             cond,
@@ -5040,31 +5082,31 @@ fn transition_stack_term(
         } => {
             jump_targets.insert((then_t.0, then_t.1, then_t.2));
             jump_targets.insert((else_t.0, else_t.1, else_t.2));
-            let mut then_state = item.state.clone();
-            refine_branch_cond(&mut then_state, &cond, true);
-            let mut else_state = item.state.clone();
-            refine_branch_cond(&mut else_state, &cond, false);
+            let mut then_state = std::mem::take(&mut item.state);
+            let mut else_state = then_state.clone();
+            refine_branch_cond(&mut then_state, cond, true);
+            refine_branch_cond(&mut else_state, cond, false);
             queue.push_back(StackWorkItem {
                 disp_id: then_t.0,
                 pc: then_t.1,
                 sp: then_t.2,
-                keys: builder.keys_for_disp(item.disp_id, then_t.0, item.keys),
+                keys: builder.keys_for_disp(cur_disp, then_t.0, item.keys),
                 state: then_state,
                 pred: None,
                 forward_depth: 0,
-                from: Some((item.disp_id, item.pc, item.sp)),
+                from: Some((cur_disp, cur_pc, cur_sp)),
             });
             queue.push_back(StackWorkItem {
                 disp_id: else_t.0,
                 pc: else_t.1,
                 sp: else_t.2,
-                keys: builder.keys_for_disp(item.disp_id, else_t.0, item.keys),
+                keys: builder.keys_for_disp(cur_disp, else_t.0, item.keys),
                 state: else_state,
                 pred: None,
                 forward_depth: 0,
-                from: Some((item.disp_id, item.pc, item.sp)),
+                from: Some((cur_disp, cur_pc, cur_sp)),
             });
-            (item.clone(), StackTermAction::Stop)
+            StackTermAction::Stop
         }
         StackRawTerm::ForNumStep {
             var_reg,
@@ -5073,36 +5115,36 @@ fn transition_stack_term(
         } => {
             jump_targets.insert((body_t.0, body_t.1, body_t.2));
             jump_targets.insert((exit_t.0, exit_t.1, exit_t.2));
-            let mut body_state = item.state.clone();
-            if let Some((_, Some(la))) = item.state.for_num_stack.last() {
-                body_state.set_abs(var_reg, la.clone());
+            let mut body_state = std::mem::take(&mut item.state);
+            if let Some((_, Some(la))) = body_state.for_num_stack.last().cloned() {
+                body_state.set_abs(*var_reg, la);
             } else {
-                body_state.invalidate(var_reg);
+                body_state.invalidate(*var_reg);
             }
             let mut exit_state = body_state.clone();
-            exit_state.invalidate(var_reg);
+            exit_state.invalidate(*var_reg);
             exit_state.for_num_stack.pop();
             queue.push_back(StackWorkItem {
                 disp_id: body_t.0,
                 pc: body_t.1,
                 sp: body_t.2,
-                keys: builder.keys_for_disp(item.disp_id, body_t.0, item.keys),
+                keys: builder.keys_for_disp(cur_disp, body_t.0, item.keys),
                 state: body_state,
                 pred: None,
                 forward_depth: 0,
-                from: Some((item.disp_id, item.pc, item.sp)),
+                from: Some((cur_disp, cur_pc, cur_sp)),
             });
             queue.push_back(StackWorkItem {
                 disp_id: exit_t.0,
                 pc: exit_t.1,
                 sp: exit_t.2,
-                keys: builder.keys_for_disp(item.disp_id, exit_t.0, item.keys),
+                keys: builder.keys_for_disp(cur_disp, exit_t.0, item.keys),
                 state: exit_state,
                 pred: None,
                 forward_depth: 0,
-                from: Some((item.disp_id, item.pc, item.sp)),
+                from: Some((cur_disp, cur_pc, cur_sp)),
             });
-            (item.clone(), StackTermAction::Stop)
+            StackTermAction::Stop
         }
         StackRawTerm::ForGenStep {
             base_reg,
@@ -5112,38 +5154,36 @@ fn transition_stack_term(
         } => {
             jump_targets.insert((body_t.0, body_t.1, body_t.2));
             jump_targets.insert((exit_t.0, exit_t.1, exit_t.2));
-            let mut body_state = item.state.clone();
-            for r in 0..3 { body_state.invalidate(base_reg + r); }
-            for r in &var_regs { body_state.invalidate(*r); }
+            let mut body_state = std::mem::take(&mut item.state);
+            for r in 0..3 { body_state.invalidate(*base_reg + r); }
+            for r in var_regs { body_state.invalidate(*r); }
             let exit_state = body_state.clone();
             queue.push_back(StackWorkItem {
                 disp_id: body_t.0,
                 pc: body_t.1,
                 sp: body_t.2,
-                keys: builder.keys_for_disp(item.disp_id, body_t.0, item.keys),
+                keys: builder.keys_for_disp(cur_disp, body_t.0, item.keys),
                 state: body_state,
                 pred: None,
                 forward_depth: 0,
-                from: Some((item.disp_id, item.pc, item.sp)),
+                from: Some((cur_disp, cur_pc, cur_sp)),
             });
             queue.push_back(StackWorkItem {
                 disp_id: exit_t.0,
                 pc: exit_t.1,
                 sp: exit_t.2,
-                keys: builder.keys_for_disp(item.disp_id, exit_t.0, item.keys),
+                keys: builder.keys_for_disp(cur_disp, exit_t.0, item.keys),
                 state: exit_state,
                 pred: None,
                 forward_depth: 0,
-                from: Some((item.disp_id, item.pc, item.sp)),
+                from: Some((cur_disp, cur_pc, cur_sp)),
             });
-            (item.clone(), StackTermAction::Stop)
+            StackTermAction::Stop
         }
-        StackRawTerm::Return(_) | StackRawTerm::TailCall { .. } => {
-            (item.clone(), StackTermAction::Stop)
-        }
+        StackRawTerm::Return(_) | StackRawTerm::TailCall { .. } => StackTermAction::Stop,
         StackRawTerm::IndirectJump { .. } | StackRawTerm::IndirectStackJump { .. } => {
-            (item.clone(), StackTermAction::Stop)
+            StackTermAction::Stop
         }
-        StackRawTerm::Unreachable => (item.clone(), StackTermAction::Stop),
+        StackRawTerm::Unreachable => StackTermAction::Stop,
     }
 }

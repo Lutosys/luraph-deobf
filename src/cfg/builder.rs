@@ -1,9 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
-use crate::deser::value::TableKeyVal;
+use crate::deser::value::{TableKeyVal, TableSnapshot};
 use crate::deser::{BuiltinId, ClosureTag, LuaTable, OuterEntryRole, ProtoId, RawProtoKind, Stage2Session, Val};
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::ir::{
     BasicBlock, BlockId, CallArgs, CallRets, ConstVal, IrBinOp, IrCond, IrFunc, IrModule, IrOp,
     IrUnOp, IrVal, ReturnVals, Terminator, UpvalCaptureSpec,
@@ -28,6 +30,39 @@ const MAX_FORWARD_DEPTH: u16 = 2048;
 const MAX_PROTOS_PER_MODULE: usize = 8192;
 const MAX_SINGLE_CONST_EVAL_STEPS: u64 = 6_000_000;
 const MAX_CONST_EVAL_STEPS_PER_MODULE: u64 = 60_000_000;
+
+pub(super) struct ConstPoolCache {
+    map: FxHashMap<(u64, i64), Vec<(Option<TableKeyVal>, Option<Val>)>>,
+}
+
+impl ConstPoolCache {
+    fn new() -> Self {
+        Self {
+            map: FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &(u64, i64, Option<TableKeyVal>)) -> Option<&Option<Val>> {
+        let bucket = self.map.get(&(key.0, key.1))?;
+        bucket.iter().find(|(t, _)| t == &key.2).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: (u64, i64, Option<TableKeyVal>), val: Option<Val>) {
+        let bucket = self.map.entry((key.0, key.1)).or_default();
+        if let Some(entry) = bucket.iter_mut().find(|(t, _)| t == &key.2) {
+            entry.1 = val;
+        } else {
+            bucket.push((key.2, val));
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_cid(&mut self, chunk_id: u64, cid: i64) {
+        self.map.remove(&(chunk_id, cid));
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CfgBuildStats {
@@ -154,9 +189,7 @@ pub struct PristineChunkSnapshot {
     pub div: Val,
     pub magic_xor: u32,
     pub cids: Vec<usize>,
-    pub off_array: Vec<Val>,
-    pub off_entries: Vec<(TableKeyVal, Val, Val)>,
-    pub off_index: HashMap<TableKeyVal, usize>,
+    pub off_snap: TableSnapshot,
     pub buf_bytes: Vec<u8>,
 }
 
@@ -212,14 +245,11 @@ pub fn snapshot_pristine_chunk(
     if !matches!(div, Val::Closure(_)) {
         return None;
     }
-    let (off_array, off_entries, off_index) = {
-        let ob = off_tbl.borrow();
-        (ob.array.clone(), ob.entries.clone(), ob.index.clone())
-    };
+    let off_snap = off_tbl.borrow().snapshot();
     let buf_bytes = buf_rc.borrow().clone();
     let buflen = buf_bytes.len();
     let mut cids = Vec::new();
-    for (i, v) in off_array.iter().enumerate() {
+    for (i, v) in off_snap.array.iter().enumerate() {
         if let Some(raw) = v.as_i64() {
             if raw >= buflen as i64 {
                 let dec = (raw as u32 ^ magic_xor) as usize;
@@ -235,9 +265,7 @@ pub fn snapshot_pristine_chunk(
         div,
         magic_xor,
         cids,
-        off_array,
-        off_entries,
-        off_index,
+        off_snap,
         buf_bytes,
     })
 }
@@ -291,7 +319,7 @@ fn pristine_cid_byte(pristine: &PristineChunkSnapshot, cid: i64) -> Option<u8> {
     if cid < 1 {
         return None;
     }
-    let raw = pristine.off_array.get((cid - 1) as usize)?.as_i64()?;
+    let raw = pristine.off_snap.array.get((cid - 1) as usize)?.as_i64()?;
     let buflen = pristine.buf_bytes.len() as i64;
     let off = if raw >= buflen {
         (raw as u32 ^ pristine.magic_xor) as usize
@@ -434,16 +462,8 @@ pub fn brute_instantiate_raw_descriptors<'a>(
     // Run seed attempts against the pristine chunk buffer/offset table (wrong seeds occasionally
     // trigger huge transient allocations when the buffer is already partially SMC-mutated).
     let saved_live_buf = pristine.buf_rc.borrow().clone();
-    let saved_live_off = {
-        let ob = pristine.off_tbl.borrow();
-        (ob.array.clone(), ob.entries.clone(), ob.index.clone())
-    };
-    {
-        let mut ob = pristine.off_tbl.borrow_mut();
-        ob.array = pristine.off_array.clone();
-        ob.entries = pristine.off_entries.clone();
-        ob.index = pristine.off_index.clone();
-    }
+    let saved_live_off = pristine.off_tbl.borrow().snapshot();
+    pristine.off_tbl.borrow_mut().restore(&pristine.off_snap);
     pristine.buf_rc.borrow_mut().copy_from_slice(&pristine.buf_bytes);
     let mut successes: Vec<(usize, usize, usize, usize, Vec<u8>)> = Vec::new();
     let saved_ev_max = session.evaluator.max_steps;
@@ -491,7 +511,8 @@ pub fn brute_instantiate_raw_descriptors<'a>(
             continue;
         }
         let raw_off = pristine
-            .off_array
+            .off_snap
+            .array
             .get(cid - 1)
             .and_then(|v| v.as_i64())
             .unwrap_or(-1);
@@ -516,7 +537,6 @@ pub fn brute_instantiate_raw_descriptors<'a>(
         for seed in seeds {
             {
                 let mut bb = pristine.buf_rc.borrow_mut();
-                bb[data_start..data_end].copy_from_slice(&orig_slice);
                 let e32 = seed.wrapping_mul(16_843_009);
                 let s8 = (seed & 0xFF) as u8;
                 let mut pos = data_start;
@@ -536,19 +556,19 @@ pub fn brute_instantiate_raw_descriptors<'a>(
                     bb[p] = orig_slice[p - data_start] ^ s8;
                 }
             }
-            let _ = pristine
+            pristine
                 .off_tbl
                 .borrow_mut()
-                .raw_set(Val::Num(cid as f64), Val::Num(dec_off as f64));
+                .raw_set_int(cid as i64, Val::Num(dec_off as f64));
             let idmap_id = session.evaluator.next_id();
             let mut idmap = LuaTable::new(idmap_id);
-            let _ = idmap.raw_set(Val::Num(1.0), Val::Num(cid as f64));
+            idmap.raw_set_int(1, Val::Num(cid as f64));
             let idmap_rc = Rc::new(RefCell::new(idmap));
             let fake_id = session.evaluator.next_id();
             let mut fake = LuaTable::new(fake_id);
-            let _ = fake.raw_set(Val::Num(-1.0), Val::Table(idmap_rc));
+            fake.raw_set_int(-1, Val::Table(idmap_rc));
             let cache_rc = Rc::new(RefCell::new(LuaTable::new(session.evaluator.next_id())));
-            let _ = fake.raw_set(Val::Num(-2.0), Val::Table(cache_rc.clone()));
+            fake.raw_set_int(-2, Val::Table(cache_rc.clone()));
             let fake_rc = Rc::new(RefCell::new(fake));
             let cap0 = session.evaluator.captured_protos.len();
             let call_res = match vm.as_mut() {
@@ -571,7 +591,8 @@ pub fn brute_instantiate_raw_descriptors<'a>(
                 let mut paired_t: Option<i64> = None;
                 if let Some(&tcid) = p_to_t.get(&(cid as i64)) {
                     let traw = pristine
-                        .off_array
+                        .off_snap
+                        .array
                         .get((tcid - 1) as usize)
                         .and_then(|v| v.as_i64())
                         .unwrap_or(-1);
@@ -675,12 +696,7 @@ pub fn brute_instantiate_raw_descriptors<'a>(
                 .raw_set(Val::Num(cid as f64), Val::Num(raw_off as f64));
         }
     }
-    {
-        let mut ob = pristine.off_tbl.borrow_mut();
-        ob.array = saved_live_off.0;
-        ob.entries = saved_live_off.1;
-        ob.index = saved_live_off.2;
-    }
+    pristine.off_tbl.borrow_mut().restore_owned(saved_live_off);
     *pristine.buf_rc.borrow_mut() = saved_live_buf;
     for (cid, dec_off, ds, de, slice) in successes {
         let _ = pristine
@@ -858,14 +874,13 @@ fn build_module_cfg_inner<'a>(
     let mut queued: HashSet<ProtoId> = HashSet::new();
     let mut proto_l2_args: HashMap<ProtoId, Vec<Val>> = HashMap::new();
     let mut init_keys_override: HashMap<ProtoId, [Option<u32>; 3]> = HashMap::new();
-    let mut decrypted_consts: HashSet<(u64, i64)> = HashSet::new();
+    let mut decrypted_consts: FxHashSet<(u64, i64)> = FxHashSet::default();
     // Map `(tbl_id, idx) -> is_timeout`: non-timeout errors may retry after SMC/relift,
     // while timeouts (`true`) are preserved across relift passes so huge/looping slots never stall twice.
-    let mut failed_consts: HashMap<(u64, usize), bool> = HashMap::new();
+    let mut failed_consts: FxHashMap<(u64, usize), bool> = FxHashMap::default();
     // Memoize M:cO(chunk, const_id, tag) across all PCs & protos sharing the same chunk;
     // `None` records a StepLimitExceeded timeout so sibling PCs sharing the same `const_id` skip it too.
-    let mut const_pool_cache: HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>> =
-        HashMap::new();
+    let mut const_pool_cache = ConstPoolCache::new();
 
     let mut root_seed_upvals: HashMap<ProtoId, HashMap<u32, UpvalKnown>> = HashMap::new();
     let mut root_seed_params: HashMap<ProtoId, HashMap<usize, i64>> = HashMap::new();
@@ -989,7 +1004,7 @@ fn build_module_cfg_inner<'a>(
         HashMap::new();
     let mut proto_param_known: HashMap<ProtoId, HashMap<usize, i64>> = HashMap::new();
     // Pristine pre-Pass-1 integer column snapshots so refinement passes never read corrupted SMC state!
-    let mut pristine_cols: HashMap<ProtoId, [Vec<i64>; 4]> = HashMap::new();
+    let mut pristine_cols: FxHashMap<ProtoId, [Vec<i64>; 4]> = FxHashMap::default();
     let mut prev_relift_summaries: HashMap<ProtoId, ProtoReturnSummary> = HashMap::new();
     let mut prev_relift_upvals: HashMap<ProtoId, HashMap<u32, UpvalKnown>> = HashMap::new();
     let mut prev_relift_params: HashMap<ProtoId, HashMap<usize, i64>> = HashMap::new();
@@ -1057,7 +1072,8 @@ fn build_module_cfg_inner<'a>(
                         &mut const_pool_cache,
                         &mut stats,
                     );
-                    if std::env::var("LURAPH_DBG_LIFT").is_ok() && (pid == root_pid || stats.smc_errors.len() != dbg_lift_err0) {
+                    static DBG_LIFT: OnceLock<bool> = OnceLock::new();
+                    if *DBG_LIFT.get_or_init(|| std::env::var("LURAPH_DBG_LIFT").is_ok()) && (pid == root_pid || stats.smc_errors.len() != dbg_lift_err0) {
                         eprintln!("[DBG LIFT] pass={} pid={} new_errs={} blocks={} lifted={} discovered={}", pass, pid, stats.smc_errors.len().saturating_sub(dbg_lift_err0), func.blocks.len(), func.total_instrs_lifted, discovered.len());
                     }
                     if pid != root_pid && bootstrap_ids.contains(&pid) {
@@ -1809,7 +1825,7 @@ fn snapshot_outer_consts(session: &Stage2Session) -> OuterConsts {
                     OuterField::Float(*n)
                 }
             }
-            Val::Str(s) => OuterField::Str(s.clone()),
+            Val::Str(s) => OuterField::Str(s.to_vec()),
             Val::Bool(b) => OuterField::Bool(*b),
             Val::Table(t) => {
                 let tt = t.borrow();
@@ -1917,7 +1933,7 @@ fn loop_counter_abs(init: i64, limit: i64, step: i64) -> Option<IntAbs> {
 /// Recognize a CFF loop counter computation `tbl[ka] + tbl[kb]` where the table is a
 /// 5-slot CFF loop-state table holding constant initial/step/limit fields.
 fn cff5_loop_counter_abs(
-    fields: &HashMap<i64, IntAbs>,
+    fields: &FxHashMap<i64, IntAbs>,
     key_a: i64,
     val_a: &IntAbs,
     key_b: i64,
@@ -1959,47 +1975,47 @@ fn cff5_loop_counter_abs(
 
 #[derive(Clone, Default)]
 struct RegState {
-    consts: HashMap<u32, i64>,
+    consts: FxHashMap<u32, i64>,
     /// Non-constant abstract integer ranges/value-sets (disjoint from `consts`).
-    abs: HashMap<u32, IntAbs>,
+    abs: FxHashMap<u32, IntAbs>,
     /// Active numeric `for` loops on this path: (base_reg, loop-variable value set/range)
     /// captured at `ForNumPrep` (before the loop body can overwrite the limit/step slots).
     for_num_stack: Vec<(u32, Option<IntAbs>)>,
     /// `table.create(5)` CFF numeric-loop state tables: table_id -> field key -> value union.
-    cff5_fields: HashMap<u32, HashMap<i64, IntAbs>>,
+    cff5_fields: FxHashMap<u32, FxHashMap<i64, IntAbs>>,
     /// Registers holding a load from a CFF loop-state table: reg -> (table_id, field key).
-    cff5_reg_src: HashMap<u32, (u32, i64)>,
+    cff5_reg_src: FxHashMap<u32, (u32, i64)>,
     /// Registers derived by `tbl[key_reg]` indexing: dst -> (table_id, key_reg).
-    table_key_dep: HashMap<u32, (u32, u32)>,
-    floats: HashMap<u32, f64>,
+    table_key_dep: FxHashMap<u32, (u32, u32)>,
+    floats: FxHashMap<u32, f64>,
     /// Conservative real-valued intervals for results of float arithmetic on abstract ranges.
-    fabs: HashMap<u32, (f64, f64)>,
-    truthy: HashMap<u32, bool>,
-    alias: HashMap<u32, u32>,
-    negated: HashMap<u32, u32>,
-    strs: HashMap<u32, Vec<u8>>,
-    known_fn: HashMap<u32, KnownFn>,
-    known_builtin: HashMap<u32, BuiltinId>,
-    val_type: HashMap<u32, RegType>,
-    proto_ref: HashMap<u32, ProtoId>,
-    table_id: HashMap<u32, u32>,
-    table_store: HashMap<u32, HashMap<i64, TableElem>>,
-    table_str_store: HashMap<u32, HashMap<Vec<u8>, TableElem>>,
-    table_lens: HashMap<u32, usize>,
-    obj_id: HashMap<u32, u32>,
-    obj_store: HashMap<u32, RegObj>,
+    fabs: FxHashMap<u32, (f64, f64)>,
+    truthy: FxHashMap<u32, bool>,
+    alias: FxHashMap<u32, u32>,
+    negated: FxHashMap<u32, u32>,
+    strs: FxHashMap<u32, Vec<u8>>,
+    known_fn: FxHashMap<u32, KnownFn>,
+    known_builtin: FxHashMap<u32, BuiltinId>,
+    val_type: FxHashMap<u32, RegType>,
+    proto_ref: FxHashMap<u32, ProtoId>,
+    table_id: FxHashMap<u32, u32>,
+    table_store: FxHashMap<u32, FxHashMap<i64, TableElem>>,
+    table_str_store: FxHashMap<u32, FxHashMap<Vec<u8>, TableElem>>,
+    table_lens: FxHashMap<u32, usize>,
+    obj_id: FxHashMap<u32, u32>,
+    obj_store: FxHashMap<u32, RegObj>,
     /// Registers known to hold a non-NaN value (safe for `r == r -> true` folding)
-    non_nan: HashSet<u32>,
+    non_nan: FxHashSet<u32>,
     /// Boolean result registers representing `(src_reg == const_val)` (`is_eq=true`) or `~=` (`is_eq=false`)
-    cmp_eq_const: HashMap<u32, (u32, ConstVal, bool)>,
+    cmp_eq_const: FxHashMap<u32, (u32, ConstVal, bool)>,
     /// Open upvalue captures owned by closures in registers: `closure_reg -> [(uv_slot_1based, open_reg)]`
-    closure_open_upvals: HashMap<u32, Vec<(u32, u32)>>,
+    closure_open_upvals: FxHashMap<u32, Vec<(u32, u32)>>,
     /// Registers currently open-captured by child closures along this path: `reg -> [(child_pid, s1)]`
-    captured_open: HashMap<u32, Vec<(ProtoId, u32)>>,
+    captured_open: FxHashMap<u32, Vec<(ProtoId, u32)>>,
     /// Active open upvalue cell ID per currently open-captured register along this path
-    active_open_cell: HashMap<u32, u32>,
+    active_open_cell: FxHashMap<u32, u32>,
     /// Count of writes to each register observed along this path (for post-capture finalization checks)
-    write_counts: HashMap<u32, usize>,
+    write_counts: FxHashMap<u32, usize>,
     /// True once the function's entry parameter `VarargLoad` has seeded `cur_param_consts`
     entry_params_seeded: bool,
     next_tid: u32,
@@ -2007,29 +2023,37 @@ struct RegState {
 
 impl RegState {
     fn invalidate(&mut self, r: u32) {
-        self.consts.remove(&r);
-        self.abs.remove(&r);
-        self.cff5_reg_src.remove(&r);
-        self.table_key_dep.remove(&r);
-        self.table_key_dep.retain(|_, &mut (_, kr)| kr != r);
-        self.floats.remove(&r);
-        self.fabs.remove(&r);
-        self.truthy.remove(&r);
-        self.strs.remove(&r);
-        self.known_fn.remove(&r);
-        self.known_builtin.remove(&r);
-        self.val_type.remove(&r);
-        self.proto_ref.remove(&r);
-        self.table_id.remove(&r);
-        self.obj_id.remove(&r);
-        self.alias.remove(&r);
-        self.negated.remove(&r);
-        self.non_nan.remove(&r);
-        self.cmp_eq_const.remove(&r);
-        self.closure_open_upvals.remove(&r);
-        self.alias.retain(|_, v| *v != r);
-        self.negated.retain(|_, v| *v != r);
-        self.cmp_eq_const.retain(|_, (src, _, _)| *src != r);
+        if !self.consts.is_empty() { self.consts.remove(&r); }
+        if !self.abs.is_empty() { self.abs.remove(&r); }
+        if !self.cff5_reg_src.is_empty() { self.cff5_reg_src.remove(&r); }
+        if !self.table_key_dep.is_empty() {
+            self.table_key_dep.remove(&r);
+            self.table_key_dep.retain(|_, &mut (_, kr)| kr != r);
+        }
+        if !self.floats.is_empty() { self.floats.remove(&r); }
+        if !self.fabs.is_empty() { self.fabs.remove(&r); }
+        if !self.truthy.is_empty() { self.truthy.remove(&r); }
+        if !self.strs.is_empty() { self.strs.remove(&r); }
+        if !self.known_fn.is_empty() { self.known_fn.remove(&r); }
+        if !self.known_builtin.is_empty() { self.known_builtin.remove(&r); }
+        if !self.val_type.is_empty() { self.val_type.remove(&r); }
+        if !self.proto_ref.is_empty() { self.proto_ref.remove(&r); }
+        if !self.table_id.is_empty() { self.table_id.remove(&r); }
+        if !self.obj_id.is_empty() { self.obj_id.remove(&r); }
+        if !self.alias.is_empty() {
+            self.alias.remove(&r);
+            self.alias.retain(|_, v| *v != r);
+        }
+        if !self.negated.is_empty() {
+            self.negated.remove(&r);
+            self.negated.retain(|_, v| *v != r);
+        }
+        if !self.non_nan.is_empty() { self.non_nan.remove(&r); }
+        if !self.cmp_eq_const.is_empty() {
+            self.cmp_eq_const.remove(&r);
+            self.cmp_eq_const.retain(|_, (src, _, _)| *src != r);
+        }
+        if !self.closure_open_upvals.is_empty() { self.closure_open_upvals.remove(&r); }
     }
 
     fn alloc_table(&mut self, r: u32) -> u32 {
@@ -2038,7 +2062,7 @@ impl RegState {
         self.next_tid = self.next_tid.wrapping_add(1);
         if self.table_store.len() < 128 {
             self.table_id.insert(r, tid);
-            self.table_store.insert(tid, HashMap::new());
+            self.table_store.insert(tid, FxHashMap::default());
             self.table_lens.insert(tid, 0);
         }
         self.truthy.insert(r, true);
@@ -2248,7 +2272,7 @@ struct WorkItem {
 /// Extract integer upvalue constants from a VM proto's Level-2 upvals table
 /// (cells -> storage[index]) for Stage-4 state tracking.
 fn extract_cap_upval_consts(
-    cap: &crate::deser::RawProtoCapture,
+    _cap: &crate::deser::RawProtoCapture,
     l2: &[Val],
     fac: &LiftedVmFactory,
 ) -> HashMap<u32, UpvalKnown> {
@@ -2388,11 +2412,11 @@ fn build_vm_proto_cfg<'b>(
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
     cur_param_consts: Option<&HashMap<usize, i64>>,
     observed_captures: &mut CaptureObs,
-    pristine_cols: &mut HashMap<ProtoId, [Vec<i64>; 4]>,
+    pristine_cols: &mut FxHashMap<ProtoId, [Vec<i64>; 4]>,
     proto_l2_args: &mut HashMap<ProtoId, Vec<Val>>,
-    decrypted_consts: &mut HashSet<(u64, i64)>,
-    failed_consts: &mut HashMap<(u64, usize), bool>,
-    const_pool_cache: &mut HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>>,
+    decrypted_consts: &mut FxHashSet<(u64, i64)>,
+    failed_consts: &mut FxHashMap<(u64, usize), bool>,
+    const_pool_cache: &mut ConstPoolCache,
     stats: &mut CfgBuildStats,
 ) -> (IrFunc, Vec<ProtoId>) {
     let roles = &factory.roles;
@@ -2419,11 +2443,10 @@ fn build_vm_proto_cfg<'b>(
             stats,
         );
     }
-    let dbg_cfg = std::env::var("LURAPH_DBG_CFG").is_ok() && proto_id == 45;
+    static DBG_CFG: OnceLock<bool> = OnceLock::new();
+    let dbg_cfg = *DBG_CFG.get_or_init(|| std::env::var("LURAPH_DBG_CFG").is_ok()) && proto_id == 45;
     let dbg_err0 = stats.smc_errors.len();
     let mut dbg_folded = 0usize;
-    let mut dbg_reg_single = 0usize;
-    let mut dbg_reg_multi = 0usize;
 
     // 1. Extract the 4 integer columns (plus live LuaTable handles so SMC syncs back for `Q[-1][pc]`!),
     //    and the 4 lazy constant column tables. Snapshot pristine pre-Pass-1 columns once per proto
@@ -2441,10 +2464,9 @@ fn build_vm_proto_cfg<'b>(
         }
     }
     let is_relift = pristine_cols.contains_key(&proto_id);
-    let pristine = pristine_cols
-        .entry(proto_id)
-        .or_insert_with(|| cols.clone())
-        .clone();
+    if !is_relift {
+        pristine_cols.insert(proto_id, cols.clone());
+    }
     let mut const_cols: [Option<Rc<RefCell<LuaTable>>>; 4] = [None, None, None, None];
     for c in 0..4 {
         if let Some(aidx) = roles.const_col_arg_idx[c] {
@@ -2527,16 +2549,18 @@ fn build_vm_proto_cfg<'b>(
     //    Iterates a bounded local fixed point (up to 5 passes) ONLY when a proto has `For*Step`
     //    loops and unresolved keys/unlifted ops, preserving loop-invariant (and inductively
     //    constant) registers across sequentially unlocked `ForNumStep`/`ForGenStep` loops.
-    let mut for_loop_written: HashMap<(u32, usize), (HashSet<u32>, bool)> = HashMap::new();
-    let mut prev_decoded_for: HashMap<(u32, usize), DecodedSite> = HashMap::new();
-    let mut decoded: HashMap<(u32, usize), DecodedSite> = HashMap::new();
+    let mut for_loop_written: FxHashMap<(u32, usize), (FxHashSet<u32>, bool)> = FxHashMap::default();
+    let mut prev_decoded_for: FxHashMap<(u32, usize), DecodedSite> = FxHashMap::default();
+    let mut decoded: FxHashMap<(u32, usize), DecodedSite> = FxHashMap::default();
     let mut jump_targets: BTreeSet<(u32, usize)> = BTreeSet::new();
     let mut discovered_protos: Vec<ProtoId> = Vec::new();
     let mut actual_entry: (u32, usize) = (init_disp, entry_pc);
 
     for local_pass in 0..5 {
         if is_relift || local_pass > 0 {
-            cols = pristine.clone();
+            if let Some(pcols) = pristine_cols.get(&proto_id) {
+                cols = pcols.clone();
+            }
             let max_len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
             if max_len > 1 {
                 sync_int_cols_to_tables(&cols, &int_col_tables, 1, max_len);
@@ -2550,12 +2574,12 @@ fn build_vm_proto_cfg<'b>(
         discovered_protos.clear();
         actual_entry = (init_disp, entry_pc);
 
-        let mut visited_states: HashSet<(u32, usize, [Option<u32>; 3])> = HashSet::new();
-        let mut indirect_targets: HashMap<(u32, usize), Vec<(i64, u32, usize)>> = HashMap::new();
-        let mut visit_counts: HashMap<(u32, usize), usize> = HashMap::new();
-        let mut xorshift_done: HashSet<usize> = HashSet::new();
+        let mut visited_states: FxHashSet<(u32, usize, [Option<u32>; 3])> = FxHashSet::default();
+        let mut indirect_targets: FxHashMap<(u32, usize), Vec<(i64, u32, usize)>> = FxHashMap::default();
+        let mut visit_counts: FxHashMap<(u32, usize), usize> = FxHashMap::default();
+        let mut xorshift_done: FxHashSet<usize> = FxHashSet::default();
         let mut xorshift_ranges: Vec<(usize, usize, usize, i32)> = Vec::new();
-        let mut xorshift_orig: HashMap<(usize, usize), [Vec<i64>; 4]> = HashMap::new();
+        let mut xorshift_orig: FxHashMap<(usize, usize), [Vec<i64>; 4]> = FxHashMap::default();
         let mut next_temp_reg: u32 = 100_000;
         let mut entry_locked = false;
         let mut had_for_step = false;
@@ -2796,7 +2820,8 @@ fn build_vm_proto_cfg<'b>(
                 } => {
                     if !xorshift_done.contains(&pc) {
                         if let Err(e) = resolve_seed(*seed_source, &cols, pc, item.keys) {
-                            if std::env::var("LURAPH_DBG_KEYS").is_ok() && proto_id == 45 {
+                            static DBG_KEYS_XS: OnceLock<bool> = OnceLock::new();
+                            if *DBG_KEYS_XS.get_or_init(|| std::env::var("LURAPH_DBG_KEYS").is_ok()) && proto_id == 45 {
                                 let regs: Vec<(u32, i64)> = item.state.consts.iter().map(|(&r, &v)| (r, v)).filter(|(r, _)| *r <= 24).collect();
                                 eprintln!("[DBG XS-FAIL] disp={} pc={} keys={:?} seed={:?} regs={:?}", disp_id, pc, item.keys, seed_source, regs);
                             }
@@ -3100,7 +3125,7 @@ fn build_vm_proto_cfg<'b>(
                         ));
                     } else {
                         if let Some(&cid) = cols[*const_id_col as usize].get(pc) {
-                            const_pool_cache.retain(|(ch, c, _), _| !(*ch == chunk_id && *c == cid));
+                            const_pool_cache.invalidate_cid(chunk_id, cid);
                         }
                         sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
                         stats.smc_lazy_xors += 1;
@@ -3531,7 +3556,8 @@ fn build_vm_proto_cfg<'b>(
                             observed_captures,
                             outer,
                         );
-                        if std::env::var("LURAPH_DBG_KEYS").is_ok() && proto_id == 45 {
+                        static DBG_KEYS_SK: OnceLock<bool> = OnceLock::new();
+                        if *DBG_KEYS_SK.get_or_init(|| std::env::var("LURAPH_DBG_KEYS").is_ok()) && proto_id == 45 {
                             if let IrOp::SetKey { key_idx, val } = op {
                                 let regs: Vec<(u32, i64)> = item.state.consts.iter().map(|(&r, &v)| (r, v)).filter(|(r, _)| *r <= 24).collect();
                                 eprintln!("[DBG SETKEY] disp={} pc={} key={} val={:?} -> keys={:?} regs={:?}", disp_id, pc, key_idx, val, item.keys, regs);
@@ -4024,7 +4050,7 @@ fn build_vm_proto_cfg<'b>(
             let next_written = compute_for_loop_written(&decoded);
             if !next_written.is_empty() && next_written != for_loop_written {
                 for_loop_written = next_written;
-                prev_decoded_for = decoded.clone();
+                std::mem::swap(&mut prev_decoded_for, &mut decoded);
                 continue;
             }
         }
@@ -4034,7 +4060,7 @@ fn build_vm_proto_cfg<'b>(
     // 6. Phase B: Partition decoded instructions into BasicBlocks at jump targets
     // Ensure entry block is ALWAYS BlockId(0)
     let mut block_starts: Vec<(u32, usize)> = Vec::new();
-    let mut start_to_bb: HashMap<(u32, usize), BlockId> = HashMap::new();
+    let mut start_to_bb: FxHashMap<(u32, usize), BlockId> = FxHashMap::default();
 
     if decoded.contains_key(&actual_entry) {
         start_to_bb.insert(actual_entry, 0);
@@ -4058,7 +4084,7 @@ fn build_vm_proto_cfg<'b>(
     for (bb_id, &(disp_id, start_pc)) in block_starts.iter().enumerate() {
         let mut bb_ops: Vec<(usize, IrOp)> = Vec::new();
         let mut cur = (disp_id, start_pc);
-        let mut seen_in_bb: HashSet<(u32, usize)> = HashSet::new();
+        let mut seen_in_bb: FxHashSet<(u32, usize)> = FxHashSet::default();
 
         let term = loop {
             if !seen_in_bb.insert(cur) {
@@ -4234,8 +4260,8 @@ struct InstCtx<'a, 'b> {
     session: &'a mut Stage2Session,
     vm: Option<&'a mut BootstrapVm<'b>>,
     proto_l2_args: &'a mut HashMap<ProtoId, Vec<Val>>,
-    failed_consts: &'a mut HashMap<(u64, usize), bool>,
-    const_pool_cache: &'a mut HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>>,
+    failed_consts: &'a mut FxHashMap<(u64, usize), bool>,
+    const_pool_cache: &'a mut ConstPoolCache,
     stats: &'a mut CfgBuildStats,
     discovered_protos: &'a mut Vec<ProtoId>,
     next_temp_reg: &'a mut u32,
@@ -4332,7 +4358,8 @@ impl<'a, 'b> InstCtx<'a, 'b> {
         match res {
             Ok(v) => {
                 self.stats.const_ok += 1;
-                if std::env::var("LURAPH_DBG_PROTO_CONST").is_ok() && matches!(&v, Val::Closure(_)) {
+                static DBG_PROTO_CONST: OnceLock<bool> = OnceLock::new();
+                if *DBG_PROTO_CONST.get_or_init(|| std::env::var("LURAPH_DBG_PROTO_CONST").is_ok()) && matches!(&v, Val::Closure(_)) {
                     if let Some((_, cid, _)) = &pool_key {
                         eprintln!("[DBG PROTOCONST] tbl={} idx={} cid={}", tbl_id, idx, cid);
                     }
@@ -4363,7 +4390,7 @@ impl<'a, 'b> InstCtx<'a, 'b> {
             Val::Nil => ConstVal::Nil,
             Val::Bool(b) => ConstVal::Bool(b),
             Val::Num(n) => ConstVal::Num(n),
-            Val::Str(s) => ConstVal::Str(s),
+            Val::Str(s) => ConstVal::Str(s.into_vec()),
             Val::Roblox(r) => ConstVal::Roblox(r),
             Val::Builtin(b) => ConstVal::Builtin(b),
             Val::Closure(c) => {
@@ -4871,7 +4898,8 @@ impl<'a, 'b> InstCtx<'a, 'b> {
                     Val::Closure(c) => self.closure_to_proto_id(c),
                     _ => None,
                 };
-                let dbg_nc_env = std::env::var("LURAPH_DBG_NEWCLOSURE").ok();
+                static DBG_NC_ENV: OnceLock<Option<String>> = OnceLock::new();
+                let dbg_nc_env = DBG_NC_ENV.get_or_init(|| std::env::var("LURAPH_DBG_NEWCLOSURE").ok());
                 let dbg_nc_want: Option<ProtoId> = dbg_nc_env.as_deref().and_then(|v| v.parse().ok());
                 let dbg_nc_all = dbg_nc_env.as_deref() == Some("ALL");
                 if let Some(_cpid) = child_pid {
@@ -5019,7 +5047,7 @@ impl<'a, 'b> InstCtx<'a, 'b> {
         term: &TmplTerm,
         disp_id: u32,
         fallthrough_pc: usize,
-        reg_consts: &HashMap<u32, i64>,
+        reg_consts: &FxHashMap<u32, i64>,
     ) -> RawEdgeTerm {
         match term {
             TmplTerm::Fallthrough => RawEdgeTerm::Fallthrough(disp_id, fallthrough_pc),
@@ -5202,7 +5230,7 @@ fn for_num_values_abs(start: &IntAbs, limit: &IntAbs, step: &IntAbs) -> Option<I
     }
 }
 
-fn resolve_i64(val: &IrVal, regs: &HashMap<u32, i64>, keys: &[Option<u32>; 3]) -> Option<i64> {
+fn resolve_i64(val: &IrVal, regs: &FxHashMap<u32, i64>, keys: &[Option<u32>; 3]) -> Option<i64> {
     match val {
         IrVal::Const(c) => c.as_i64(),
         IrVal::Reg(r) => regs.get(r).copied(),
@@ -6647,9 +6675,9 @@ fn score_decrypted_slice(
 }
 
 fn compute_for_loop_written(
-    decoded: &HashMap<(u32, usize), DecodedSite>,
-) -> HashMap<(u32, usize), (HashSet<u32>, bool)> {
-    let mut out = HashMap::new();
+    decoded: &FxHashMap<(u32, usize), DecodedSite>,
+) -> FxHashMap<(u32, usize), (FxHashSet<u32>, bool)> {
+    let mut out = FxHashMap::default();
     for (&hdr, site) in decoded {
         let (body_target, exit_target, seed_vars): ((u32, usize), (u32, usize), Vec<u32>) =
             match &site.term {
@@ -6672,9 +6700,9 @@ fn compute_for_loop_written(
                 }
                 _ => continue,
             };
-        let mut written: HashSet<u32> = seed_vars.into_iter().collect();
+        let mut written: FxHashSet<u32> = seed_vars.into_iter().collect();
         let mut has_tbl_write = false;
-        let mut visited: HashSet<(u32, usize)> = HashSet::new();
+        let mut visited: FxHashSet<(u32, usize)> = FxHashSet::default();
         let mut work: VecDeque<(u32, usize)> = VecDeque::new();
         if body_target != exit_target && body_target != hdr {
             visited.insert(body_target);
@@ -6763,11 +6791,11 @@ fn is_for_loop_inductive_const(
     exit_target: (u32, usize),
     target_reg: u32,
     expected_const: i64,
-    written: &HashSet<u32>,
+    written: &FxHashSet<u32>,
     has_tbl_write: bool,
     entry_state: &RegState,
     entry_keys: &[Option<u32>; 3],
-    prev_decoded: &HashMap<(u32, usize), DecodedSite>,
+    prev_decoded: &FxHashMap<(u32, usize), DecodedSite>,
     proto_summaries: &HashMap<ProtoId, ProtoReturnSummary>,
     cur_upvals: Option<&HashMap<u32, UpvalKnown>>,
     cur_param_consts: Option<&HashMap<usize, i64>>,
@@ -7875,7 +7903,7 @@ fn apply_op_to_state_inner(
                     let sz = args.first().and_then(|a| resolve_i64(a, &state.consts, keys));
                     let tid = state.alloc_table(*d);
                     if sz == Some(5) {
-                        state.cff5_fields.insert(tid, HashMap::new());
+                        state.cff5_fields.insert(tid, FxHashMap::default());
                     }
                 }
                 return;
@@ -9083,14 +9111,14 @@ fn sync_int_cols_to_tables(
             let mut tb = tbl.borrow_mut();
             let lim = end.min(cols[c].len());
             for p in start..lim {
-                let _ = tb.raw_set(Val::Num(p as f64), Val::Num(cols[c][p] as f64));
+                tb.raw_set_int(p as i64, Val::Num(cols[c][p] as f64));
             }
         }
     }
 }
 
 fn retarget_pred_edge(
-    decoded: &mut HashMap<(u32, usize), DecodedSite>,
+    decoded: &mut FxHashMap<(u32, usize), DecodedSite>,
     pred: PredEdge,
     new_target: (u32, usize),
 ) {

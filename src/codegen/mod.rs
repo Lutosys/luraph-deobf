@@ -4,12 +4,13 @@ use std::fmt::Write;
 use crate::cfg::CfgBuildStats;
 use crate::deser::value::fmt_num;
 use crate::deser::ProtoId;
+use crate::fast_hash::FxHashSet;
 use crate::ir::{IrBinOp, IrModule, IrUnOp};
 use crate::opt::{
     collect_mutated_upvals, infer_module_semantics, is_valid_luau_ident_bytes, optimize_func_with,
     OutCapture, OutExpr, OutLhs, OutStmt,
 };
-use crate::structurer::{is_vm_bootstrap_func, structure_func, StructuredFunc};
+use crate::structurer::{is_vm_bootstrap_func, structure_func_with_reserved, StructuredFunc};
 use crate::vm::LiftedVmFactory;
 
 mod rename;
@@ -60,7 +61,8 @@ pub fn emit_module_luau(
     // 2b. Run module-wide Roblox Full-API-Dump semantic type inference & event callback parameter naming
     let sem_map = infer_module_semantics(module);
 
-    // 3. Structure every kept function
+    // 3. Structure every kept function (sharing `proto_names` & pre-built reserved set across all funcs)
+    let reserved_names: FxHashSet<&str> = proto_names.values().map(|s| s.as_str()).collect();
     let mut structured: Vec<StructuredFunc> = Vec::new();
     let mut root_func: Option<StructuredFunc> = None;
     for (fi, f) in module.funcs.iter().enumerate() {
@@ -73,9 +75,19 @@ pub fn emit_module_luau(
         }
         let sem = sem_map.get(&f.proto_id);
         if f.proto_id == module.root_proto_id {
-            root_func = Some(structure_func(f, proto_names.clone(), sem));
+            root_func = Some(structure_func_with_reserved(
+                f,
+                &proto_names,
+                &reserved_names,
+                sem,
+            ));
         } else if opts.keep_bootstrap || !f.is_bootstrap {
-            structured.push(structure_func(f, proto_names.clone(), sem));
+            structured.push(structure_func_with_reserved(
+                f,
+                &proto_names,
+                &reserved_names,
+                sem,
+            ));
         }
     }
     structured.sort_by_key(|f| f.proto_id);

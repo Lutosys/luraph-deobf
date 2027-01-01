@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     pub stmts: Vec<Stmt>,
@@ -65,7 +67,7 @@ pub enum Expr {
     Vararg,
     Ident(String),
     Table(Vec<TableField>),
-    Func(FuncBody),
+    Func(Rc<FuncBody>),
     BinOp {
         op: BinOp,
         left: Box<Expr>,
@@ -109,12 +111,12 @@ pub enum Stmt {
     },
     LocalFunc {
         name: String,
-        body: FuncBody,
+        body: Rc<FuncBody>,
     },
     FuncDecl {
         name: Vec<String>,
         method: Option<String>,
-        body: FuncBody,
+        body: Rc<FuncBody>,
     },
     Assign {
         targets: Vec<Expr>,

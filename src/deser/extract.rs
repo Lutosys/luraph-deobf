@@ -66,11 +66,11 @@ pub fn classify_outer_table(
         if let Expr::Func(fb) = val.strip_parens() {
             if is_int_key && is_vm_factory(fb) {
                 roles.insert(key_str.clone(), OuterEntryRole::VmFactory);
-                vm_factories.insert(key_str, Rc::new(fb.clone()));
+                vm_factories.insert(key_str, Rc::clone(fb));
             } else if is_int_key && is_curried_native_closure(fb) {
                 let role = classify_curried_native(fb);
                 roles.insert(key_str.clone(), role);
-                native_factories.insert(key_str, Rc::new(fb.clone()));
+                native_factories.insert(key_str, Rc::clone(fb));
             } else if is_for_iter_helper(fb) {
                 roles.insert(key_str, OuterEntryRole::ForIterHelper);
             } else {

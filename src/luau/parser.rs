@@ -1,5 +1,7 @@
 use std::fmt;
 
+use std::rc::Rc;
+
 use super::ast::*;
 use super::lexer::{LexError, Lexer, Token, TokenKind};
 
@@ -181,7 +183,7 @@ impl Parser {
         if self.peek_kind() == &TokenKind::Function {
             self.advance();
             let name = self.expect_ident()?;
-            let body = self.parse_func_body()?;
+            let body = Rc::new(self.parse_func_body()?);
             return Ok(Stmt::LocalFunc { name, body });
         }
         let mut names = vec![self.expect_ident()?];
@@ -211,7 +213,7 @@ impl Parser {
         } else {
             None
         };
-        let body = self.parse_func_body()?;
+        let body = Rc::new(self.parse_func_body()?);
         Ok(Stmt::FuncDecl { name, method, body })
     }
 
@@ -471,7 +473,7 @@ impl Parser {
             TokenKind::LBrace => self.parse_table_ctor(),
             TokenKind::Function => {
                 self.advance();
-                let body = self.parse_func_body()?;
+                let body = Rc::new(self.parse_func_body()?);
                 Ok(Expr::Func(body))
             }
             TokenKind::If => self.parse_if_expr(),

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -43,8 +44,21 @@ pub fn arg_usize(args: &[Val], idx: usize, name: &str) -> Result<usize, EvalErro
 #[inline]
 pub fn arg_str(args: &[Val], idx: usize, name: &str) -> Result<Vec<u8>, EvalError> {
     match args.get(idx) {
-        Some(Val::Str(s)) => Ok(s.clone()),
+        Some(Val::Str(s)) => Ok(s.to_vec()),
         Some(Val::Num(_)) => Ok(args[idx].to_lua_string()),
+        _ => Err(EvalError::Runtime(format!(
+            "[string \"luraph\"]:1: invalid argument #{} to '{}' (string expected)",
+            idx + 1,
+            name
+        ))),
+    }
+}
+
+#[inline]
+pub fn arg_str_ref<'a>(args: &'a [Val], idx: usize, name: &str) -> Result<Cow<'a, [u8]>, EvalError> {
+    match args.get(idx) {
+        Some(Val::Str(s)) => Ok(Cow::Borrowed(s.as_slice())),
+        Some(Val::Num(_)) => Ok(Cow::Owned(args[idx].to_lua_string())),
         _ => Err(EvalError::Runtime(format!(
             "[string \"luraph\"]:1: invalid argument #{} to '{}' (string expected)",
             idx + 1,
@@ -111,10 +125,10 @@ pub fn call_builtin_hosted<'h>(
                 Err(EvalError::StepLimitExceeded) => Err(EvalError::StepLimitExceeded),
                 Err(EvalError::Yield(vs)) => Err(EvalError::Yield(vs)),
                 Err(EvalError::StackOverflow) => {
-                    Ok(vec![Val::Bool(false), Val::Str(b"[string \"luraph\"]:1: stack overflow".to_vec())])
+                    Ok(vec![Val::Bool(false), Val::str_from(b"[string \"luraph\"]:1: stack overflow".to_vec())])
                 }
                 Err(EvalError::Runtime(msg)) => {
-                    Ok(vec![Val::Bool(false), Val::Str(msg.into_bytes())])
+                    Ok(vec![Val::Bool(false), Val::str_from(msg.into_bytes())])
                 }
                 Err(EvalError::LuaErrorVal(v)) => Ok(vec![Val::Bool(false), v]),
             }
@@ -139,7 +153,7 @@ pub fn call_builtin_hosted<'h>(
                 Err(EvalError::Yield(vs)) => Err(EvalError::Yield(vs)),
                 Err(EvalError::StackOverflow) => {
                     let hres = ev
-                        .call_val_hosted(handler, vec![Val::Str(b"[string \"luraph\"]:1: stack overflow".to_vec())], host)
+                        .call_val_hosted(handler, vec![Val::str_from(b"[string \"luraph\"]:1: stack overflow".to_vec())], host)
                         .unwrap_or_else(|_| vec![Val::Nil]);
                     Ok(vec![
                         Val::Bool(false),
@@ -148,7 +162,7 @@ pub fn call_builtin_hosted<'h>(
                 }
                 Err(EvalError::Runtime(msg)) => {
                     let hres = ev
-                        .call_val_hosted(handler, vec![Val::Str(msg.into_bytes())], host)
+                        .call_val_hosted(handler, vec![Val::str_from(msg.into_bytes())], host)
                         .unwrap_or_else(|_| vec![Val::Nil]);
                     Ok(vec![
                         Val::Bool(false),
@@ -183,7 +197,7 @@ pub fn call_builtin_hosted<'h>(
                 let msg = args
                     .get(1)
                     .cloned()
-                    .unwrap_or_else(|| Val::Str(b"[string \"luraph\"]:1: assertion failed!".to_vec()));
+                    .unwrap_or_else(|| Val::str_from(b"[string \"luraph\"]:1: assertion failed!".to_vec()));
                 Err(EvalError::LuaErrorVal(msg))
             }
         }
@@ -191,13 +205,13 @@ pub fn call_builtin_hosted<'h>(
             let v = args.first().ok_or_else(|| {
                 EvalError::Runtime("[string \"luraph\"]:1: missing argument #1 to 'type'".into())
             })?;
-            Ok(vec![Val::Str(v.type_name().as_bytes().to_vec())])
+            Ok(vec![Val::str_from(v.type_name().as_bytes().to_vec())])
         }
         BuiltinId::Typeof => {
             let v = args.first().ok_or_else(|| {
                 EvalError::Runtime("[string \"luraph\"]:1: missing argument #1 to 'typeof'".into())
             })?;
-            Ok(vec![Val::Str(v.typeof_name().as_bytes().to_vec())])
+            Ok(vec![Val::str_from(v.typeof_name().as_bytes().to_vec())])
         }
         BuiltinId::Tonumber => {
             let v = args.first().cloned().ok_or_else(|| {
@@ -223,7 +237,7 @@ pub fn call_builtin_hosted<'h>(
                 Some(b) if (2..=36).contains(&b) => {
                     let s = match v {
                         Val::Str(s) => s,
-                        Val::Num(_) => v.to_lua_string(),
+                        Val::Num(_) => LuaStr::from(v.to_lua_string()),
                         _ => return Ok(vec![Val::Nil]),
                     };
                     let st = String::from_utf8_lossy(&s);
@@ -241,7 +255,7 @@ pub fn call_builtin_hosted<'h>(
                 EvalError::Runtime("[string \"luraph\"]:1: missing argument #1 to 'tostring'".into())
             })?;
             let ts = v.to_lua_string();
-            Ok(vec![Val::Str(ts)])
+            Ok(vec![Val::str_from(ts)])
         }
         BuiltinId::Select => {
             let sel = args.first().ok_or_else(|| EvalError::Runtime("select: missing arg".into()))?;
@@ -350,7 +364,7 @@ pub fn call_builtin_hosted<'h>(
             let mt = match v {
                 Val::Table(t) => t.borrow().metatable.clone().map(Val::Table).unwrap_or(Val::Nil),
                 Val::Userdata(_, _, _) | Val::Roblox(_) => {
-                    Val::Str(b"The metatable is locked".to_vec())
+                    Val::str_from(b"The metatable is locked".to_vec())
                 }
                 _ => Val::Nil,
             };
@@ -432,7 +446,7 @@ pub fn call_builtin_hosted<'h>(
         BuiltinId::BufferTostring => {
             let (_, b) = arg_buf(&args, 0, "buffer.tostring")?;
             let bytes = b.borrow().clone();
-            Ok(vec![Val::Str(bytes)])
+            Ok(vec![Val::str_from(bytes)])
         }
         BuiltinId::BufferLen => {
             let (_, b) = arg_buf(&args, 0, "buffer.len")?;
@@ -586,12 +600,12 @@ pub fn call_builtin_hosted<'h>(
             let sl = b
                 .get(off..off + cnt)
                 .ok_or_else(|| EvalError::Runtime("buffer.readstring oob".into()))?;
-            Ok(vec![Val::Str(sl.to_vec())])
+            Ok(vec![Val::str_from(sl.to_vec())])
         }
         BuiltinId::BufferWritestring => {
             let (_, b) = arg_buf(&args, 0, "buffer.writestring")?;
             let off = arg_usize(&args, 1, "buffer.writestring")?;
-            let s = arg_str(&args, 2, "buffer.writestring")?;
+            let s = arg_str_ref(&args, 2, "buffer.writestring")?;
             let cnt = args
                 .get(3)
                 .and_then(|v| v.as_num())
@@ -849,7 +863,7 @@ pub fn call_builtin_hosted<'h>(
             let mut tbl = LuaTable::new(id);
             let n = args.len();
             tbl.array = args;
-            tbl.raw_set(Val::Str(b"n".to_vec()), Val::Num(n as f64))
+            tbl.raw_set(Val::str_from(b"n".to_vec()), Val::Num(n as f64))
                 .map_err(EvalError::Runtime)?;
             Ok(vec![Val::Table(Rc::new(RefCell::new(tbl)))])
         }
@@ -877,7 +891,7 @@ pub fn call_builtin_hosted<'h>(
                 }
                 out.extend_from_slice(&tb.raw_get_int(k).to_lua_string());
             }
-            Ok(vec![Val::Str(out)])
+            Ok(vec![Val::str_from(out)])
         }
         BuiltinId::TableInsert => {
             let tbl = arg_table(&args, 0, "table.insert")?;
@@ -929,14 +943,7 @@ pub fn call_builtin_hosted<'h>(
         BuiltinId::TableClone => {
             let tbl = arg_table(&args, 0, "table.clone")?;
             let id = ev.next_id();
-            let tb = tbl.borrow();
-            let cloned = LuaTable {
-                id,
-                array: tb.array.clone(),
-                entries: tb.entries.clone(),
-                index: tb.index.clone(),
-                metatable: tb.metatable.clone(),
-            };
+            let cloned = tbl.borrow().clone_with_id(id);
             Ok(vec![Val::Table(Rc::new(RefCell::new(cloned)))])
         }
         BuiltinId::TableFind => {
@@ -961,7 +968,7 @@ pub fn call_builtin_hosted<'h>(
 
         // ---- string.* ----
         BuiltinId::StringByte => {
-            let s = arg_str(&args, 0, "string.byte")?;
+            let s = arg_str_ref(&args, 0, "string.byte")?;
             let len = s.len() as i64;
             let i = resolve_str_idx(args.get(1).and_then(|v| v.as_num()).unwrap_or(1.0) as i64, len);
             let j = resolve_str_idx(
@@ -985,10 +992,10 @@ pub fn call_builtin_hosted<'h>(
                 let n = arg_num(&args, i, "string.char")? as u32;
                 out.push((n & 0xFF) as u8);
             }
-            Ok(vec![Val::Str(out)])
+            Ok(vec![Val::str_from(out)])
         }
         BuiltinId::StringSub => {
-            let s = arg_str(&args, 0, "string.sub")?;
+            let s = arg_str_ref(&args, 0, "string.sub")?;
             let len = s.len() as i64;
             let i = resolve_str_idx(arg_num(&args, 1, "string.sub")? as i64, len).max(1);
             let j = resolve_str_idx(
@@ -997,16 +1004,16 @@ pub fn call_builtin_hosted<'h>(
             )
             .min(len);
             if i > j {
-                Ok(vec![Val::Str(Vec::new())])
+                Ok(vec![Val::str_from(Vec::new())])
             } else {
-                Ok(vec![Val::Str(s[(i - 1) as usize..j as usize].to_vec())])
+                Ok(vec![Val::str_from(s[(i - 1) as usize..j as usize].to_vec())])
             }
         }
         BuiltinId::StringRep => {
-            let s = arg_str(&args, 0, "string.rep")?;
+            let s = arg_str_ref(&args, 0, "string.rep")?;
             let n = arg_num(&args, 1, "string.rep")? as i64;
             if n <= 0 {
-                return Ok(vec![Val::Str(Vec::new())]);
+                return Ok(vec![Val::str_from(Vec::new())]);
             }
             let n = n as usize;
             let total = s.len().saturating_mul(n);
@@ -1017,29 +1024,29 @@ pub fn call_builtin_hosted<'h>(
             for _ in 0..n {
                 out.extend_from_slice(&s);
             }
-            Ok(vec![Val::Str(out)])
+            Ok(vec![Val::str_from(out)])
         }
         BuiltinId::StringLen => {
-            let s = arg_str(&args, 0, "string.len")?;
+            let s = arg_str_ref(&args, 0, "string.len")?;
             Ok(vec![Val::Num(s.len() as f64)])
         }
         BuiltinId::StringLower => {
             let mut s = arg_str(&args, 0, "string.lower")?;
             s.make_ascii_lowercase();
-            Ok(vec![Val::Str(s)])
+            Ok(vec![Val::str_from(s)])
         }
         BuiltinId::StringUpper => {
             let mut s = arg_str(&args, 0, "string.upper")?;
             s.make_ascii_uppercase();
-            Ok(vec![Val::Str(s)])
+            Ok(vec![Val::str_from(s)])
         }
         BuiltinId::StringReverse => {
             let mut s = arg_str(&args, 0, "string.reverse")?;
             s.reverse();
-            Ok(vec![Val::Str(s)])
+            Ok(vec![Val::str_from(s)])
         }
         BuiltinId::StringSplit => {
-            let s = arg_str(&args, 0, "string.split")?;
+            let s = arg_str_ref(&args, 0, "string.split")?;
             let sep = args
                 .get(1)
                 .map(|v| v.to_lua_string())
@@ -1047,17 +1054,17 @@ pub fn call_builtin_hosted<'h>(
             let id = ev.next_id();
             let mut tbl = LuaTable::new(id);
             if sep.is_empty() {
-                for &b in &s {
-                    tbl.array.push(Val::Str(vec![b]));
+                for &b in s.iter() {
+                    tbl.array.push(Val::str_from(vec![b]));
                 }
             } else {
                 let mut start = 0;
                 while start <= s.len() {
                     if let Some(rel) = find_subslice(&s[start..], &sep) {
-                        tbl.array.push(Val::Str(s[start..start + rel].to_vec()));
+                        tbl.array.push(Val::str_from(s[start..start + rel].to_vec()));
                         start += rel + sep.len();
                     } else {
-                        tbl.array.push(Val::Str(s[start..].to_vec()));
+                        tbl.array.push(Val::str_from(s[start..].to_vec()));
                         break;
                     }
                 }
@@ -1065,21 +1072,30 @@ pub fn call_builtin_hosted<'h>(
             Ok(vec![Val::Table(Rc::new(RefCell::new(tbl)))])
         }
         BuiltinId::StringGsub => {
-            let s = arg_str(&args, 0, "string.gsub")?;
-            let pat = arg_str(&args, 1, "string.gsub")?;
+            let s = arg_str_ref(&args, 0, "string.gsub")?;
+            let pat = arg_str_ref(&args, 1, "string.gsub")?;
             let repl = args.get(2).cloned().unwrap_or(Val::Nil);
             let max_n = args.get(3).and_then(|v| v.as_num()).map(|n| n as usize);
             // Fast path: single char class pattern `[...]` with table replacement (Luraph Base85 dict!)
             if let (Some(class_table), Val::Table(tbl)) = (parse_single_char_class(&pat), &repl) {
                 let tb = tbl.borrow();
+                let mut lut: [Option<Vec<u8>>; 256] = std::array::from_fn(|_| None);
+                for b in 0u8..=255 {
+                    if class_table[b as usize] {
+                        if let Some(v) = tb.raw_get_str_ref(&[b]) {
+                            if v.is_truthy() {
+                                lut[b as usize] = Some(v.to_lua_string());
+                            }
+                        }
+                    }
+                }
                 let mut out = Vec::with_capacity(s.len() * 2);
                 let mut count = 0usize;
-                for &b in &s {
+                for &b in s.iter() {
                     if class_table[b as usize] && max_n.map_or(true, |m| count < m) {
                         count += 1;
-                        let v = tb.raw_get_str(&[b]);
-                        if v.is_truthy() {
-                            out.extend_from_slice(&v.to_lua_string());
+                        if let Some(ref rep) = lut[b as usize] {
+                            out.extend_from_slice(rep);
                         } else {
                             out.push(b);
                         }
@@ -1087,14 +1103,14 @@ pub fn call_builtin_hosted<'h>(
                         out.push(b);
                     }
                 }
-                return Ok(vec![Val::Str(out), Val::Num(count as f64)]);
+                return Ok(vec![Val::str_from(out), Val::Num(count as f64)]);
             }
             // General pattern gsub
             lua_gsub(ev, &s, &pat, repl, max_n, host)
         }
         BuiltinId::StringFind => {
-            let s = arg_str(&args, 0, "string.find")?;
-            let pat = arg_str(&args, 1, "string.find")?;
+            let s = arg_str_ref(&args, 0, "string.find")?;
+            let pat = arg_str_ref(&args, 1, "string.find")?;
             let init = args.get(2).and_then(|v| v.as_num()).unwrap_or(1.0) as i64;
             let plain = args.get(3).map(|v| v.is_truthy()).unwrap_or(false);
             let start = (resolve_str_idx(init, s.len() as i64).max(1) - 1) as usize;
@@ -1112,7 +1128,7 @@ pub fn call_builtin_hosted<'h>(
             if let Some((a, b, caps)) = lua_pattern_search(&s, &pat, start) {
                 let mut out = vec![Val::Num((a + 1) as f64), Val::Num(b as f64)];
                 for c in caps {
-                    out.push(Val::Str(c));
+                    out.push(Val::str_from(c));
                 }
                 Ok(out)
             } else {
@@ -1120,8 +1136,8 @@ pub fn call_builtin_hosted<'h>(
             }
         }
         BuiltinId::StringMatch => {
-            let s = arg_str(&args, 0, "string.match")?;
-            let pat = arg_str(&args, 1, "string.match")?;
+            let s = arg_str_ref(&args, 0, "string.match")?;
+            let pat = arg_str_ref(&args, 1, "string.match")?;
             let init = args.get(2).and_then(|v| v.as_num()).unwrap_or(1.0) as i64;
             let start = (resolve_str_idx(init, s.len() as i64).max(1) - 1) as usize;
             if start > s.len() {
@@ -1129,22 +1145,28 @@ pub fn call_builtin_hosted<'h>(
             }
             if let Some((a, b, caps)) = lua_pattern_search(&s, &pat, start) {
                 if caps.is_empty() {
-                    Ok(vec![Val::Str(s[a..b].to_vec())])
+                    Ok(vec![Val::str_from(s[a..b].to_vec())])
                 } else {
-                    Ok(caps.into_iter().map(Val::Str).collect())
+                    Ok(caps.into_iter().map(Val::str_from).collect())
                 }
             } else {
                 Ok(vec![Val::Nil])
             }
         }
         BuiltinId::StringGmatch => {
-            let s = arg_str(&args, 0, "string.gmatch")?;
-            let pat = arg_str(&args, 1, "string.gmatch")?;
+            let s = match args.first() {
+                Some(Val::Str(ls)) => ls.clone(),
+                _ => LuaStr::from(arg_str(&args, 0, "string.gmatch")?),
+            };
+            let pat = match args.get(1) {
+                Some(Val::Str(ls)) => ls.clone(),
+                _ => LuaStr::from(arg_str(&args, 1, "string.gmatch")?),
+            };
             let id = ev.next_id();
             let mut st = LuaTable::new(id);
-            st.raw_set(Val::Num(1.0), Val::Str(s)).ok();
-            st.raw_set(Val::Num(2.0), Val::Str(pat)).ok();
-            st.raw_set(Val::Num(3.0), Val::Num(0.0)).ok();
+            st.raw_set_int(1, Val::Str(s));
+            st.raw_set_int(2, Val::Str(pat));
+            st.raw_set_int(3, Val::Num(0.0));
             Ok(vec![
                 Val::Builtin(BuiltinId::GmatchIter),
                 Val::Table(Rc::new(RefCell::new(st))),
@@ -1171,35 +1193,35 @@ pub fn call_builtin_hosted<'h>(
             }
             if let Some((a, b, caps)) = lua_pattern_search(&s, &pat, pos) {
                 let next_pos = if b > a { b } else { b + 1 };
-                st.borrow_mut().raw_set(Val::Num(3.0), Val::Num(next_pos as f64)).ok();
+                st.borrow_mut().raw_set_int(3, Val::Num(next_pos as f64));
                 if caps.is_empty() {
-                    Ok(vec![Val::Str(s[a..b].to_vec())])
+                    Ok(vec![Val::str_from(s[a..b].to_vec())])
                 } else {
-                    Ok(caps.into_iter().map(Val::Str).collect())
+                    Ok(caps.into_iter().map(Val::str_from).collect())
                 }
             } else {
                 Ok(vec![Val::Nil])
             }
         }
         BuiltinId::StringFormat => {
-            let fmt_bytes = arg_str(&args, 0, "string.format")?;
+            let fmt_bytes = arg_str_ref(&args, 0, "string.format")?;
             let out = lua_format(&fmt_bytes, &args[1..])?;
-            Ok(vec![Val::Str(out)])
+            Ok(vec![Val::str_from(out)])
         }
         BuiltinId::StringPack => {
-            let fmt = arg_str(&args, 0, "string.pack")?;
+            let fmt = arg_str_ref(&args, 0, "string.pack")?;
             let out = lua_pack(&fmt, &args[1..])?;
-            Ok(vec![Val::Str(out)])
+            Ok(vec![Val::str_from(out)])
         }
         BuiltinId::StringUnpack => {
-            let fmt = arg_str(&args, 0, "string.unpack")?;
-            let data = arg_str(&args, 1, "string.unpack")?;
+            let fmt = arg_str_ref(&args, 0, "string.unpack")?;
+            let data = arg_str_ref(&args, 1, "string.unpack")?;
             let pos = args.get(2).and_then(|v| v.as_num()).unwrap_or(1.0) as i64;
             let start = (resolve_str_idx(pos, data.len() as i64).max(1) - 1) as usize;
             lua_unpack(&fmt, &data, start)
         }
         BuiltinId::StringPacksize => {
-            let fmt = arg_str(&args, 0, "string.packsize")?;
+            let fmt = arg_str_ref(&args, 0, "string.packsize")?;
             Ok(vec![Val::Num(lua_packsize(&fmt)? as f64)])
         }
 
@@ -1310,7 +1332,7 @@ pub fn call_builtin_hosted<'h>(
                 },
                 _ => "dead",
             };
-            Ok(vec![Val::Str(st.as_bytes().to_vec())])
+            Ok(vec![Val::str_from(st.as_bytes().to_vec())])
         }
         BuiltinId::CoroutineClose => {
             if let Some(Val::ForCoro(c)) = args.first() {
@@ -1824,9 +1846,9 @@ fn lua_gsub<'h>(
                 }
                 Val::Closure(_) | Val::Builtin(_) => {
                     let fargs = if cap_vecs.is_empty() {
-                        vec![Val::Str(whole.to_vec())]
+                        vec![Val::str_from(whole.to_vec())]
                     } else {
-                        cap_vecs.into_iter().map(Val::Str).collect()
+                        cap_vecs.into_iter().map(Val::str_from).collect()
                     };
                     let res = ev.call_val_hosted(repl.clone(), fargs, host.as_deref_mut())?;
                     let v = res.into_iter().next().unwrap_or(Val::Nil);
@@ -1865,7 +1887,7 @@ fn lua_gsub<'h>(
             }
         }
     }
-    Ok(vec![Val::Str(out), Val::Num(count as f64)])
+    Ok(vec![Val::str_from(out), Val::Num(count as f64)])
 }
 
 fn lua_format(fmt: &[u8], args: &[Val]) -> Result<Vec<u8>, EvalError> {
@@ -2107,14 +2129,14 @@ fn lua_unpack(fmt: &[u8], data: &[u8], start: usize) -> Result<Vec<Val>, EvalErr
                     .get(pos..pos + sz)
                     .ok_or_else(|| EvalError::Runtime("string.unpack oob".into()))?;
                 pos += sz;
-                out.push(Val::Str(sl.to_vec()));
+                out.push(Val::str_from(sl.to_vec()));
             }
             b'z' => {
                 let nul = data[pos..]
                     .iter()
                     .position(|&b| b == 0)
                     .ok_or_else(|| EvalError::Runtime("string.unpack unterminated z".into()))?;
-                out.push(Val::Str(data[pos..pos + nul].to_vec()));
+                out.push(Val::str_from(data[pos..pos + nul].to_vec()));
                 pos += nul + 1;
             }
             other => {

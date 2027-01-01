@@ -17,7 +17,7 @@ use luraph_deobf::cfg::{
     PristineChunkSnapshot,
 };
 use luraph_deobf::codegen::{emit_module_luau, format_vm_isa_report, CodegenOptions};
-use luraph_deobf::deser::value::{LuaTable, TableKeyVal, Val};
+use luraph_deobf::deser::value::{LuaTable, TableSnapshot, Val};
 use luraph_deobf::deser::{deserialize_stage2, RawProtoKind};
 use luraph_deobf::deser::extract::classify_outer_table;
 use luraph_deobf::progress;
@@ -187,12 +187,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-type IntColSnapshot = Vec<(
-    Rc<RefCell<LuaTable>>,
-    Vec<Val>,
-    Vec<(TableKeyVal, Val, Val)>,
-    HashMap<TableKeyVal, usize>,
-)>;
+type IntColSnapshot = Vec<(Rc<RefCell<LuaTable>>, TableSnapshot)>;
 
 fn snapshot_proto_int_cols(
     session: &luraph_deobf::deser::Stage2Session,
@@ -205,19 +200,15 @@ fn snapshot_proto_int_cols(
     for c in 0..4 {
         let Some(aidx) = fac.roles.int_col_arg_idx[c] else { continue; };
         if let Some(Val::Table(tbl)) = cap.factory_args.get(aidx) {
-            let tb = tbl.borrow();
-            out.push((tbl.clone(), tb.array.clone(), tb.entries.clone(), tb.index.clone()));
+            out.push((tbl.clone(), tbl.borrow().snapshot()));
         }
     }
     out
 }
 
 fn restore_int_col_snapshot(snap: &IntColSnapshot) {
-    for (tbl, arr, entries, index) in snap {
-        let mut tb = tbl.borrow_mut();
-        tb.array = arr.clone();
-        tb.entries = entries.clone();
-        tb.index = index.clone();
+    for (tbl, ts) in snap {
+        tbl.borrow_mut().restore(ts);
     }
 }
 
@@ -688,11 +679,8 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
     let mut lifted_factories = analyze_all_vm_factories(&session.vm_factories, &session.outer_roles);
     let pristine_session = if !cli.no_unpack {
         progress::emit(30, "Stage 3: Resolving dynamic salts & dispatchers");
-        let mut p = session.deep_clone();
-        resolve_unknown_dyn_salts_and_disps(&mut p, &mut lifted_factories);
-        // Copy any resolved deferred outer-table builtins back into the active session too!
-        session = p.deep_clone();
-        Some(p)
+        resolve_unknown_dyn_salts_and_disps(&mut session, &mut lifted_factories);
+        Some(session.deep_clone())
     } else {
         None
     };

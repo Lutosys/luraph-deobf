@@ -436,14 +436,53 @@ pub struct LiftedDispatcher {
     pub handlers: HashMap<u32, VmHandlerSemantics>,
     pub default_handler: Option<VmHandlerSemantics>,
     pub nop_opcodes: HashSet<u32>,
+    /// Dense O(1) lookup table for opcodes `0..fast_handlers.len()` (up to 2048).
+    /// Populated by `rebuild_fast_handlers()` to avoid per-step SipHash lookups.
+    pub fast_handlers: Vec<Option<VmHandlerSemantics>>,
     /// Raw stack-VM handler ASTs (populated for `roles.is_stack_vm` factories).
     pub stack_handlers: HashMap<u32, HandlerAst>,
     pub stack_default_handler: Option<HandlerAst>,
 }
 
 impl LiftedDispatcher {
+    pub fn rebuild_fast_handlers(&mut self) {
+        let mut max_op: usize = 0;
+        let mut any_dense = false;
+        for &op in self.handlers.keys().chain(self.nop_opcodes.iter()) {
+            let u = op as usize;
+            if u < 2048 {
+                any_dense = true;
+                if u > max_op {
+                    max_op = u;
+                }
+            }
+        }
+        if !any_dense {
+            self.fast_handlers.clear();
+            return;
+        }
+        let mut table: Vec<Option<VmHandlerSemantics>> = vec![None; max_op + 1];
+        for &op in &self.nop_opcodes {
+            let u = op as usize;
+            if u < table.len() {
+                table[u] = Some(VmHandlerSemantics::Nop);
+            }
+        }
+        for (&op, h) in &self.handlers {
+            let u = op as usize;
+            if u < table.len() {
+                table[u] = Some(h.clone());
+            }
+        }
+        self.fast_handlers = table;
+    }
+
     #[inline]
     pub fn get_handler(&self, opcode: u32) -> Option<&VmHandlerSemantics> {
+        let u = opcode as usize;
+        if u < self.fast_handlers.len() {
+            return self.fast_handlers[u].as_ref().or(self.default_handler.as_ref());
+        }
         if let Some(h) = self.handlers.get(&opcode) {
             Some(h)
         } else if self.nop_opcodes.contains(&opcode) {
@@ -560,18 +599,18 @@ pub fn lift_vm_factory(
                 sem
             })
         };
-        dispatchers.insert(
+        let mut lifted_disp = LiftedDispatcher {
             disp_id,
-            LiftedDispatcher {
-                disp_id,
-                op_col: dinfo.op_col,
-                handlers: lifted_map,
-                default_handler,
-                nop_opcodes,
-                stack_handlers: stack_map,
-                stack_default_handler: stack_default,
-            },
-        );
+            op_col: dinfo.op_col,
+            handlers: lifted_map,
+            default_handler,
+            nop_opcodes,
+            fast_handlers: Vec::new(),
+            stack_handlers: stack_map,
+            stack_default_handler: stack_default,
+        };
+        lifted_disp.rebuild_fast_handlers();
+        dispatchers.insert(disp_id, lifted_disp);
     }
 
     Some(LiftedVmFactory {

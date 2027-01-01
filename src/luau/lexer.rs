@@ -244,8 +244,23 @@ impl<'a> Lexer<'a> {
         let start_pos = self.pos;
         self.pos += 1; // skip opening quote
         let mut out = Vec::new();
-        while self.pos < self.src.len() {
-            let b = self.src[self.pos];
+        let src = self.src;
+        while self.pos < src.len() {
+            let chunk_start = self.pos;
+            while self.pos < src.len() {
+                let b = src[self.pos];
+                if b == quote || b == b'\\' || b == b'\n' || b == b'\r' {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > chunk_start {
+                out.extend_from_slice(&src[chunk_start..self.pos]);
+            }
+            if self.pos >= src.len() {
+                break;
+            }
+            let b = src[self.pos];
             self.pos += 1;
             if b == quote {
                 return Ok(out);

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
 
 use luraph_deobf::deser::extract::{classify_outer_table, OuterEntryRole};
 use luraph_deobf::deser::value::{TableKeyVal, Val};
@@ -816,7 +815,7 @@ fn main() {
     }
     if std::env::var("DIAG_ONLY_CONST").is_ok() { return; }
     // Build cfg and report stats
-    let (module, npids, st) = luraph_deobf::cfg::builder::build_module_cfg_with_vm(&mut session, &lifted, Some((&mut vm45, &rep)), false);
+    let (module, _npids, st) = luraph_deobf::cfg::builder::build_module_cfg_with_vm(&mut session, &lifted, Some((&mut vm45, &rep)), false);
     println!("=== cfg without vm: funcs={} vm={} native={} blocks={} instrs={} unlifted={}", module.funcs.len(), st.vm_protos_lifted, st.native_protos_discovered, st.total_blocks, st.total_instrs, st.unlifted_instrs);
     println!("=== const stats: ok={} err={} timeout={} steps={} smc_errors={} smc_xs={} smc_dyn={} smc_lz={}", st.const_ok, st.const_err, st.const_timeout, st.const_eval_steps, st.smc_errors.len(), st.smc_xorshifts, st.smc_dyn_unpacks, st.smc_lazy_xors);
     for e in st.smc_errors.iter().take(40) { println!("  SMC_ERR {}", e); }

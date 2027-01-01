@@ -3,9 +3,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+use crate::fast_hash::FxHashMap;
 use crate::luau::ast::*;
 
 use super::builtins::{call_builtin_hosted, step_for_coro_hosted};
+use super::bytecode::{compile_func, exec_compiled, CompiledFunc};
 use super::value::*;
 
 #[derive(Debug, Clone)]
@@ -212,13 +214,13 @@ impl Frame {
 }
 
 pub struct Evaluator {
-    globals: HashMap<String, Val>,
-    next_obj_id: u64,
+    globals: FxHashMap<String, Val>,
+    pub(super) next_obj_id: u64,
     pub steps: u64,
     pub max_steps: u64,
     pub captured_protos: Vec<RawProtoCapture>,
     /// Map from curried/instance closure ID to captured ProtoId
-    pub closure_to_proto: HashMap<u64, ProtoId>,
+    pub closure_to_proto: FxHashMap<u64, ProtoId>,
     /// Optional guard: if set, halts before invoking any non-bootstrap user prototype
     pub halt_on_user_proto: bool,
     /// Set of outer-table keys classified as ChunkDecryptor or UserJitFactory
@@ -238,17 +240,24 @@ pub struct Evaluator {
     /// Outer table ID & whether it contains synthetic negative-slot `[consts[k]]` UserJitFactories.
     pub outer_table_id: u64,
     pub has_synth_native_factories: bool,
+    /// Lazily compiled bytecode cache keyed by `Rc::as_ptr(&FuncBody) as usize`
+    compiled_cache: FxHashMap<usize, Option<Rc<CompiledFunc>>>,
+    /// Per-closure cached resolved upvalues keyed by `(closure.id, func_ptr)`
+    pub(super) upval_resolve_cache: FxHashMap<u64, Rc<Vec<Option<Rc<RefCell<Val>>>>>>,
+    /// Reusable bytecode VM stacks (shared across recursive calls to avoid per-call allocations)
+    pub(super) bc_slots: Vec<Val>,
+    pub(super) bc_stack: Vec<Val>,
 }
 
 impl Evaluator {
     pub fn new(max_steps: u64) -> Self {
         let mut ev = Self {
-            globals: HashMap::new(),
+            globals: FxHashMap::default(),
             next_obj_id: 1,
             steps: 0,
             max_steps,
             captured_protos: Vec::new(),
-            closure_to_proto: HashMap::new(),
+            closure_to_proto: FxHashMap::default(),
             halt_on_user_proto: false,
             chunk_decryptor_keys: std::collections::HashSet::new(),
             user_jit_keys: std::collections::HashSet::new(),
@@ -260,6 +269,10 @@ impl Evaluator {
             chunk_tables: Vec::new(),
             outer_table_id: 0,
             has_synth_native_factories: false,
+            compiled_cache: FxHashMap::default(),
+            upval_resolve_cache: FxHashMap::default(),
+            bc_slots: Vec::with_capacity(256),
+            bc_stack: Vec::with_capacity(256),
         };
         ev.init_globals();
         ev
@@ -404,19 +417,23 @@ impl Evaluator {
             for &m in methods {
                 let full = format!("{}.{}", lib_name, m);
                 if let Some(bid) = BuiltinId::from_name(&full) {
-                    tbl.raw_set(Val::Str(m.as_bytes().to_vec()), Val::Builtin(bid))
-                        .ok();
+                    tbl.raw_set_str(LuaStr::from(m), Val::Builtin(bid));
                 }
             }
             if lib_name == "math" {
-                tbl.raw_set(Val::Str(b"huge".to_vec()), Val::Num(f64::INFINITY)).ok();
-                tbl.raw_set(Val::Str(b"pi".to_vec()), Val::Num(std::f64::consts::PI)).ok();
+                tbl.raw_set_str(LuaStr::from("huge"), Val::Num(f64::INFINITY));
+                tbl.raw_set_str(LuaStr::from("pi"), Val::Num(std::f64::consts::PI));
             }
             self.globals
                 .insert(lib_name.to_string(), Val::Table(Rc::new(RefCell::new(tbl))));
         }
-        self.globals.insert("_VERSION".into(), Val::Str(b"Luau".to_vec()));
+        self.globals.insert("_VERSION".into(), Val::str_from(b"Luau"));
         self.globals.insert("_G".into(), Val::EnvSentinel);
+    }
+
+    #[inline]
+    pub(super) fn tick_fast(&mut self) -> Result<(), EvalError> {
+        self.tick()
     }
 
     #[inline]
@@ -459,9 +476,25 @@ impl Evaluator {
         self.tick()?;
         match func {
             Val::Builtin(bid) => {
-                if let Some(h) = host.as_deref_mut() {
-                    if let Some(res) = h.call_builtin_hook(self, bid, args.clone()) {
-                        return res;
+                if matches!(
+                    bid,
+                    BuiltinId::Getfenv
+                        | BuiltinId::Pcall
+                        | BuiltinId::Xpcall
+                        | BuiltinId::StringGmatch
+                        | BuiltinId::CoroutineCreate
+                        | BuiltinId::CoroutineWrap
+                        | BuiltinId::CoroutineResume
+                        | BuiltinId::CoroutineYield
+                        | BuiltinId::CoroutineStatus
+                        | BuiltinId::CoroutineClose
+                        | BuiltinId::CoroutineRunning
+                        | BuiltinId::CoroutineIsyieldable
+                ) {
+                    if let Some(h) = host.as_deref_mut() {
+                        if let Some(res) = h.call_builtin_hook(self, bid, args.clone()) {
+                            return res;
+                        }
                     }
                 }
                 call_builtin_hosted(self, bid, args, host)
@@ -725,12 +758,79 @@ impl Evaluator {
         }
     }
 
+    pub(super) fn get_or_compile(&mut self, body: &Rc<FuncBody>) -> Option<Rc<CompiledFunc>> {
+        let key = Rc::as_ptr(body) as usize;
+        if let Some(cached) = self.compiled_cache.get(&key) {
+            return cached.clone();
+        }
+        let compiled = compile_func(body);
+        self.compiled_cache.insert(key, compiled.clone());
+        compiled
+    }
+
+    pub(super) fn maybe_synth_native_factory(&mut self, bv: Val, kv: Val) -> Val {
+        if let (Val::Table(t), Some(fid)) = (bv, kv.as_i64()) {
+            if t.borrow().id == self.outer_table_id && fid > 256 {
+                let stub_key = format!("__unresolved_jit_{}", fid);
+                let l3 = Rc::new(FuncBody {
+                    params: Vec::new(),
+                    is_vararg: true,
+                    body: Vec::new(),
+                });
+                let l2 = Rc::new(FuncBody {
+                    params: Vec::new(),
+                    is_vararg: true,
+                    body: vec![Stmt::Return(vec![Expr::Func(l3)])],
+                });
+                let l1 = Rc::new(FuncBody {
+                    params: Vec::new(),
+                    is_vararg: true,
+                    body: vec![Stmt::Return(vec![Expr::Func(l2)])],
+                });
+                let cid = self.next_id();
+                let stub_val = Val::Closure(Rc::new(Closure {
+                    id: cid,
+                    body: l1.clone(),
+                    upvals: Vec::new(),
+                    tag: Some(ClosureTag::NativeFactory(stub_key.clone())),
+                }));
+                self.native_factory_keys.insert(stub_key.clone(), l1);
+                self.user_jit_keys.insert(stub_key);
+                let _ = t.borrow_mut().raw_set(kv, stub_val.clone());
+                return stub_val;
+            }
+        }
+        Val::Nil
+    }
+
+    pub(super) fn get_global_only_hosted<'h>(
+        &mut self,
+        name: &str,
+        host: Option<&mut (dyn EvalHost + 'h)>,
+    ) -> Result<Val, EvalError> {
+        if let Some(v) = self.globals.get(name) {
+            return Ok(v.clone());
+        }
+        if let Some(h) = host {
+            if let Some(v) = h.get_global(self, name) {
+                return Ok(v);
+            }
+        }
+        Err(EvalError::EnvAccessAttempt(format!(
+            "read of non-sandbox global '{}'",
+            name
+        )))
+    }
+
     pub fn exec_closure_body_hosted<'h>(
         &mut self,
         c: &Closure,
         args: Vec<Val>,
         host: Option<&mut (dyn EvalHost + 'h)>,
     ) -> Result<Vec<Val>, EvalError> {
+        if let Some(cf) = self.get_or_compile(&c.body) {
+            return exec_compiled(self, &cf, c, &args, host);
+        }
         let param_len = c.body.params.len();
         let varargs = if c.body.is_vararg && args.len() > param_len {
             args[param_len..].to_vec()
@@ -790,7 +890,7 @@ impl Evaluator {
                 let id = self.next_id();
                 let closure = Val::Closure(Rc::new(Closure {
                     id,
-                    body: Rc::new(body.clone()),
+                    body: Rc::clone(body),
                     upvals,
                     tag: None,
                 }));
@@ -799,14 +899,17 @@ impl Evaluator {
             }
             Stmt::FuncDecl { name, method, body } => {
                 let upvals = frame.capture_upvals();
-                let mut fb = body.clone();
-                if method.is_some() {
+                let body_rc = if method.is_some() {
+                    let mut fb = (**body).clone();
                     fb.params.insert(0, "self".into());
-                }
+                    Rc::new(fb)
+                } else {
+                    Rc::clone(body)
+                };
                 let id = self.next_id();
                 let closure = Val::Closure(Rc::new(Closure {
                     id,
-                    body: Rc::new(fb),
+                    body: body_rc,
                     upvals,
                     tag: None,
                 }));
@@ -824,7 +927,7 @@ impl Evaluator {
                     for part in &name[1..name.len() - 1] {
                         cur = self.index_get_hosted(
                             cur,
-                            Val::Str(part.as_bytes().to_vec()),
+                            Val::str_from(part.as_str()),
                             host.as_deref_mut(),
                         )?;
                     }
@@ -832,13 +935,13 @@ impl Evaluator {
                         if name.len() > 1 {
                             cur = self.index_get_hosted(
                                 cur,
-                                Val::Str(name.last().unwrap().as_bytes().to_vec()),
+                                Val::str_from(name.last().unwrap().as_str()),
                                 host.as_deref_mut(),
                             )?;
                         }
-                        m.as_bytes().to_vec()
+                        LuaStr::from(m.as_str())
                     } else {
-                        name.last().unwrap().as_bytes().to_vec()
+                        LuaStr::from(name.last().unwrap().as_str())
                     };
                     self.index_set_hosted(cur, Val::Str(last_key), closure, host)?;
                 }
@@ -872,7 +975,7 @@ impl Evaluator {
                             let b = self.eval_expr_one_hosted(frame, base, host.as_deref_mut())?;
                             resolved.push(ResolvedTarget::Index(
                                 b,
-                                Val::Str(field.as_bytes().to_vec()),
+                                Val::str_from(field.as_str()),
                             ));
                         }
                         _ => return Err(EvalError::Runtime("invalid assignment target".into())),
@@ -920,7 +1023,7 @@ impl Evaluator {
                     }
                     Expr::Field { base, field } => {
                         let b = self.eval_expr_one_hosted(frame, base, host.as_deref_mut())?;
-                        let k = Val::Str(field.as_bytes().to_vec());
+                        let k = Val::str_from(field.as_str());
                         let lhs = self.index_get_hosted(b.clone(), k.clone(), host.as_deref_mut())?;
                         let res = self.eval_binop_vals_hosted(binop, lhs, rhs, host.as_deref_mut())?;
                         self.index_set_hosted(b, k, res, host)?;
@@ -1141,16 +1244,16 @@ impl Evaluator {
                                 // Missing `[consts[k]] = UserJitFactory` slot invoked via `m[fid](...)`
                                 // during Chunk-2 deserialization: synthesize a harmless curried stub.
                                 let stub_key = format!("__unresolved_jit_{}", fid);
-                                let l3 = FuncBody {
+                                let l3 = Rc::new(FuncBody {
                                     params: Vec::new(),
                                     is_vararg: true,
                                     body: Vec::new(),
-                                };
-                                let l2 = FuncBody {
+                                });
+                                let l2 = Rc::new(FuncBody {
                                     params: Vec::new(),
                                     is_vararg: true,
                                     body: vec![Stmt::Return(vec![Expr::Func(l3)])],
-                                };
+                                });
                                 let l1 = Rc::new(FuncBody {
                                     params: Vec::new(),
                                     is_vararg: true,
@@ -1183,7 +1286,7 @@ impl Evaluator {
                 let b = self.eval_expr_one_hosted(frame, base, host.as_deref_mut())?;
                 let f = self.index_get_hosted(
                     b.clone(),
-                    Val::Str(method.as_bytes().to_vec()),
+                    Val::str_from(method.as_str()),
                     host.as_deref_mut(),
                 )?;
                 let mut a = Vec::with_capacity(args.len() + 1);
@@ -1210,7 +1313,7 @@ impl Evaluator {
             Expr::Nil => Ok(Val::Nil),
             Expr::Bool(b) => Ok(Val::Bool(*b)),
             Expr::Num(n) => Ok(Val::Num(*n)),
-            Expr::Str(s) => Ok(Val::Str(s.clone())),
+            Expr::Str(s) => Ok(Val::str_from(s.as_slice())),
             Expr::Vararg => Ok(frame.varargs.first().cloned().unwrap_or(Val::Nil)),
             Expr::Ident(name) => self.get_var_hosted(frame, name, host),
             Expr::Paren(inner) => self.eval_expr_one_hosted(frame, inner, host),
@@ -1219,7 +1322,7 @@ impl Evaluator {
                 let id = self.next_id();
                 Ok(Val::Closure(Rc::new(Closure {
                     id,
-                    body: Rc::new(fb.clone()),
+                    body: Rc::clone(fb),
                     upvals,
                     tag: None,
                 })))
@@ -1238,8 +1341,7 @@ impl Evaluator {
                         }
                         TableField::NameVal(name, v) => {
                             let vv = self.eval_expr_one_hosted(frame, v, host.as_deref_mut())?;
-                            tbl.raw_set(Val::Str(name.as_bytes().to_vec()), vv)
-                                .map_err(EvalError::Runtime)?;
+                            tbl.raw_set_str(LuaStr::from(name.as_str()), vv);
                         }
                         TableField::ArrayVal(v) => {
                             if fi == last_idx {
@@ -1310,7 +1412,7 @@ impl Evaluator {
             }
             Expr::Field { base, field } => {
                 let b = self.eval_expr_one_hosted(frame, base, host.as_deref_mut())?;
-                self.index_get_hosted(b, Val::Str(field.as_bytes().to_vec()), host)
+                self.index_get_hosted(b, Val::str_from(field.as_str()), host)
             }
             Expr::Call { .. } | Expr::MethodCall { .. } => {
                 let res = self.eval_expr_multi_hosted(frame, expr, host)?;
@@ -1591,7 +1693,7 @@ impl Evaluator {
             BinOp::Concat => {
                 let mut out = l.to_lua_string();
                 out.extend_from_slice(&r.to_lua_string());
-                Ok(Val::Str(out))
+                Ok(Val::str_from(out))
             }
             BinOp::Add
             | BinOp::Sub
@@ -1646,7 +1748,7 @@ impl Evaluator {
         for field in fields {
             let (key_val, key_str, val_expr) = match field {
                 TableField::NameVal(name, v) => {
-                    (Val::Str(name.as_bytes().to_vec()), name.clone(), v)
+                    (Val::str_from(name.as_str()), name.clone(), v)
                 }
                 TableField::KeyVal(k, v) => {
                     let kv = self.eval_expr_one_hosted(&mut frame, k, None)?;
@@ -1739,6 +1841,10 @@ impl Evaluator {
             chunk_tables,
             outer_table_id: self.outer_table_id,
             has_synth_native_factories: self.has_synth_native_factories,
+            compiled_cache: self.compiled_cache.clone(),
+            upval_resolve_cache: FxHashMap::default(),
+            bc_slots: Vec::with_capacity(256),
+            bc_stack: Vec::with_capacity(256),
         }
     }
 }
@@ -1746,11 +1852,11 @@ impl Evaluator {
 /// Cycle-safe deep cloner for Stage-2 pure-data graphs (`LuaTable`, `Val::Buf`, `Closure`, upval cells).
 #[derive(Default)]
 pub struct DeepCloner {
-    tables: HashMap<usize, Rc<RefCell<LuaTable>>>,
-    buffers: HashMap<usize, Rc<RefCell<Vec<u8>>>>,
-    upval_cells: HashMap<usize, Rc<RefCell<Val>>>,
-    closures: HashMap<usize, Rc<Closure>>,
-    for_coros: HashMap<usize, Rc<RefCell<ForCoroutine>>>,
+    tables: FxHashMap<usize, Rc<RefCell<LuaTable>>>,
+    buffers: FxHashMap<usize, Rc<RefCell<Vec<u8>>>>,
+    upval_cells: FxHashMap<usize, Rc<RefCell<Val>>>,
+    closures: FxHashMap<usize, Rc<Closure>>,
+    for_coros: FxHashMap<usize, Rc<RefCell<ForCoroutine>>>,
 }
 
 impl DeepCloner {
@@ -1767,17 +1873,13 @@ impl DeepCloner {
         let out = Rc::new(RefCell::new(LuaTable::new(id)));
         self.tables.insert(ptr, out.clone());
 
-        let (arr_orig, entries_orig, index_orig, mt_orig) = {
+        let (snap, mt_orig) = {
             let b = tbl.borrow();
-            (
-                b.array.clone(),
-                b.entries.clone(),
-                b.index.clone(),
-                b.metatable.clone(),
-            )
+            (b.snapshot(), b.metatable.clone())
         };
-        let array = arr_orig.iter().map(|v| self.clone_val(v)).collect();
-        let entries = entries_orig
+        let array = snap.array.iter().map(|v| self.clone_val(v)).collect();
+        let entries = snap
+            .entries
             .iter()
             .map(|(hk, kv, vv)| (hk.clone(), self.clone_val(kv), self.clone_val(vv)))
             .collect();
@@ -1786,7 +1888,9 @@ impl DeepCloner {
             let mut ob = out.borrow_mut();
             ob.array = array;
             ob.entries = entries;
-            ob.index = index_orig;
+            ob.int_index = snap.int_index;
+            ob.str_index = snap.str_index;
+            ob.other_index = snap.other_index;
             ob.metatable = metatable;
         }
         out

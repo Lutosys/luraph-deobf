@@ -4,6 +4,7 @@ pub mod typing;
 use std::collections::{HashMap, HashSet};
 
 use crate::deser::{BuiltinId, ProtoId};
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::ir::{
     BasicBlock, CallArgs, CallRets, ConstVal, IrBinOp, IrCond, IrFunc, IrOp, IrUnOp, IrVal,
     ReturnVals, Terminator, UpvalCaptureSpec,
@@ -13,6 +14,54 @@ pub use dataflow::{collect_mutated_upvals, optimize_func, optimize_func_with};
 pub use typing::{infer_module_semantics, FuncSemInfo};
 
 pub const MAX_REG_RANGE: u32 = 256;
+
+pub fn for_each_op_written_reg(op: &IrOp, mut f: impl FnMut(u32)) {
+    match op {
+        IrOp::Move { dst, .. }
+        | IrOp::LoadGlobal { dst, .. }
+        | IrOp::GetTable { dst, .. }
+        | IrOp::NewTable { dst }
+        | IrOp::BinOp { dst, .. }
+        | IrOp::UnOp { dst, .. }
+        | IrOp::PackRange { dst, .. }
+        | IrOp::PackSlice { dst, .. }
+        | IrOp::GetUpval { dst, .. }
+        | IrOp::GetUpvalTable { dst, .. }
+        | IrOp::NewClosure { dst, .. }
+        | IrOp::GetKey { dst, .. } => f(*dst),
+        IrOp::BuiltinCall { dst: Some(d), .. } => f(*d),
+        IrOp::MethodPrep { dst_base, .. } => {
+            f(*dst_base);
+            f(dst_base.saturating_add(1));
+        }
+        IrOp::Call { rets, .. } | IrOp::MethodCall { rets, .. } => match rets {
+            CallRets::None => {}
+            CallRets::Single(r) | CallRets::Pack(r) => f(*r),
+            CallRets::Multi(rs) => {
+                for &r in rs {
+                    f(r);
+                }
+            }
+            CallRets::Range { base, count } => {
+                let c = (*count).min(MAX_REG_RANGE);
+                for r in *base..base.saturating_add(c) {
+                    f(r);
+                }
+            }
+        },
+        IrOp::VarargLoad {
+            base_reg,
+            count,
+            pack_rest,
+        } => {
+            let c = (*count).min(MAX_REG_RANGE);
+            for r in *base_reg..base_reg.saturating_add(c + u32::from(*pack_rest)) {
+                f(r);
+            }
+        }
+        _ => {}
+    }
+}
 
 pub fn op_written_regs(op: &IrOp) -> Vec<u32> {
     match op {
@@ -460,31 +509,28 @@ impl PendingMap {
 
 /// Context-aware register naming (Roblox Full API Dump + dense sequential fallbacks) &
 /// single-use expression / pack-call / terminator folding for an `IrFunc`.
-pub struct FuncLowerState {
-    pub reg_names: HashMap<u32, String>,
-    pub used_names: HashSet<String>,
-    pub declared_regs: HashSet<u32>,
-    pub proto_names: HashMap<ProtoId, String>,
+pub struct FuncLowerState<'p> {
+    pub reg_names: FxHashMap<u32, String>,
+    pub used_names: FxHashSet<String>,
+    pub reserved_names: &'p FxHashSet<&'p str>,
+    pub declared_regs: FxHashSet<u32>,
+    pub proto_names: &'p HashMap<ProtoId, String>,
     pub param_names: Vec<String>,
     pub param_base: u32,
     pub is_vararg: bool,
     pub next_anon_id: u32,
 }
 
-impl FuncLowerState {
+impl<'p> FuncLowerState<'p> {
     pub fn build(
         func: &IrFunc,
-        proto_names: HashMap<ProtoId, String>,
+        proto_names: &'p HashMap<ProtoId, String>,
+        reserved_names: &'p FxHashSet<&'p str>,
         sem_info: Option<&FuncSemInfo>,
     ) -> Self {
-        let mut reg_names = HashMap::new();
-        let mut used_names = HashSet::new();
-        let mut declared_regs = HashSet::new();
-
-        // Reserve all module function names so locals never shadow helper functions
-        for fname in proto_names.values() {
-            used_names.insert(fname.clone());
-        }
+        let mut reg_names = FxHashMap::default();
+        let mut used_names = FxHashSet::default();
+        let mut declared_regs = FxHashSet::default();
 
         // Reserve parameter registers with resolved Roblox event names or `arg1..N`
         let param_base = find_param_base(func);
@@ -496,7 +542,7 @@ impl FuncLowerState {
                 .and_then(|si| si.param_names.get(i))
                 .cloned()
                 .unwrap_or_else(|| format!("arg{}", i + 1));
-            let unique = make_unique_ident(&raw_name, &mut used_names);
+            let unique = make_unique_ident(&raw_name, &mut used_names, reserved_names);
             param_names.push(unique.clone());
             reg_names.insert(r, unique);
             declared_regs.insert(r);
@@ -509,7 +555,7 @@ impl FuncLowerState {
             for r in hint_regs {
                 if !reg_names.contains_key(&r) {
                     if let Some(hint) = si.reg_hints.get(&r) {
-                        let unique = make_unique_ident(hint, &mut used_names);
+                        let unique = make_unique_ident(hint, &mut used_names, reserved_names);
                         reg_names.insert(r, unique);
                     }
                 }
@@ -519,6 +565,7 @@ impl FuncLowerState {
         Self {
             reg_names,
             used_names,
+            reserved_names,
             declared_regs,
             proto_names,
             param_names,
@@ -535,7 +582,7 @@ impl FuncLowerState {
         loop {
             let cand = format!("v{}", self.next_anon_id);
             self.next_anon_id += 1;
-            if self.used_names.insert(cand.clone()) {
+            if !self.reserved_names.contains(cand.as_str()) && self.used_names.insert(cand.clone()) {
                 self.reg_names.insert(r, cand.clone());
                 return cand;
             }
@@ -1952,7 +1999,7 @@ fn flush_pending_using(
     pending: &mut PendingMap,
     pending_packs: &mut PendingMap,
     stmts: &mut Vec<OutStmt>,
-    state: &mut FuncLowerState,
+    state: &mut FuncLowerState<'_>,
 ) {
     // Only resolve `wname` if `written_reg` already has a name or is actually in `pending`;
     // wait: calling `reg_names.get` avoids burning an anonymous `vN` ID if `written_reg` is never emitted!
@@ -1995,7 +2042,7 @@ fn flush_pending_using_upval(
     pending: &mut PendingMap,
     pending_packs: &mut PendingMap,
     stmts: &mut Vec<OutStmt>,
-    state: &mut FuncLowerState,
+    state: &mut FuncLowerState<'_>,
 ) {
     let drained = pending.drain_matching(|_, e| out_expr_uses_upval(e, uv));
     for (k, e) in drained {
@@ -2024,7 +2071,7 @@ fn flush_pending_on_table_write(
     pending: &mut PendingMap,
     pending_packs: &mut PendingMap,
     stmts: &mut Vec<OutStmt>,
-    state: &mut FuncLowerState,
+    state: &mut FuncLowerState<'_>,
 ) {
     let drained = pending.drain_matching(|_, e| out_expr_reads_table_or_call(e));
     for (k, e) in drained {
@@ -2041,7 +2088,7 @@ fn flush_pending_on_table_write(
 fn flush_packs_all(
     pending_packs: &mut PendingMap,
     stmts: &mut Vec<OutStmt>,
-    state: &mut FuncLowerState,
+    state: &mut FuncLowerState<'_>,
 ) {
     for (k, call_e) in pending_packs.drain_ordered() {
         let name = state.name_for_reg(k);
@@ -2060,7 +2107,7 @@ fn flush_all(
     pending: &mut PendingMap,
     pending_packs: &mut PendingMap,
     stmts: &mut Vec<OutStmt>,
-    state: &mut FuncLowerState,
+    state: &mut FuncLowerState<'_>,
 ) {
     for (k, e) in pending.drain_ordered() {
         let name = state.name_for_reg(k);
@@ -2214,7 +2261,11 @@ pub fn is_valid_luau_ident(s: &str) -> bool {
     chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn make_unique_ident(base: &str, used: &mut HashSet<String>) -> String {
+fn make_unique_ident(
+    base: &str,
+    used: &mut FxHashSet<String>,
+    reserved: &FxHashSet<&str>,
+) -> String {
     let sanitized: String = if is_valid_luau_ident(base) && !typing::is_reserved_global_name(base) {
         base.to_string()
     } else if let Some(s) = typing::sanitize_semantic_ident(base) {
@@ -2222,12 +2273,12 @@ fn make_unique_ident(base: &str, used: &mut HashSet<String>) -> String {
     } else {
         format!("_{}", base)
     };
-    if used.insert(sanitized.clone()) {
+    if !reserved.contains(sanitized.as_str()) && used.insert(sanitized.clone()) {
         return sanitized;
     }
     for i in 2..100_000 {
         let cand = format!("{}{}", sanitized, i);
-        if used.insert(cand.clone()) {
+        if !reserved.contains(cand.as_str()) && used.insert(cand.clone()) {
             return cand;
         }
     }

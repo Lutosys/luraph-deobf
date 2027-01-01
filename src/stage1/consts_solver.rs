@@ -22,6 +22,7 @@
 //! completely untouched (never guessed or fabricated).
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::deser::extract::expr_to_builtin;
 use crate::deser::BuiltinId;
@@ -573,7 +574,7 @@ fn field_func_body_mut(f: &mut TableField) -> Option<&mut FuncBody> {
         TableField::KeyVal(_, v) | TableField::NameVal(_, v) | TableField::ArrayVal(v) => v,
     };
     if let Expr::Func(fb) = strip_parens_mut(val) {
-        Some(fb)
+        Some(Rc::make_mut(fb))
     } else {
         None
     }
@@ -983,6 +984,7 @@ fn substitute_consts_in_jit_l2_header(
     let Expr::Func(l2) = strip_parens_mut(&mut vals[0]) else {
         return;
     };
+    let l2 = Rc::make_mut(l2);
     // Only substitute in the non-return Level-2 upvalue-unpacker statements (NOT inner user code!).
     let n = l2.body.len();
     if n > 1 {
@@ -1455,14 +1457,14 @@ fn solve_local_rules_in_stmts(
             }
             Stmt::LocalFunc { body, .. } | Stmt::FuncDecl { body, .. } => {
                 let mut l2 = local_bi.clone();
-                solve_local_rules_in_stmts(&mut body.body, consts_name, rt_var, known_builtins, &mut l2, solved);
+                solve_local_rules_in_stmts(&mut Rc::make_mut(body).body, consts_name, rt_var, known_builtins, &mut l2, solved);
             }
             Stmt::Local { values, .. } | Stmt::Assign { values, .. } | Stmt::Return(values) => {
                 for v in values {
                     if let Expr::Func(fb) = strip_parens_mut(v) {
                         let mut l2 = local_bi.clone();
                         solve_local_rules_in_stmts(
-                            &mut fb.body,
+                            &mut Rc::make_mut(fb).body,
                             consts_name,
                             rt_var,
                             known_builtins,
@@ -6472,7 +6474,7 @@ fn substitute_consts_in_stmts(
                 substitute_consts_in_stmts(body, consts_name, solved);
             }
             Stmt::LocalFunc { body, .. } | Stmt::FuncDecl { body, .. } => {
-                substitute_consts_in_stmts(&mut body.body, consts_name, solved);
+                substitute_consts_in_stmts(&mut Rc::make_mut(body).body, consts_name, solved);
             }
             Stmt::Break | Stmt::Continue => {}
         }
@@ -6537,7 +6539,7 @@ fn substitute_consts_in_expr(e: &mut Expr, consts_name: &str, solved: &HashMap<i
             }
             substitute_consts_in_expr(else_expr, consts_name, solved);
         }
-        Expr::Func(fb) => substitute_consts_in_stmts(&mut fb.body, consts_name, solved),
+        Expr::Func(fb) => substitute_consts_in_stmts(&mut Rc::make_mut(fb).body, consts_name, solved),
         _ => {}
     }
 }
@@ -6554,7 +6556,7 @@ pub mod test_support {
     fn parse_fn(src: &str) -> FuncBody {
         let chunk = parse(src.as_bytes()).expect("test snippet must parse");
         match chunk.stmts.into_iter().next() {
-            Some(Stmt::LocalFunc { body, .. }) | Some(Stmt::FuncDecl { body, .. }) => body,
+            Some(Stmt::LocalFunc { body, .. }) | Some(Stmt::FuncDecl { body, .. }) => (*body).clone(),
             other => panic!("expected function declaration, got {:?}", other),
         }
     }

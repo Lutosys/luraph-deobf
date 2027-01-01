@@ -2,6 +2,7 @@ pub mod cff;
 pub mod cfg;
 pub mod codegen;
 pub mod deser;
+pub mod fast_hash;
 pub mod ir;
 pub mod luau;
 pub mod opt;

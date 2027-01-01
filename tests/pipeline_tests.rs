@@ -1952,6 +1952,7 @@ fn test_score_decrypted_slice_anti_wipe_guard() {
             handlers,
             default_handler: None,
             nop_opcodes: [2u32].into_iter().collect(),
+            fast_handlers: Vec::new(),
             stack_handlers: HashMap::new(),
             stack_default_handler: None,
         },
@@ -1992,6 +1993,7 @@ fn test_score_decrypted_slice_anti_wipe_guard() {
             handlers: HashMap::new(),
             default_handler: Some(VmHandlerSemantics::Nop),
             nop_opcodes: HashSet::new(),
+            fast_handlers: Vec::new(),
             stack_handlers: HashMap::new(),
             stack_default_handler: None,
         },
@@ -2129,7 +2131,7 @@ fn test_stage2_session_deep_clone_isolation() {
     clone
         .outer_table
         .borrow_mut()
-        .raw_set(Val::Str(b"__deep_clone_probe".to_vec()), Val::Num(12345.0))
+        .raw_set(Val::str_from(b"__deep_clone_probe"), Val::Num(12345.0))
         .expect("probe set");
     assert!(
         matches!(base.outer_table.borrow().raw_get_str(b"__deep_clone_probe"), Val::Nil),
@@ -2166,7 +2168,7 @@ fn test_stage2_session_deep_clone_isolation() {
                 );
                 clone_tbl
                     .borrow_mut()
-                    .raw_set(Val::Str(b"__nested_probe".to_vec()), Val::Num(1.0))
+                    .raw_set(Val::str_from(b"__nested_probe"), Val::Num(1.0))
                     .expect("nested probe set");
                 assert!(
                     matches!(base_tbl.borrow().raw_get_str(b"__nested_probe"), Val::Nil),
