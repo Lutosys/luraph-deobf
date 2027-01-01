@@ -77,9 +77,9 @@ Deobfuscate an entire directory of `.lua` / `.luau` scripts in parallel:
 | `--dump-ir` | Print post-optimization IR to stdout and exit (single-file mode without `-o`), or write a `<stem>.ir.txt` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |
 | `-h, --help` | Print CLI usage. |
 
-### Optional Environment Variable
+### Stage-2.5 execution budget
 
-- `LURAPH_MAX_VM_STEPS`: Override the default `5_000_000` Stage-2.5 bootstrap VM step cap (for example, `LURAPH_MAX_VM_STEPS=10000000`).
+- The Stage-2.5 bootstrap VM no longer has a fixed `5_000_000`-step cutoff (`5,000,001` step-limit error); its step cap is effectively unlimited (`u64::MAX`). Bounded salt/dispatcher probes remain individually bounded.
 
 ## Output Notes
 

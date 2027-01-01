@@ -955,8 +955,17 @@ impl LuaTable {
                 }
             }
         }
-        let Some(tk) = key.to_table_key() else {
-            return Err("invalid table index".into());
+        let tk = match &key {
+            // A table can be used as its own key (`t[t] = v`). `to_table_key` would try to
+            // immutably borrow the table while we already hold a mutable borrow of it, so
+            // resolve that case via pointer identity and `self.id`.
+            Val::Table(t) if std::ptr::eq(RefCell::as_ptr(t), self as *const LuaTable) => {
+                TableKeyVal::Table(self.id)
+            }
+            _ => match key.to_table_key() {
+                Some(tk) => tk,
+                None => return Err("invalid table index".into()),
+            },
         };
         if let Some(&pos) = self.index.get(&tk) {
             self.entries[pos].2 = val;

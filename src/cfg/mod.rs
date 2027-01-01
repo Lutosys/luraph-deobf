@@ -3,7 +3,11 @@ pub mod smc;
 pub mod unicode_norm;
 
 pub use builder::{
-    build_module_cfg, build_module_cfg_with_hints, build_module_cfg_with_vm, CfgBuildStats,
+    build_extra_module_cfg, build_extra_module_cfg_with_hints, build_module_cfg,
+    build_module_cfg_with_hints, build_module_cfg_with_vm, build_module_cfg_with_vm_and_hints,
+    build_root_only_cfg_with_vm_hints, brute_instantiate_raw_descriptors, collect_probe_game_ids,
+    collect_probe_place_ids, count_remaining_proto_descriptors, remaining_proto_descriptor_cids,
+    snapshot_pristine_chunk, CfgBuildStats, PristineChunkSnapshot,
 };
 pub use smc::{apply_dynamic_unpack, apply_lazy_buf_xor, apply_xorshift29, resolve_seed};
 

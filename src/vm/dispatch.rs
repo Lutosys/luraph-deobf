@@ -770,6 +770,12 @@ fn emit_leaf_range(
     let cap_hi = if rng.lo == rng.hi {
         rng.hi
     } else {
+        if rng.hi > rng.lo + 8 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static __LC: AtomicUsize = AtomicUsize::new(0);
+            if __LC.fetch_add(1, Ordering::Relaxed) < 60 {
+            }
+        }
         rng.hi.min(rng.lo + 8)
     };
     for op in rng.lo..=cap_hi {

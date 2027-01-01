@@ -102,6 +102,13 @@ pub trait EvalHost {
 
     fn get_global(&mut self, ev: &mut Evaluator, name: &str) -> Option<Val>;
 
+    /// Optional permissive-probe proxy value. When set (dynamic closure-discovery probe),
+    /// indexing/calling missing nil values resolves to this callable/indexable proxy instead
+    /// of aborting the probe run.
+    fn probe_proxy(&self) -> Option<Val> {
+        None
+    }
+
     /// Resolve an index operation on a captured environment sentinel (e.g. `getfenv()` value
     /// that was produced before a host was attached). `None` lets the evaluator raise its
     /// sandbox EnvAccessAttempt error.
@@ -496,6 +503,15 @@ impl Evaluator {
             Val::EnvSentinel => Err(EvalError::EnvAccessAttempt(
                 "attempt to call EnvSentinel".into(),
             )),
+            Val::Nil => {
+                if let Some(p) = host.as_deref().and_then(|h| h.probe_proxy()) {
+                    Ok(vec![p])
+                } else {
+                    Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: attempt to call a nil value".into(),
+                    ))
+                }
+            }
             other => Err(EvalError::Runtime(format!(
                 "[string \"luraph\"]:1: attempt to call a {} value",
                 other.type_name()
@@ -1440,10 +1456,17 @@ impl Evaluator {
                 )))
             }
             other => {
+                let key_desc = match &key {
+                    Val::Str(b) => format!("Str({:?})", String::from_utf8_lossy(b)),
+                    other_key => format!("{:?}", other_key),
+                };
+                if let Some(p) = host.as_deref().and_then(|h| h.probe_proxy()) {
+                    return Ok(p);
+                }
                 Err(EvalError::Runtime(format!(
-                    "[string \"luraph\"]:1: attempt to index a {} value with {:?}",
+                    "[string \"luraph\"]:1: attempt to index a {} value with {}",
                     other.type_name(),
-                    key
+                    key_desc
                 )))
             }
         }
@@ -1513,10 +1536,15 @@ impl Evaluator {
                     key_desc
                 )))
             }
-            other => Err(EvalError::Runtime(format!(
-                "[string \"luraph\"]:1: attempt to index (write) a {} value",
-                other.type_name()
-            ))),
+            other => {
+                if host.as_deref().and_then(|h| h.probe_proxy()).is_some() {
+                    return Ok(());
+                }
+                Err(EvalError::Runtime(format!(
+                    "[string \"luraph\"]:1: attempt to index (write) a {} value",
+                    other.type_name()
+                )))
+            }
         }
     }
 

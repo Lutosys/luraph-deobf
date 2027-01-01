@@ -471,7 +471,6 @@ pub fn lift_vm_factory(
 ) -> Option<LiftedVmFactory> {
     let roles = analyze_vm_roles(factory_key, fb, outer_roles)?;
     let raw_disps = extract_dispatchers(fb, &roles);
-
     let mut dispatchers = HashMap::new();
     let mut total_handlers = 0usize;
     let mut lifted_handlers = 0usize;

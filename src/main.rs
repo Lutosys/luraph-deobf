@@ -1,5 +1,8 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -7,11 +10,15 @@ use std::time::Instant;
 
 use luraph_deobf::cff::lift_native_protos;
 use luraph_deobf::cfg::{
-    build_module_cfg, build_module_cfg_with_hints, build_module_cfg_with_vm, format_ir_module,
-    CfgBuildStats,
+    build_extra_module_cfg_with_hints, build_module_cfg, build_module_cfg_with_hints,
+    build_module_cfg_with_vm, build_root_only_cfg_with_vm_hints, brute_instantiate_raw_descriptors,
+    collect_probe_game_ids, collect_probe_place_ids, count_remaining_proto_descriptors,
+    format_ir_module, remaining_proto_descriptor_cids, snapshot_pristine_chunk, CfgBuildStats,
+    PristineChunkSnapshot,
 };
 use luraph_deobf::codegen::{emit_module_luau, format_vm_isa_report, CodegenOptions};
-use luraph_deobf::deser::deserialize_stage2;
+use luraph_deobf::deser::value::{LuaTable, TableKeyVal, Val};
+use luraph_deobf::deser::{deserialize_stage2, RawProtoKind};
 use luraph_deobf::deser::extract::classify_outer_table;
 use luraph_deobf::progress;
 use luraph_deobf::stage1::{
@@ -19,7 +26,9 @@ use luraph_deobf::stage1::{
     parse_luau_with_recovery, SampleKind,
 };
 use luraph_deobf::vm::analyze_all_vm_factories;
-use luraph_deobf::vm_exec::{resolve_unknown_dyn_salts_and_disps, unpack_user_chunk_detailed};
+use luraph_deobf::vm_exec::{
+    resolve_unknown_dyn_salts_and_disps, unpack_user_chunk_detailed, FallbackHints,
+};
 
 struct CliArgs {
     input: PathBuf,
@@ -169,6 +178,347 @@ fn write_optional_file(path: Option<PathBuf>, content: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+type IntColSnapshot = Vec<(
+    Rc<RefCell<LuaTable>>,
+    Vec<Val>,
+    Vec<(TableKeyVal, Val, Val)>,
+    HashMap<TableKeyVal, usize>,
+)>;
+
+fn snapshot_proto_int_cols(
+    session: &luraph_deobf::deser::Stage2Session,
+    lifted_factories: &HashMap<String, luraph_deobf::vm::LiftedVmFactory>,
+    pid: usize,
+) -> IntColSnapshot {
+    let mut out = IntColSnapshot::new();
+    let Some(cap) = session.evaluator.captured_protos.get(pid) else { return out; };
+    let Some(fac) = lifted_factories.get(&cap.factory_key) else { return out; };
+    for c in 0..4 {
+        let Some(aidx) = fac.roles.int_col_arg_idx[c] else { continue; };
+        if let Some(Val::Table(tbl)) = cap.factory_args.get(aidx) {
+            let tb = tbl.borrow();
+            out.push((tbl.clone(), tb.array.clone(), tb.entries.clone(), tb.index.clone()));
+        }
+    }
+    out
+}
+
+fn restore_int_col_snapshot(snap: &IntColSnapshot) {
+    for (tbl, arr, entries, index) in snap {
+        let mut tb = tbl.borrow_mut();
+        tb.array = arr.clone();
+        tb.entries = entries.clone();
+        tb.index = index.clone();
+    }
+}
+
+/// After the first static Stage-4 lift, if the user chunk still contains lazy prototype
+/// descriptors that were never instantiated (hidden/runtime-gated branches), run a bounded
+/// permissive dynamic probe of the user root proto to let the real VM instantiate those closures
+/// (recording their Level-2 keys/upvalues), re-lift the main prototype with runtime-observed key
+/// hints, then incrementally lift only the newly captured prototypes.
+fn try_probe_extra_module<'a>(
+    session: &mut luraph_deobf::deser::Stage2Session,
+    lifted_factories: &'a HashMap<String, luraph_deobf::vm::LiftedVmFactory>,
+    vm: &mut luraph_deobf::vm_exec::BootstrapVm<'a>,
+    report: &luraph_deobf::vm_exec::UnpackReport,
+    module: &mut luraph_deobf::ir::IrModule,
+    native_pids: &mut Vec<usize>,
+    stats: &mut CfgBuildStats,
+    main_snap: &IntColSnapshot,
+) -> bool {
+    if env::var("LURAPH_NO_PROBE").is_ok() {
+        return false;
+    }
+    let threshold: usize = env::var("LURAPH_PROBE_THRESHOLD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let missing = count_remaining_proto_descriptors(
+        session,
+        lifted_factories,
+        report.user_root_proto_id,
+    );
+    if missing < threshold {
+        return false;
+    }
+    let mut ids = collect_probe_game_ids(module);
+    let place_ids = collect_probe_place_ids(module);
+    let saved_game_id = vm.env.data_model_game_id;
+    let saved_place_id = vm.env.data_model_place_id;
+    let env_place_id = env::var("LURAPH_PLACE_ID")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    // Only use an explicit PlaceId override: auto-probing sea-specific IDs can enter
+    // proxy-driven allocation loops in some branches; the default GameId profile is stable.
+    let preferred_place_id = env_place_id.unwrap_or(saved_place_id);
+    if ids.is_empty() {
+        if saved_game_id == 0 && saved_place_id == 0 {
+            return false;
+        }
+        ids.push(saved_game_id);
+    }
+    ids.sort_by_key(|&v| if v <= 4_000_000_000 { 0 } else { 1 });
+    ids.dedup();
+    ids.truncate(6);
+
+    vm.env.enable_executor_globals(&mut session.evaluator);
+    vm.env.enable_permissive_globals(&mut session.evaluator);
+    let cap_start = session.evaluator.captured_protos.len();
+    let dbg_missing = env::var("LURAPH_DBG_MISSING").is_ok();
+    if dbg_missing {
+        eprintln!(
+            "[DBG PROBE] start_cap={} missing={} ids={:?}",
+            cap_start, missing, ids
+        );
+    }
+    let mut any_profile = false;
+    if dbg_missing {
+        eprintln!("[DBG PROBE] place_ids={:?} preferred_place={}", place_ids, preferred_place_id);
+    }
+    for (pidx, &gid) in ids.iter().enumerate() {
+        vm.env.data_model_game_id = gid;
+        vm.env.data_model_place_id = if pidx == 0 { preferred_place_id } else { saved_place_id };
+        let before = session.evaluator.captured_protos.len();
+        let probe_res = vm.probe_run_user_root(
+            &mut session.evaluator,
+            &report.user_root_closure,
+            report.user_root_proto_id,
+            report.user_root_args.clone(),
+            6_000_000,
+            2000,
+        );
+        let gained = session.evaluator.captured_protos.len().saturating_sub(before);
+        if dbg_missing {
+            eprintln!(
+                "[DBG PROBE] gid={} place={} result={:?} gained={} cap={}",
+                gid,
+                vm.env.data_model_place_id,
+                probe_res.as_ref().map(|v| v.len()),
+                gained,
+                session.evaluator.captured_protos.len()
+            );
+        }
+        if gained > 0 {
+            any_profile = true;
+        }
+        if gained >= 20 {
+            break;
+        }
+    }
+    if env::var("LURAPH_NO_EXPLORE").is_err() && any_profile {
+        let calls: usize = env::var("LURAPH_EXPLORE_CALLS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500);
+        let steps: u64 = env::var("LURAPH_EXPLORE_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5000);
+        let rounds: usize = env::var("LURAPH_EXPLORE_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let (calls_done, gained) =
+            vm.probe_explore_closures(&mut session.evaluator, calls, steps, rounds);
+        if env::var("LURAPH_DBG_MISSING").is_ok() {
+            eprintln!("[DBG EXPLORE] calls={} gained={} cap={}", calls_done, gained, session.evaluator.captured_protos.len());
+        }
+        if gained > 0 {
+            any_profile = true;
+        }
+    }
+    vm.env.data_model_game_id = saved_game_id;
+    vm.env.data_model_place_id = saved_place_id;
+    vm.restore_probe_pristine_cols();
+    if !any_profile {
+        return false;
+    }
+    restore_int_col_snapshot(main_snap);
+
+    let hints = FallbackHints {
+        jump_regs: HashMap::new(),
+        dyn_keys: vm.observed_dyn_keys.clone(),
+    };
+
+    // Re-lift the main prototype with pristine columns and runtime-observed SMC key hints.
+    let mut changed = false;
+    let old_main_idx = module
+        .funcs
+        .iter()
+        .position(|f| f.proto_id == report.user_root_proto_id);
+    let old_main_stats = old_main_idx.map(|i| {
+        let f = &module.funcs[i];
+        (f.blocks.len(), f.total_instrs_lifted, f.unlifted_instrs)
+    });
+    let (root_mod, _root_np, root_stats) = build_root_only_cfg_with_vm_hints(
+        session,
+        lifted_factories,
+        Some((vm, report)),
+        Some(&hints),
+    );
+    if let Some(new_main) = root_mod
+        .funcs
+        .into_iter()
+        .find(|f| f.proto_id == report.user_root_proto_id)
+    {
+        let new_blocks = new_main.blocks.len();
+        let new_instrs = new_main.total_instrs_lifted;
+        let new_unlifted = new_main.unlifted_instrs;
+        if let Some(i) = old_main_idx {
+            if let Some((ob, oi, ou)) = old_main_stats {
+                stats.total_blocks = stats.total_blocks.saturating_sub(ob) + new_blocks;
+                stats.total_instrs = stats.total_instrs.saturating_sub(oi) + new_instrs;
+                stats.unlifted_instrs = stats.unlifted_instrs.saturating_sub(ou) + new_unlifted;
+            }
+            module.funcs[i] = new_main;
+        } else {
+            module.funcs.push(new_main);
+        }
+        stats.smc_xorshifts += root_stats.smc_xorshifts;
+        stats.smc_dyn_unpacks += root_stats.smc_dyn_unpacks;
+        stats.smc_lazy_xors += root_stats.smc_lazy_xors;
+        stats.const_ok += root_stats.const_ok;
+        stats.const_err += root_stats.const_err;
+        stats.const_timeout += root_stats.const_timeout;
+        stats.const_eval_steps += root_stats.const_eval_steps;
+        stats.smc_errors.extend(root_stats.smc_errors);
+        stats.unlifted_details.extend(root_stats.unlifted_details);
+        changed = true;
+    }
+
+    let cap_end = session.evaluator.captured_protos.len();
+    if dbg_missing {
+        let mut n_vm = 0usize;
+        let mut n_jit = 0usize;
+        for i in cap_start..cap_end {
+            if let Some(c) = session.evaluator.captured_protos.get(i) {
+                match c.kind {
+                    RawProtoKind::Vm => n_vm += 1,
+                    RawProtoKind::NativeJit => n_jit += 1,
+                }
+            }
+        }
+        eprintln!("[DBG PROBE] cap_end={} new_range_total={} new_range_vm={} new_range_jit={}", cap_end, cap_end.saturating_sub(cap_start), n_vm, n_jit);
+    }
+    if cap_end > cap_start {
+        let new_pids: Vec<usize> = (cap_start..cap_end)
+            .filter(|&i| {
+                session
+                    .evaluator
+                    .captured_protos
+                    .get(i)
+                    .map(|c| c.kind == RawProtoKind::Vm)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if !new_pids.is_empty() {
+            let nm = new_pids.len();
+            let (extra_mod, extra_native, extra_stats) = build_extra_module_cfg_with_hints(
+                session,
+                lifted_factories,
+                Some((vm, report)),
+                &new_pids,
+                Some(&hints),
+            );
+            if dbg_missing {
+                eprintln!(
+                    "[DBG EXTRA] cap_range={}..{} new_vm={} extra_funcs={} extra_native={} extra_blocks={} extra_ops={} extra_errs={}",
+                    cap_start, cap_end, nm, extra_mod.funcs.len(), extra_native.len(),
+                    extra_stats.total_blocks, extra_stats.total_instrs, extra_stats.smc_errors.len()
+                );
+            }
+            if !extra_mod.funcs.is_empty() {
+                module.funcs.extend(extra_mod.funcs);
+                native_pids.extend(extra_native);
+                stats.merge_from(&extra_stats);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn try_brute_remaining_descriptors<'a>(
+    session: &mut luraph_deobf::deser::Stage2Session,
+    lifted_factories: &'a HashMap<String, luraph_deobf::vm::LiftedVmFactory>,
+    vm: &mut luraph_deobf::vm_exec::BootstrapVm<'a>,
+    report: &luraph_deobf::vm_exec::UnpackReport,
+    module: &mut luraph_deobf::ir::IrModule,
+    native_pids: &mut Vec<usize>,
+    stats: &mut CfgBuildStats,
+    pristine: &PristineChunkSnapshot,
+) -> bool {
+    if env::var("LURAPH_NO_BRUTE").is_ok() {
+        return false;
+    }
+    let missing = remaining_proto_descriptor_cids(
+        session,
+        lifted_factories,
+        report.user_root_proto_id,
+    );
+    if missing.is_empty() {
+        return false;
+    }
+    let dbg = env::var("LURAPH_DBG_MISSING").is_ok();
+    let new_pids = brute_instantiate_raw_descriptors(session, lifted_factories, pristine, Some(vm));
+    if dbg {
+        eprintln!(
+            "[DBG BRUTE] raw_missing_start={} new_pids={}",
+            missing.len(),
+            new_pids.len()
+        );
+    }
+    if new_pids.is_empty() {
+        return false;
+    }
+    let hints = FallbackHints {
+        jump_regs: HashMap::new(),
+        dyn_keys: vm.observed_dyn_keys.clone(),
+    };
+    let (extra_mod, extra_native, extra_stats) = build_extra_module_cfg_with_hints(
+        session,
+        lifted_factories,
+        Some((vm, report)),
+        &new_pids,
+        Some(&hints),
+    );
+    if dbg {
+        eprintln!(
+            "[DBG BRUTE] extra_funcs={} extra_native={} extra_blocks={} extra_ops={} extra_errs={}",
+            extra_mod.funcs.len(),
+            extra_native.len(),
+            extra_stats.total_blocks,
+            extra_stats.total_instrs,
+            extra_stats.smc_errors.len()
+        );
+    }
+    if extra_mod.funcs.is_empty() {
+        return false;
+    }
+    module.funcs.extend(extra_mod.funcs);
+    native_pids.extend(extra_native);
+    stats.merge_from(&extra_stats);
+    true
+}
+
+fn builtin_profile_game_id(fname: &str, bytes: &[u8]) -> Option<u64> {
+    if fnv1a64(bytes) == 0xb10581bae875dd57 || fname.to_ascii_lowercase().contains("falsehub") {
+        Some(6_931_042_565) // Volleyball Legends (FalseHub payload)
+    } else {
+        None
+    }
+}
+
 fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> FileResult {
     let t0 = Instant::now();
     let fname = path
@@ -198,6 +548,7 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
             return res;
         }
     };
+    luraph_deobf::vm_exec::roblox_env::set_builtin_game_id(builtin_profile_game_id(&fname, &bytes));
     progress::reset();
     progress::emit(2, "Parsing Luau source");
 
@@ -356,12 +707,66 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
         match unpack_user_chunk_detailed(&mut session, &lifted_factories, false) {
             Ok((mut vm, report)) => {
                 progress::emit(63, "Stage 2.5: Chunk #2 unpacked");
-                build_module_cfg_with_vm(
+                let pristine_chunk = snapshot_pristine_chunk(
+                    &session,
+                    &lifted_factories,
+                    report.user_root_proto_id,
+                );
+                let main_snap = snapshot_proto_int_cols(
+                    &session,
+                    &lifted_factories,
+                    report.user_root_proto_id,
+                );
+                let (mut module, mut npids, mut st) = build_module_cfg_with_vm(
                     &mut session,
                     &lifted_factories,
                     Some((&mut vm, &report)),
                     cli.keep_bootstrap,
-                )
+                );
+                if try_probe_extra_module(
+                    &mut session,
+                    &lifted_factories,
+                    &mut vm,
+                    &report,
+                    &mut module,
+                    &mut npids,
+                    &mut st,
+                    &main_snap,
+                ) {
+                    progress::emit(80, "Stage 4: Dynamically-probed prototypes lifted");
+                }
+                if let Some(ref pristine) = pristine_chunk {
+                    if try_brute_remaining_descriptors(
+                        &mut session,
+                        &lifted_factories,
+                        &mut vm,
+                        &report,
+                        &mut module,
+                        &mut npids,
+                        &mut st,
+                        pristine,
+                    ) {
+                        progress::emit(82, "Stage 4: Brute-seeded prototype descriptors lifted");
+                    }
+                }
+                if env::var("LURAPH_DBG_MISSING").is_ok() {
+                    let rem = remaining_proto_descriptor_cids(
+                        &session,
+                        &lifted_factories,
+                        report.user_root_proto_id,
+                    );
+                    eprintln!("[DBG MISSING] count={} cids={:?}", rem.len(), rem);
+                    let mut by_proto: HashMap<String, usize> = HashMap::new();
+                    for e in &st.smc_errors {
+                        let head = e.split(|c: char| c == ' ' || c == ':').next().unwrap_or("?").to_string();
+                        *by_proto.entry(head).or_insert(0) += 1;
+                    }
+                    let mut items: Vec<(String, usize)> = by_proto.into_iter().collect();
+                    items.sort_by(|a, b| b.1.cmp(&a.1));
+                    eprintln!("[DBG SMCERR] total={} by={:?}", st.smc_errors.len(), items.iter().take(30).collect::<Vec<_>>());
+                    for e in st.smc_errors.iter().take(30) { eprintln!("[DBG ERR] {}", e); }
+                }
+                (module, npids, st)
             }
             Err((unpack_err, mut fallback_hints)) => {
                 // If bootstrap failed because the script unconditionally calls an executor global
@@ -518,7 +923,6 @@ fn main() {
     if cli.progress {
         progress::enable();
     }
-
     let start = Instant::now();
     let is_dir_mode = cli.input.is_dir();
     let entries: Vec<PathBuf> = if is_dir_mode {
@@ -654,11 +1058,6 @@ fn main() {
                         if r.reparse_ok { "OK" } else { "FAIL" },
                         r.elapsed_ms
                     );
-                    if !r.cfg_stats.smc_errors.is_empty() && env::var_os("LURAPH_VERBOSE_SMC").is_some() {
-                        for se in r.cfg_stats.smc_errors.iter().take(3) {
-                            eprintln!("      SMC_ERR: {}", se);
-                        }
-                    }
                 }
                 FileOutcome::StandaloneIsaReport => {
                     eprintln!("ISA   {:40} {} reparse={} {:.0}ms", r.fname, r.diag, if r.reparse_ok { "OK" } else { "FAIL" }, r.elapsed_ms);

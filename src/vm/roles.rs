@@ -66,7 +66,7 @@ pub struct VmFactoryRoles {
     /// Level-1 keys table arg index (e.g. `u = {k1, k2}` in `776fcb`)
     pub keys_arg_idx: Option<usize>,
     /// Level-2 individual key arg indices (e.g. `function(v, C, C, R, F)` where `v=KeyH, C=KeyL` in `0f123e49`)
-    pub key_l2_arg_idx: [Option<usize>; 2],
+    pub key_l2_arg_idx: [Option<usize>; 3],
     /// Level-2 upvals table arg index (e.g. `0` in `776fcb`, `3` in `0f123e49`)
     pub upvals_l2_arg_idx: Option<usize>,
     pub chunk_arg_idx: Option<usize>,
@@ -423,7 +423,7 @@ pub fn analyze_vm_roles(
     }
 
     // Resolve `KeyReg(0)` and `KeyReg(1)` — BOTH from Level-1 `u[1]`/`u[2]`, SMC shifts, AND Level-2 param copies (`o, ml = v, C`)!
-    let mut key_l2_arg_idx = [None; 2];
+    let mut key_l2_arg_idx = [None; 3];
     let mut assigned_keys: Vec<(String, u8)> = var_roles
         .iter()
         .filter_map(|(k, r)| match r {
@@ -433,7 +433,7 @@ pub fn analyze_vm_roles(
         .collect();
     let mut next_key_idx = assigned_keys.len() as u8;
     for kv in &scan.key_vars {
-        if next_key_idx >= 2 {
+        if next_key_idx >= 3 {
             break;
         }
         if !assigned_keys.iter().any(|(n, _)| n == kv) {
@@ -443,7 +443,7 @@ pub fn analyze_vm_roles(
         }
     }
     // Also pick up any Level-3 local initialized from a Level-2 param (e.g. `ml = C`) that isn't Upvals/Pc/Disp/RegFile!
-    if next_key_idx < 2 {
+    if next_key_idx < 3 {
         let mut l2_copied: Vec<(String, usize)> = cap
             .assign_from_l2
             .iter()
@@ -456,7 +456,7 @@ pub fn analyze_vm_roles(
             .collect();
         l2_copied.sort_by_key(|(_, i)| *i);
         for (kv, l2i) in l2_copied {
-            if next_key_idx >= 2 {
+            if next_key_idx >= 3 {
                 break;
             }
             var_roles.insert(kv.clone(), VmRole::KeyReg(next_key_idx));
@@ -2106,7 +2106,7 @@ pub fn test_minimal_roles() -> VmFactoryRoles {
         entry_pc_arg_idx: None,
         stack_size_arg_idx: None,
         keys_arg_idx: None,
-        key_l2_arg_idx: [None, None],
+        key_l2_arg_idx: [None, None, None],
         upvals_l2_arg_idx: None,
         chunk_arg_idx: None,
         line_info_arg_idx: None,

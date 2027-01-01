@@ -121,7 +121,6 @@ pub fn optimize_func_with(
     if func.blocks.is_empty() {
         return;
     }
-
     // Collect open-captured registers before any dead closure ops can be removed
     let (captured_open_read, captured_open_mut) =
         collect_captured_open_regs(func, mutated_upvals);
@@ -146,6 +145,12 @@ pub fn optimize_func_with(
     // Pass 2: Normalize range args/rets/returns/SetList and drop self-moves
     normalize_ir(func);
     simplify_cfg(func);
+    // Very large lifted functions (e.g., flattened multi-thousand-block VM images) can
+    // make whole-function fixed-point dataflow intractable; keep their normalized CFG
+    // and leave codegen to structure them directly.
+    if func.blocks.len() > 4_000 {
+        return;
+    }
 
     // Pass 3: Fixed-point dataflow + jump-threading + CFG + backward liveness DSE
     for _ in 0..5 {

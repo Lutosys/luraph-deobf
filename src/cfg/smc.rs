@@ -257,6 +257,20 @@ pub fn apply_lazy_buf_xor(
                 for b in &mut buf[end_u32..data_end] {
                     *b ^= y8;
                 }
+                if std::env::var("LURAPH_DBG_LAZY").is_ok() {
+                    let probe: Vec<u32> = buf[data_start..data_end.min(data_start + 24)]
+                        .chunks(4)
+                        .map(|c| {
+                            let mut a = [0u8; 4];
+                            a[..c.len()].copy_from_slice(c);
+                            u32::from_le_bytes(a)
+                        })
+                        .collect();
+                    eprintln!(
+                        "[DBG LAZY] pc={} cid={} seed={} dec_off={} data_start={} len={} first={:08x?}",
+                        pc, const_id, y, dec_off, data_start, len, probe
+                    );
+                }
             }
             decrypted_consts.insert((chunk_id, const_id));
         }

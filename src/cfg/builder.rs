@@ -25,7 +25,7 @@ const MAX_DYNAMIC_UNPACK_ITERS: usize = 8;
 const MAX_INSTRS_PER_PROTO: usize = 45_000;
 const MAX_VISITS_PER_PC: usize = 4;
 const MAX_FORWARD_DEPTH: u16 = 2048;
-const MAX_PROTOS_PER_MODULE: usize = 512;
+const MAX_PROTOS_PER_MODULE: usize = 8192;
 const MAX_SINGLE_CONST_EVAL_STEPS: u64 = 6_000_000;
 const MAX_CONST_EVAL_STEPS_PER_MODULE: u64 = 60_000_000;
 
@@ -74,6 +74,635 @@ impl Default for CfgBuildStats {
             unlifted_details: Vec::new(),
         }
     }
+}
+
+impl CfgBuildStats {
+    /// Merge stats from an extra incremental module-only lift into this accumulator.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.protos_lifted += other.protos_lifted;
+        self.vm_protos_lifted += other.vm_protos_lifted;
+        self.native_protos_discovered += other.native_protos_discovered;
+        self.total_blocks += other.total_blocks;
+        self.total_instrs += other.total_instrs;
+        self.unlifted_instrs += other.unlifted_instrs;
+        self.smc_xorshifts += other.smc_xorshifts;
+        self.smc_dyn_unpacks += other.smc_dyn_unpacks;
+        self.smc_lazy_xors += other.smc_lazy_xors;
+        self.const_ok += other.const_ok;
+        self.const_err += other.const_err;
+        self.const_timeout += other.const_timeout;
+        self.const_eval_steps += other.const_eval_steps;
+        self.smc_errors.extend(other.smc_errors.iter().cloned());
+        self.unlifted_details.extend(other.unlifted_details.iter().cloned());
+    }
+}
+
+/// List still-encoded `0x94` prototype descriptor const-ids in the user chunk's lazy offset
+/// table. A non-empty list after Stage-4 means some user prototypes were never instantiated by
+/// the static CFG (hidden branches / runtime-gated closures).
+pub fn remaining_proto_descriptor_cids(
+    session: &Stage2Session,
+    lifted_factories: &HashMap<String, LiftedVmFactory>,
+    root_pid: ProtoId,
+) -> Vec<i64> {
+    let mut out = Vec::new();
+    let Some(cap) = session.evaluator.captured_protos.get(root_pid) else { return out; };
+    let Some(fac) = lifted_factories.get(&cap.factory_key) else { return out; };
+    let Some(chunk_idx) = fac.roles.chunk_arg_idx else { return out; };
+    let mut cfg: Option<(i64, i64, u32)> = None;
+    'outer: for d in fac.dispatchers.values() {
+        for h in d.handlers.values() {
+            if let VmHandlerSemantics::LazyBufferXor { off_slot, buf_slot, magic_xor, .. } = h {
+                cfg = Some((*off_slot, *buf_slot, *magic_xor));
+                break 'outer;
+            }
+        }
+        if let Some(h) = &d.default_handler {
+            if let VmHandlerSemantics::LazyBufferXor { off_slot, buf_slot, magic_xor, .. } = h {
+                cfg = Some((*off_slot, *buf_slot, *magic_xor));
+                break 'outer;
+            }
+        }
+    }
+    let Some((off_slot, buf_slot, magic_xor)) = cfg else { return out; };
+    let Some(Val::Table(chunk)) = cap.factory_args.get(chunk_idx) else { return out; };
+    let cb = chunk.borrow();
+    let ob = match cb.raw_get_int(off_slot) { Val::Table(t) => t, _ => return out };
+    let bb = match cb.raw_get_int(buf_slot) { Val::Buf(_, b) => b, _ => return out };
+    let buflen = bb.borrow().len();
+    let ob = ob.borrow();
+    let buf = bb.borrow();
+    for (i, v) in ob.array.iter().enumerate() {
+        if let Some(raw) = v.as_i64() {
+            if raw >= buflen as i64 {
+                let dec = (raw as u32 ^ magic_xor) as usize;
+                if dec < buf.len() && buf[dec] == 0x94 {
+                    out.push((i + 1) as i64);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pristine snapshot of the user chunk lazy buffer / offset table / decoder closure, taken
+/// before Stage-4 SMC mutates the buffer. Used to brute-force XOR seeds for descriptor entries
+/// that no runtime path reached.
+pub struct PristineChunkSnapshot {
+    pub off_tbl: Rc<RefCell<LuaTable>>,
+    pub buf_rc: Rc<RefCell<Vec<u8>>>,
+    pub div: Val,
+    pub magic_xor: u32,
+    pub cids: Vec<usize>,
+    pub off_array: Vec<Val>,
+    pub off_entries: Vec<(TableKeyVal, Val, Val)>,
+    pub off_index: HashMap<TableKeyVal, usize>,
+    pub buf_bytes: Vec<u8>,
+}
+
+fn find_root_lazy_cfg(
+    session: &Stage2Session,
+    lifted_factories: &HashMap<String, LiftedVmFactory>,
+    root_pid: ProtoId,
+) -> Option<(i64, i64, u32)> {
+    let cap = session.evaluator.captured_protos.get(root_pid)?;
+    let fac = lifted_factories.get(&cap.factory_key)?;
+    for d in fac.dispatchers.values() {
+        for h in d.handlers.values() {
+            if let VmHandlerSemantics::LazyBufferXor { off_slot, buf_slot, magic_xor, .. } = h {
+                return Some((*off_slot, *buf_slot, *magic_xor));
+            }
+        }
+        if let Some(h) = &d.default_handler {
+            if let VmHandlerSemantics::LazyBufferXor { off_slot, buf_slot, magic_xor, .. } = h {
+                return Some((*off_slot, *buf_slot, *magic_xor));
+            }
+        }
+    }
+    None
+}
+
+pub fn snapshot_pristine_chunk(
+    session: &Stage2Session,
+    lifted_factories: &HashMap<String, LiftedVmFactory>,
+    root_pid: ProtoId,
+) -> Option<PristineChunkSnapshot> {
+    let cap = session.evaluator.captured_protos.get(root_pid)?;
+    let fac = lifted_factories.get(&cap.factory_key)?;
+    let chunk_idx = fac.roles.chunk_arg_idx?;
+    let (off_slot, buf_slot, magic_xor) = find_root_lazy_cfg(session, lifted_factories, root_pid)?;
+    let Val::Table(chunk) = cap.factory_args.get(chunk_idx)? else { return None; };
+    let (off_tbl, buf_rc, div) = {
+        let cb = chunk.borrow();
+        let off = match cb.raw_get_int(off_slot) { Val::Table(t) => t, _ => return None };
+        let buf = match cb.raw_get_int(buf_slot) { Val::Buf(_, b) => b, _ => return None };
+        let mt = cb.raw_get_int(4);
+        let div = if let Val::Table(mt) = mt {
+            let mb = mt.borrow();
+            mb.entries
+                .iter()
+                .find(|(k, _, _)| matches!(k, TableKeyVal::Str(b) if b == b"__index"))
+                .map(|(_, _, v)| v.clone())
+                .unwrap_or(Val::Nil)
+        } else {
+            Val::Nil
+        };
+        (off, buf, div)
+    };
+    if !matches!(div, Val::Closure(_)) {
+        return None;
+    }
+    let (off_array, off_entries, off_index) = {
+        let ob = off_tbl.borrow();
+        (ob.array.clone(), ob.entries.clone(), ob.index.clone())
+    };
+    let buf_bytes = buf_rc.borrow().clone();
+    let buflen = buf_bytes.len();
+    let mut cids = Vec::new();
+    for (i, v) in off_array.iter().enumerate() {
+        if let Some(raw) = v.as_i64() {
+            if raw >= buflen as i64 {
+                let dec = (raw as u32 ^ magic_xor) as usize;
+                if dec < buf_bytes.len() && buf_bytes[dec] == 0x94 {
+                    cids.push(i + 1);
+                }
+            }
+        }
+    }
+    Some(PristineChunkSnapshot {
+        off_tbl,
+        buf_rc,
+        div,
+        magic_xor,
+        cids,
+        off_array,
+        off_entries,
+        off_index,
+        buf_bytes,
+    })
+}
+
+fn decode_varint_78(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let b0 = *buf.get(pos)? as u64;
+    if b0 < 128 {
+        return Some((b0 as usize, pos + 1));
+    }
+    let b1 = *buf.get(pos + 1)? as u64;
+    if b1 < 128 {
+        return Some((((b0 - 128) + b1 * 128) as usize, pos + 2));
+    }
+    let b2 = *buf.get(pos + 2)? as u64;
+    if b2 < 128 {
+        return Some((((b0 - 128) + (b1 - 128) * 16384 + b2 * 128) as usize, pos + 3));
+    }
+    let b3 = *buf.get(pos + 3)? as u64;
+    let lo = b3 % 128;
+    let hi = b3 - lo;
+    Some((
+        ((b0 - 128) * 16384 + (b1 - 128) + (b2 - 128) * 128 + lo * 2097152 + hi * 2097152) as usize,
+        pos + 4,
+    ))
+}
+
+fn pick_const_id_table(tbl: &Rc<RefCell<LuaTable>>) -> Option<Rc<RefCell<LuaTable>>> {
+    let tb = tbl.borrow();
+    let mut best: Option<Rc<RefCell<LuaTable>>> = None;
+    let mut best_len = 0usize;
+    for neg in [-1i64, -2] {
+        if let Val::Table(m) = tb.raw_get_int(neg) {
+            let mb = m.borrow();
+            let numeric = mb
+                .array
+                .iter()
+                .take(64)
+                .filter(|v| v.as_i64().is_some())
+                .count();
+            let len = mb.array.len() + mb.entries.len();
+            if numeric > 0 && len > best_len {
+                best_len = len;
+                best = Some(m.clone());
+            }
+        }
+    }
+    best
+}
+
+fn pristine_cid_byte(pristine: &PristineChunkSnapshot, cid: i64) -> Option<u8> {
+    if cid < 1 {
+        return None;
+    }
+    let raw = pristine.off_array.get((cid - 1) as usize)?.as_i64()?;
+    let buflen = pristine.buf_bytes.len() as i64;
+    let off = if raw >= buflen {
+        (raw as u32 ^ pristine.magic_xor) as usize
+    } else {
+        raw as usize
+    };
+    pristine.buf_bytes.get(off).copied()
+}
+
+fn scan_id_table_missing(
+    idt: &Rc<RefCell<LuaTable>>,
+    missing: &HashSet<i64>,
+) -> Vec<(usize, i64)> {
+    let tb = idt.borrow();
+    let mut out = Vec::new();
+    for (i, v) in tb.array.iter().enumerate() {
+        if let Some(cid) = v.as_i64() {
+            if missing.contains(&cid) {
+                out.push((i + 1, cid));
+            }
+        }
+    }
+    for (k, _, v) in &tb.entries {
+        if let TableKeyVal::Int(i) = k {
+            if *i >= 1 {
+                if let Some(cid) = v.as_i64() {
+                    if missing.contains(&cid) {
+                        out.push((*i as usize, cid));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build P-cid (0x94 closure constant) -> T-cid (0xE6 descriptor table constant) pairs for the
+/// requested missing P cids by scanning every captured proto's constant-column `idx -> chunk cid`
+/// tables. VM `NewClosure` reads both columns at the same `pc + pc_off`, so the two cids share a
+/// row index. Only missing cids are retained, keeping memory bounded.
+fn build_p_to_t_cid_pairs_for(
+    session: &Stage2Session,
+    lifted_factories: &HashMap<String, LiftedVmFactory>,
+    pristine: &PristineChunkSnapshot,
+    missing_p_cids: &HashSet<i64>,
+) -> HashMap<i64, i64> {
+    let mut scan_cache: HashMap<u64, Vec<(usize, i64)>> = HashMap::new();
+    let mut pairs: HashMap<i64, i64> = HashMap::new();
+    for cap in &session.evaluator.captured_protos {
+        let Some(fac) = lifted_factories.get(&cap.factory_key) else { continue; };
+        let mut col_tables: [Option<Rc<RefCell<LuaTable>>>; 4] = [None, None, None, None];
+        let mut any_candidate = false;
+        for c in 0..4 {
+            let Some(aidx) = fac.roles.const_col_arg_idx[c] else { continue; };
+            let Some(Val::Table(tbl)) = cap.factory_args.get(aidx) else { continue; };
+            let Some(idt) = pick_const_id_table(tbl) else { continue; };
+            let id = idt.borrow().id;
+            let entries = scan_cache
+                .entry(id)
+                .or_insert_with(|| scan_id_table_missing(&idt, missing_p_cids));
+            if !entries.is_empty() {
+                any_candidate = true;
+            }
+            col_tables[c] = Some(idt);
+        }
+        if !any_candidate {
+            continue;
+        }
+        let mut cand_rows: HashSet<usize> = HashSet::new();
+        for c in 0..4 {
+            if let Some(idt) = &col_tables[c] {
+                let id = idt.borrow().id;
+                if let Some(entries) = scan_cache.get(&id) {
+                    for &(idx, _) in entries {
+                        cand_rows.insert(idx);
+                    }
+                }
+            }
+        }
+        for idx in cand_rows {
+            let mut ps: Vec<i64> = Vec::new();
+            let mut ts: Vec<i64> = Vec::new();
+            for c in 0..4 {
+                let Some(idt) = &col_tables[c] else { continue; };
+                let raw = idt.borrow().raw_get_int(idx as i64);
+                let Some(cid) = raw.as_i64() else { continue; };
+                match pristine_cid_byte(pristine, cid) {
+                    Some(0x94) => {
+                        if missing_p_cids.contains(&cid) && !ps.contains(&cid) {
+                            ps.push(cid);
+                        }
+                    }
+                    Some(0xE6) => {
+                        if !ts.contains(&cid) {
+                            ts.push(cid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if ps.len() == 1 && ts.len() == 1 {
+                pairs.entry(ps[0]).or_insert(ts[0]);
+            }
+        }
+    }
+    pairs
+}
+
+/// Try to brute-force the 8-bit lazy XOR seed for every descriptor cid that is still raw in the
+/// current offset table, then invoke the chunk decoder to instantiate its prototype closure.
+/// Returns the newly captured proto ids and writes descriptor slot tables into `upval_args`.
+pub fn brute_instantiate_raw_descriptors<'a>(
+    session: &mut Stage2Session,
+    lifted_factories: &HashMap<String, LiftedVmFactory>,
+    pristine: &PristineChunkSnapshot,
+    mut vm: Option<&mut BootstrapVm<'a>>,
+) -> Vec<ProtoId> {
+    let mut out = Vec::new();
+    let buflen = pristine.buf_bytes.len() as i64;
+    // Cids whose offset-table entry still holds raw (encrypted) offset.
+    let mut raw_cids: HashSet<usize> = HashSet::new();
+    {
+        let ob = pristine.off_tbl.borrow();
+        for &cid in &pristine.cids {
+            if let Some(raw) = ob.raw_get_int(cid as i64).as_i64() {
+                if raw >= buflen {
+                    raw_cids.insert(cid);
+                }
+            }
+        }
+    }
+    if raw_cids.is_empty() {
+        return out;
+    }
+    let missing_p_cids: HashSet<i64> = raw_cids.iter().map(|&c| c as i64).collect();
+    let p_to_t = build_p_to_t_cid_pairs_for(session, lifted_factories, pristine, &missing_p_cids);
+    if std::env::var("LURAPH_DBG_MISSING").is_ok() {
+        eprintln!("[DBG BRUTE] p_to_t_pairs={}", p_to_t.len());
+    }
+    // Run seed attempts against the pristine chunk buffer/offset table (wrong seeds occasionally
+    // trigger huge transient allocations when the buffer is already partially SMC-mutated).
+    let saved_live_buf = pristine.buf_rc.borrow().clone();
+    let saved_live_off = {
+        let ob = pristine.off_tbl.borrow();
+        (ob.array.clone(), ob.entries.clone(), ob.index.clone())
+    };
+    {
+        let mut ob = pristine.off_tbl.borrow_mut();
+        ob.array = pristine.off_array.clone();
+        ob.entries = pristine.off_entries.clone();
+        ob.index = pristine.off_index.clone();
+    }
+    pristine.buf_rc.borrow_mut().copy_from_slice(&pristine.buf_bytes);
+    let mut successes: Vec<(usize, usize, usize, usize, Vec<u8>)> = Vec::new();
+    let saved_ev_max = session.evaluator.max_steps;
+    session.evaluator.max_steps = session
+        .evaluator
+        .steps
+        .saturating_add(2_000_000_000);
+    let dbg = std::env::var("LURAPH_DBG_MISSING").is_ok();
+    let seed_hints: HashMap<i64, u32> = std::env::var("LURAPH_SEED_FILE")
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|raw| {
+            let txt = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+                let mut s = String::new();
+                for pair in raw[2..].chunks_exact(2) {
+                    let u = u16::from_le_bytes([pair[0], pair[1]]);
+                    if let Some(ch) = char::from_u32(u as u32) {
+                        s.push(ch);
+                    }
+                }
+                s
+            } else {
+                String::from_utf8_lossy(&raw).into_owned()
+            };
+            let mut m = HashMap::new();
+            for line in txt.lines() {
+                let mut cid = None;
+                let mut seed = None;
+                for tok in line.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("cid=") {
+                        cid = v.parse::<i64>().ok();
+                    } else if let Some(v) = tok.strip_prefix("seed=") {
+                        seed = v.parse::<u32>().ok();
+                    }
+                }
+                if let (Some(c), Some(s)) = (cid, seed) {
+                    m.insert(c, s);
+                }
+            }
+            m
+        })
+        .unwrap_or_default();
+    for &cid in &pristine.cids {
+        if !raw_cids.contains(&cid) {
+            continue;
+        }
+        let raw_off = pristine
+            .off_array
+            .get(cid - 1)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1);
+        if raw_off < buflen {
+            continue;
+        }
+        let dec_off = (raw_off as u32 ^ pristine.magic_xor) as usize;
+        let Some((len, data_start)) = decode_varint_78(&pristine.buf_bytes, dec_off + 1) else {
+            continue;
+        };
+        let data_end = data_start.saturating_add(len);
+        if len == 0 || data_end > pristine.buf_bytes.len() {
+            continue;
+        }
+        let orig_slice = pristine.buf_bytes[data_start..data_end].to_vec();
+        let end_u32 = data_end - (len % 4);
+        let mut ok = false;
+        let seeds: Vec<u32> = match seed_hints.get(&(cid as i64)) {
+            Some(&s) if (1..=255).contains(&s) => vec![s],
+            _ => (1..=255u32).collect(),
+        };
+        for seed in seeds {
+            {
+                let mut bb = pristine.buf_rc.borrow_mut();
+                bb[data_start..data_end].copy_from_slice(&orig_slice);
+                let e32 = seed.wrapping_mul(16_843_009);
+                let s8 = (seed & 0xFF) as u8;
+                let mut pos = data_start;
+                while pos < end_u32 {
+                    let q = pos - data_start;
+                    let w = u32::from_le_bytes([
+                        orig_slice[q],
+                        orig_slice[q + 1],
+                        orig_slice[q + 2],
+                        orig_slice[q + 3],
+                    ]);
+                    let d = (w ^ e32).to_le_bytes();
+                    bb[pos..pos + 4].copy_from_slice(&d);
+                    pos += 4;
+                }
+                for p in end_u32..data_end {
+                    bb[p] = orig_slice[p - data_start] ^ s8;
+                }
+            }
+            let _ = pristine
+                .off_tbl
+                .borrow_mut()
+                .raw_set(Val::Num(cid as f64), Val::Num(dec_off as f64));
+            let idmap_id = session.evaluator.next_id();
+            let mut idmap = LuaTable::new(idmap_id);
+            let _ = idmap.raw_set(Val::Num(1.0), Val::Num(cid as f64));
+            let idmap_rc = Rc::new(RefCell::new(idmap));
+            let fake_id = session.evaluator.next_id();
+            let mut fake = LuaTable::new(fake_id);
+            let _ = fake.raw_set(Val::Num(-1.0), Val::Table(idmap_rc));
+            let cache_rc = Rc::new(RefCell::new(LuaTable::new(session.evaluator.next_id())));
+            let _ = fake.raw_set(Val::Num(-2.0), Val::Table(cache_rc.clone()));
+            let fake_rc = Rc::new(RefCell::new(fake));
+            let cap0 = session.evaluator.captured_protos.len();
+            let call_res = match vm.as_mut() {
+                Some(v) => session.evaluator.call_val_hosted(
+                    pristine.div.clone(),
+                    vec![Val::Table(fake_rc), Val::Num(1.0)],
+                    Some(&mut **v),
+                ),
+                None => session.evaluator.call_val_hosted(
+                    pristine.div.clone(),
+                    vec![Val::Table(fake_rc), Val::Num(1.0)],
+                    None,
+                ),
+            };
+            let got_closure = matches!(call_res, Ok(ref vals) if matches!(vals.first(), Some(Val::Closure(_))));
+            if got_closure && session.evaluator.captured_protos.len() > cap0 {
+                // Pair with the 0xE6 descriptor table via the parent proto's shared const-column
+                // row, then decode that table to recover the L2 slot template.
+                let mut l2 = vec![Val::Nil, Val::Nil, Val::Nil, Val::Nil];
+                let mut paired_t: Option<i64> = None;
+                if let Some(&tcid) = p_to_t.get(&(cid as i64)) {
+                    let traw = pristine
+                        .off_array
+                        .get((tcid - 1) as usize)
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(-1);
+                    if traw >= 0 && traw < buflen {
+                        let _ = pristine
+                            .off_tbl
+                            .borrow_mut()
+                            .raw_set(Val::Num(tcid as f64), Val::Num(traw as f64));
+                        let t_idmap_rc = Rc::new(RefCell::new({
+                            let mut m = LuaTable::new(session.evaluator.next_id());
+                            let _ = m.raw_set(Val::Num(1.0), Val::Num(tcid as f64));
+                            m
+                        }));
+                        let t_fake_rc = Rc::new(RefCell::new({
+                            let mut f = LuaTable::new(session.evaluator.next_id());
+                            let _ = f.raw_set(Val::Num(-1.0), Val::Table(t_idmap_rc));
+                            let cache = Rc::new(RefCell::new(LuaTable::new(session.evaluator.next_id())));
+                            let _ = f.raw_set(Val::Num(-2.0), Val::Table(cache));
+                            f
+                        }));
+                        let t_res = match vm.as_mut() {
+                            Some(v) => session.evaluator.call_val_hosted(
+                                pristine.div.clone(),
+                                vec![Val::Table(t_fake_rc), Val::Num(1.0)],
+                                Some(&mut **v),
+                            ),
+                            None => session.evaluator.call_val_hosted(
+                                pristine.div.clone(),
+                                vec![Val::Table(t_fake_rc), Val::Num(1.0)],
+                                None,
+                            ),
+                        };
+                        if let Ok(vals) = t_res {
+                            if let Some(Val::Table(tbl)) = vals.first() {
+                                let tb = tbl.borrow();
+                                for i in 0..4 {
+                                    l2[i] = tb.raw_get_int((i + 1) as i64);
+                                }
+                                paired_t = Some(tcid);
+                            }
+                        }
+                    }
+                }
+                // Pair any newly captured proto from this decode with the descriptor's L2 slots.
+                let new_pid = {
+                    let closure_id = match &call_res {
+                        Ok(vals) => match vals.first() {
+                            Some(Val::Closure(c)) => Some(c.id),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    closure_id.and_then(|id| {
+                        session
+                            .evaluator
+                            .captured_protos
+                            .iter()
+                            .rposition(|c| c.curried_closure_id == id)
+                    })
+                }
+                .or_else(|| Some(session.evaluator.captured_protos.len() - 1));
+                if let Some(pid) = new_pid {
+                    if let Some(cap) = session.evaluator.captured_protos.get_mut(pid) {
+                        if cap.upval_args.is_none() {
+                            cap.upval_args = Some(l2.clone());
+                        }
+                    }
+                    out.push(pid);
+                }
+                {
+                    let bb = pristine.buf_rc.borrow();
+                    successes.push((
+                        cid,
+                        dec_off,
+                        data_start,
+                        data_end,
+                        bb[data_start..data_end].to_vec(),
+                    ));
+                }
+                if dbg {
+                    eprintln!(
+                        "[DBG BRUTE] cid={} seed={} pid={:?} tcid={:?} l2={:?}",
+                        cid,
+                        seed,
+                        new_pid,
+                        paired_t,
+                        l2.iter().map(|v| format!("{:?}", v)).collect::<Vec<_>>()
+                    );
+                }
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            // Restore ciphertext slice and raw offset so other descriptor tests remain valid.
+            let mut bb = pristine.buf_rc.borrow_mut();
+            bb[data_start..data_end].copy_from_slice(&orig_slice);
+            let _ = pristine
+                .off_tbl
+                .borrow_mut()
+                .raw_set(Val::Num(cid as f64), Val::Num(raw_off as f64));
+        }
+    }
+    {
+        let mut ob = pristine.off_tbl.borrow_mut();
+        ob.array = saved_live_off.0;
+        ob.entries = saved_live_off.1;
+        ob.index = saved_live_off.2;
+    }
+    *pristine.buf_rc.borrow_mut() = saved_live_buf;
+    for (cid, dec_off, ds, de, slice) in successes {
+        let _ = pristine
+            .off_tbl
+            .borrow_mut()
+            .raw_set(Val::Num(cid as f64), Val::Num(dec_off as f64));
+        let mut bb = pristine.buf_rc.borrow_mut();
+        if de <= bb.len() && slice.len() == de.saturating_sub(ds) {
+            bb[ds..de].copy_from_slice(&slice);
+        }
+    }
+    session.evaluator.max_steps = saved_ev_max;
+    out
+}
+
+/// Count still-encoded `0x94` prototype descriptor entries in the user chunk's lazy offset table.
+pub fn count_remaining_proto_descriptors(
+    session: &Stage2Session,
+    lifted_factories: &HashMap<String, LiftedVmFactory>,
+    root_pid: ProtoId,
+) -> usize {
+    remaining_proto_descriptor_cids(session, lifted_factories, root_pid).len()
 }
 
 #[derive(Debug, Clone)]
@@ -131,7 +760,7 @@ pub fn build_module_cfg_with_hints<'a>(
     lifted_factories: &'a HashMap<String, LiftedVmFactory>,
     fallback_hints: Option<&FallbackHints>,
 ) -> (IrModule, Vec<ProtoId>, CfgBuildStats) {
-    build_module_cfg_inner(session, lifted_factories, None, false, fallback_hints)
+    build_module_cfg_inner(session, lifted_factories, None, false, fallback_hints, None, false)
 }
 
 /// Build the full `IrModule`, optionally anchored at a Stage-2.5 unpacked Chunk #2 user entry
@@ -142,7 +771,76 @@ pub fn build_module_cfg_with_vm<'a>(
     unpacked: Option<(&mut BootstrapVm<'a>, &UnpackReport)>,
     keep_bootstrap: bool,
 ) -> (IrModule, Vec<ProtoId>, CfgBuildStats) {
-    build_module_cfg_inner(session, lifted_factories, unpacked, keep_bootstrap, None)
+    build_module_cfg_inner(session, lifted_factories, unpacked, keep_bootstrap, None, None, false)
+}
+
+/// Like `build_module_cfg_with_vm`, but with runtime key/jump-reg hints supplied to static SMC.
+pub fn build_module_cfg_with_vm_and_hints<'a>(
+    session: &mut Stage2Session,
+    lifted_factories: &'a HashMap<String, LiftedVmFactory>,
+    unpacked: Option<(&mut BootstrapVm<'a>, &UnpackReport)>,
+    keep_bootstrap: bool,
+    fallback_hints: Option<&FallbackHints>,
+) -> (IrModule, Vec<ProtoId>, CfgBuildStats) {
+    build_module_cfg_inner(
+        session,
+        lifted_factories,
+        unpacked,
+        keep_bootstrap,
+        fallback_hints,
+        None,
+        false,
+    )
+}
+
+/// Lift only the root user proto (no child queueing) with runtime key hints. Used to re-decode
+/// the main module after a dynamic probe observed keys for previously-stalled SMC blocks.
+pub fn build_root_only_cfg_with_vm_hints<'a>(
+    session: &mut Stage2Session,
+    lifted_factories: &'a HashMap<String, LiftedVmFactory>,
+    unpacked: Option<(&mut BootstrapVm<'a>, &UnpackReport)>,
+    fallback_hints: Option<&FallbackHints>,
+) -> (IrModule, Vec<ProtoId>, CfgBuildStats) {
+    build_module_cfg_inner(
+        session,
+        lifted_factories,
+        unpacked,
+        false,
+        fallback_hints,
+        None,
+        true,
+    )
+}
+
+/// Build an extra module-only pass over specific newly-captured prototypes (e.g. prototypes
+/// instantiated by the dynamic user-chunk probe), without re-lifting the already-built main
+/// module. Discovered child prototypes are still followed recursively.
+pub fn build_extra_module_cfg<'a>(
+    session: &mut Stage2Session,
+    lifted_factories: &'a HashMap<String, LiftedVmFactory>,
+    unpacked: Option<(&mut BootstrapVm<'a>, &UnpackReport)>,
+    extra_pids: &[ProtoId],
+) -> (IrModule, Vec<ProtoId>, CfgBuildStats) {
+    build_extra_module_cfg_with_hints(session, lifted_factories, unpacked, extra_pids, None)
+}
+
+/// Extra incremental lift over specific new prototypes, with runtime key hints.
+pub fn build_extra_module_cfg_with_hints<'a>(
+    session: &mut Stage2Session,
+    lifted_factories: &'a HashMap<String, LiftedVmFactory>,
+    unpacked: Option<(&mut BootstrapVm<'a>, &UnpackReport)>,
+    extra_pids: &[ProtoId],
+    fallback_hints: Option<&FallbackHints>,
+) -> (IrModule, Vec<ProtoId>, CfgBuildStats) {
+    build_module_cfg_inner(
+        session,
+        lifted_factories,
+        unpacked,
+        false,
+        fallback_hints,
+        Some(extra_pids),
+        false,
+    )
 }
 
 fn build_module_cfg_inner<'a>(
@@ -151,6 +849,8 @@ fn build_module_cfg_inner<'a>(
     unpacked: Option<(&mut BootstrapVm<'a>, &UnpackReport)>,
     keep_bootstrap: bool,
     fallback_hints: Option<&FallbackHints>,
+    extra_pids: Option<&[ProtoId]>,
+    root_only: bool,
 ) -> (IrModule, Vec<ProtoId>, CfgBuildStats) {
     let outer_consts = snapshot_outer_consts(session);
     let mut stats = CfgBuildStats::default();
@@ -167,6 +867,8 @@ fn build_module_cfg_inner<'a>(
     let mut const_pool_cache: HashMap<(u64, i64, Option<TableKeyVal>), Option<Val>> =
         HashMap::new();
 
+    let mut root_seed_upvals: HashMap<ProtoId, HashMap<u32, UpvalKnown>> = HashMap::new();
+    let mut root_seed_params: HashMap<ProtoId, HashMap<usize, i64>> = HashMap::new();
     let (mut vm_opt, bootstrap_ids, root_pid) = match unpacked {
         Some((vm, rep)) => {
             stats.unpacked_chunk2 = true;
@@ -175,15 +877,44 @@ fn build_module_cfg_inner<'a>(
             for (pid, args) in vm.all_inst_l2_args(&session.evaluator) {
                 proto_l2_args.insert(pid, args);
             }
-            if let Some(args) =
-                vm.extract_closure_l2_args(&session.evaluator, &rep.user_root_closure, rpid)
-            {
-                proto_l2_args.insert(rpid, args);
+            let root_l2_args =
+                vm.extract_closure_l2_args(&session.evaluator, &rep.user_root_closure, rpid);
+            if let Some(ref args) = root_l2_args {
+                proto_l2_args.insert(rpid, args.clone());
             }
             let rkeys =
                 vm.resolve_closure_init_keys(&session.evaluator, &rep.user_root_closure, rpid);
             if rkeys[0].is_some() || rkeys[1].is_some() {
                 init_keys_override.insert(rpid, rkeys);
+            }
+            // Seed VM-frame upvalue constants from runtime closure Level-2 upvals tables
+            // (cells -> storage[index]). Static state tracking normally learns upvalue values
+            // from parent `NewClosure` captures, but the root proto has no in-module parent and
+            // dynamically probed closures carry their own L2 upvals table; without these seeds
+            // runtime key updates like `key0 = key0 | upval[2]` invalidate the key.
+            for cap in &session.evaluator.captured_protos {
+                let l2_opt: Option<&[Val]> = if cap.id == rpid {
+                    root_l2_args.as_deref().or(cap.upval_args.as_deref())
+                } else {
+                    cap.upval_args.as_deref()
+                };
+                let Some(l2) = l2_opt else { continue; };
+                let Some(fac) = lifted_factories.get(&cap.factory_key) else { continue; };
+                let upmap = extract_cap_upval_consts(cap, l2, fac);
+                if !upmap.is_empty() {
+                    root_seed_upvals.insert(cap.id, upmap);
+                }
+            }
+            // Seed fixed entry parameter constants from the actual runtime call arguments,
+            // so key-mixing prologues like `key0 = key0 - (arg3 ^ upval1)` stay statically known.
+            let mut pmap: HashMap<usize, i64> = HashMap::new();
+            for (i, v) in rep.user_root_args.iter().enumerate() {
+                if let Some(n) = v.as_i64() {
+                    pmap.insert(i, n);
+                }
+            }
+            if !pmap.is_empty() {
+                root_seed_params.insert(rpid, pmap);
             }
             let mut bset = rep.bootstrap_proto_ids.clone();
             if let Some(c1_root) = session.root_proto_id {
@@ -196,14 +927,39 @@ fn build_module_cfg_inner<'a>(
         None => (None, HashSet::new(), session.root_proto_id.unwrap_or(0)),
     };
 
-    if root_pid < session.evaluator.captured_protos.len() {
-        worklist.push_back(root_pid);
-        queued.insert(root_pid);
-    }
-    if keep_bootstrap {
-        if let Some(c1_root) = session.root_proto_id {
-            if c1_root < session.evaluator.captured_protos.len() && queued.insert(c1_root) {
-                worklist.push_back(c1_root);
+    if let Some(extra) = extra_pids {
+        for &pid in extra {
+            if (pid as usize) < session.evaluator.captured_protos.len() && queued.insert(pid) {
+                worklist.push_back(pid);
+            }
+        }
+    } else if root_only {
+        if root_pid < session.evaluator.captured_protos.len() {
+            worklist.push_back(root_pid);
+            queued.insert(root_pid);
+        }
+    } else {
+        if root_pid < session.evaluator.captured_protos.len() {
+            worklist.push_back(root_pid);
+            queued.insert(root_pid);
+        }
+        // Queue every non-bootstrap VM capture already present in the session (e.g. closures
+        // instantiated by the dynamic user-chunk probe) even when no decoded NewClosure site
+        // references them yet. Dynamically-created captures carry Level-2 args/keys and can be lifted
+        // immediately; their bodies may reveal further nested prototypes.
+        for cap in &session.evaluator.captured_protos {
+            if cap.kind != RawProtoKind::Vm || cap.id == root_pid || bootstrap_ids.contains(&cap.id) {
+                continue;
+            }
+            if queued.insert(cap.id) {
+                worklist.push_back(cap.id);
+            }
+        }
+        if keep_bootstrap {
+            if let Some(c1_root) = session.root_proto_id {
+                if c1_root < session.evaluator.captured_protos.len() && queued.insert(c1_root) {
+                    worklist.push_back(c1_root);
+                }
             }
         }
     }
@@ -237,6 +993,13 @@ fn build_module_cfg_inner<'a>(
     let mut prev_relift_summaries: HashMap<ProtoId, ProtoReturnSummary> = HashMap::new();
     let mut prev_relift_upvals: HashMap<ProtoId, HashMap<u32, UpvalKnown>> = HashMap::new();
     let mut prev_relift_params: HashMap<ProtoId, HashMap<usize, i64>> = HashMap::new();
+
+    for (&seed_pid, seed_map) in &root_seed_upvals {
+        proto_upval_known.insert(seed_pid, seed_map.clone());
+    }
+    for (&seed_pid, seed_map) in &root_seed_params {
+        proto_param_known.insert(seed_pid, seed_map.clone());
+    }
 
     // Helper: run CFG construction for every queued VM proto using current summaries & known upvalues.
     let mut pass = 0usize;
@@ -272,6 +1035,7 @@ fn build_module_cfg_inner<'a>(
                     let cur_uv_map = proto_upval_known.get(&pid);
                     let cur_param_map = proto_param_known.get(&pid);
                     let mut observed_captures = CaptureObs::default();
+                    let dbg_lift_err0 = stats.smc_errors.len();
                     let (mut func, discovered) = build_vm_proto_cfg(
                         pid,
                         root_pid,
@@ -293,6 +1057,9 @@ fn build_module_cfg_inner<'a>(
                         &mut const_pool_cache,
                         &mut stats,
                     );
+                    if std::env::var("LURAPH_DBG_LIFT").is_ok() && (pid == root_pid || stats.smc_errors.len() != dbg_lift_err0) {
+                        eprintln!("[DBG LIFT] pass={} pid={} new_errs={} blocks={} lifted={} discovered={}", pass, pid, stats.smc_errors.len().saturating_sub(dbg_lift_err0), func.blocks.len(), func.total_instrs_lifted, discovered.len());
+                    }
                     if pid != root_pid && bootstrap_ids.contains(&pid) {
                         func.is_bootstrap = true;
                     }
@@ -434,12 +1201,14 @@ fn build_module_cfg_inner<'a>(
                         funcs.push(func);
                     }
 
-                    for child in discovered {
-                        if !keep_bootstrap && child != root_pid && bootstrap_ids.contains(&child) {
-                            continue;
-                        }
-                        if queued.insert(child) {
-                            worklist.push_back(child);
+                    if !root_only {
+                        for child in discovered {
+                            if !keep_bootstrap && child != root_pid && bootstrap_ids.contains(&child) {
+                                continue;
+                            }
+                            if queued.insert(child) {
+                                worklist.push_back(child);
+                            }
                         }
                     }
                 }
@@ -538,6 +1307,14 @@ fn build_module_cfg_inner<'a>(
                 }
             }
         }
+        // Re-apply root-proto upvalue seeds from the runtime closure on every pass (the map is
+        // rebuilt from observed child captures above; the root has no in-module parent capture).
+        for (&seed_pid, seed_map) in &root_seed_upvals {
+            let ent = proto_upval_known.entry(seed_pid).or_default();
+            for (&s1, &v) in seed_map {
+                ent.entry(s1).or_insert(v);
+            }
+        }
         let mut merged_param_obs: HashMap<(ProtoId, usize), Option<i64>> = HashMap::new();
         for obs_list in proto_param_obs_by_caller.values() {
             for &(cpid, aidx, val_opt) in obs_list {
@@ -557,6 +1334,12 @@ fn build_module_cfg_inner<'a>(
         for (&(cpid, aidx), val_opt) in &merged_param_obs {
             if let Some(v) = val_opt {
                 proto_param_known.entry(cpid).or_default().insert(aidx, *v);
+            }
+        }
+        for (&seed_pid, seed_map) in &root_seed_params {
+            let ent = proto_param_known.entry(seed_pid).or_default();
+            for (&aidx, &v) in seed_map {
+                ent.entry(aidx).or_insert(v);
             }
         }
 
@@ -1462,6 +2245,135 @@ struct WorkItem {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Extract integer upvalue constants from a VM proto's Level-2 upvals table
+/// (cells -> storage[index]) for Stage-4 state tracking.
+fn extract_cap_upval_consts(
+    cap: &crate::deser::RawProtoCapture,
+    l2: &[Val],
+    fac: &LiftedVmFactory,
+) -> HashMap<u32, UpvalKnown> {
+    let mut upmap: HashMap<u32, UpvalKnown> = HashMap::new();
+    let Some(uidx) = fac.roles.upvals_l2_arg_idx else { return upmap; };
+    let Some(Val::Table(uvt)) = l2.get(uidx) else { return upmap; };
+    let slots = fac.roles.upval_cell_slots;
+    let tb = uvt.borrow();
+    let n = tb.raw_len();
+    for i in 1..=n {
+        let entry = tb.raw_get_int(i as i64);
+        let val = match &entry {
+            Val::Table(cell) => {
+                let cb = cell.borrow();
+                let storage = cb.raw_get_int(slots.storage_field);
+                let key = cb.raw_get_int(slots.index_field);
+                if let Val::Table(st) = storage {
+                    let v = st.borrow().raw_get(&key);
+                    v
+                } else {
+                    Val::Nil
+                }
+            }
+            other => other.clone(),
+        };
+        if let Some(v) = val.as_i64() {
+            upmap.insert(i as u32, UpvalKnown::Int(v));
+        }
+    }
+    upmap
+}
+
+fn val_summary_dbg(v: &Val) -> String {
+    match v {
+        Val::Nil => "nil".into(),
+        Val::Bool(b) => format!("bool({})", b),
+        Val::Num(n) => format!("num({})", n),
+        Val::Str(s) => format!("str(len={},head={:?})", s.len(), String::from_utf8_lossy(&s[..s.len().min(16)])),
+        Val::Table(t) => { let tb = t.borrow(); format!("table(id={},arr={},entries={})", tb.id, tb.array.len(), tb.entries.len()) }
+        Val::Buf(id, b) => format!("buf(id={},len={})", id, b.borrow().len()),
+        Val::Closure(c) => format!("closure(id={})", c.id),
+        other => other.type_name().to_string(),
+    }
+}
+
+/// Harvest plausible place-id candidates from large integer table keys paired with small sea indices
+/// (e.g. `tbl[2753915549] = 1`). These are useful dynamic-probe profiles because scripts branch on
+/// `game.PlaceId` to enable sea-specific feature modules.
+pub fn collect_probe_place_ids(module: &IrModule) -> Vec<u64> {
+    let mut pairs: Vec<(u64, u64)> = Vec::new();
+    for f in &module.funcs {
+        for bb in &f.blocks {
+            for (_, op) in &bb.ops {
+                if let IrOp::SetTable {
+                    key: IrVal::Const(ConstVal::Num(k)),
+                    val: IrVal::Const(ConstVal::Num(v)),
+                    ..
+                } = op
+                {
+                    if k.is_finite()
+                        && k.fract() == 0.0
+                        && *k >= 1_000_000_000.0
+                        && *k <= 1.0e14
+                        && v.is_finite()
+                        && v.fract() == 0.0
+                        && *v >= 1.0
+                        && *v <= 4.0
+                    {
+                        let u = *k as u64;
+                        let idx = *v as u64;
+                        if !pairs.iter().any(|(id, _)| *id == u) {
+                            pairs.push((u, idx));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Prefer the highest sea/phase index first (e.g. Sea 3), keeping appearance order for ties.
+    pairs.sort_by(|a, b| b.1.cmp(&a.1));
+    pairs.into_iter().take(12).map(|(id, _)| id).collect()
+}
+
+/// Harvest plausible game-id / place-id candidates from `Cmp` conditions in the main module.
+/// Obfuscated scripts commonly gate initialization on equality/inequality against their game's
+/// DataModel id; those literal constants make useful dynamic-probe profiles.
+pub fn collect_probe_game_ids(module: &IrModule) -> Vec<u64> {
+    let mut ids: Vec<u64> = Vec::new();
+    let Some(main) = module
+        .funcs
+        .iter()
+        .find(|f| f.proto_id == module.root_proto_id)
+        .or_else(|| module.funcs.first())
+    else {
+        return ids;
+    };
+    let mut push_val = |v: &IrVal| {
+        if let IrVal::Const(ConstVal::Num(n)) = v {
+            if n.is_finite() && n.fract() == 0.0 && *n >= 1_000_000.0 && *n <= 1.0e13 {
+                let u = *n as u64;
+                if !ids.contains(&u) {
+                    ids.push(u);
+                }
+            }
+        }
+    };
+    for bb in &main.blocks {
+        if let Terminator::CondJump { cond, .. } = &bb.term {
+            if let IrCond::Cmp { op, lhs, rhs } = cond {
+                if matches!(
+                    op,
+                    IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+                ) {
+                    push_val(lhs);
+                    push_val(rhs);
+                }
+            }
+        }
+    }
+    // Prefer ids that look like 32-bit game ids over huge 64-bit place ids? Keep order of
+    // appearance (main's early GameId comparison appears before later data tables).
+    ids.truncate(12);
+    ids
+}
+
 fn build_vm_proto_cfg<'b>(
     proto_id: ProtoId,
     root_pid: ProtoId,
@@ -1507,6 +2419,11 @@ fn build_vm_proto_cfg<'b>(
             stats,
         );
     }
+    let dbg_cfg = std::env::var("LURAPH_DBG_CFG").is_ok() && proto_id == 45;
+    let dbg_err0 = stats.smc_errors.len();
+    let mut dbg_folded = 0usize;
+    let mut dbg_reg_single = 0usize;
+    let mut dbg_reg_multi = 0usize;
 
     // 1. Extract the 4 integer columns (plus live LuaTable handles so SMC syncs back for `Q[-1][pc]`!),
     //    and the 4 lazy constant column tables. Snapshot pristine pre-Pass-1 columns once per proto
@@ -1596,7 +2513,7 @@ fn build_vm_proto_cfg<'b>(
         .as_deref()
         .or_else(|| proto_l2_args.get(&proto_id).map(|v| v.as_slice()));
     if let Some(l2_args) = l2_args_opt {
-        for kidx in 0..2 {
+        for kidx in 0..3 {
             if init_keys[kidx].is_none() {
                 if let Some(aidx) = roles.key_l2_arg_idx[kidx] {
                     if let Some(v) = l2_args.get(aidx).and_then(|x| x.as_i64()) {
@@ -1667,6 +2584,13 @@ fn build_vm_proto_cfg<'b>(
             }
             let disp_id = item.disp_id;
             let pc = item.pc;
+            if let Some(hk) = fallback_hints.and_then(|h| h.dyn_keys.get(&(proto_id, pc))) {
+                for k in 0..3 {
+                    if item.keys[k].is_none() {
+                        item.keys[k] = hk[k];
+                    }
+                }
+            }
 
             let Some(disp) = factory
                 .dispatchers
@@ -1872,6 +2796,10 @@ fn build_vm_proto_cfg<'b>(
                 } => {
                     if !xorshift_done.contains(&pc) {
                         if let Err(e) = resolve_seed(*seed_source, &cols, pc, item.keys) {
+                            if std::env::var("LURAPH_DBG_KEYS").is_ok() && proto_id == 45 {
+                                let regs: Vec<(u32, i64)> = item.state.consts.iter().map(|(&r, &v)| (r, v)).filter(|(r, _)| *r <= 24).collect();
+                                eprintln!("[DBG XS-FAIL] disp={} pc={} keys={:?} seed={:?} regs={:?}", disp_id, pc, item.keys, seed_source, regs);
+                            }
                             had_missing_key = true;
                             stats.smc_errors.push(format!(
                                 "proto#{} disp={} pc={}: {}",
@@ -2181,6 +3109,25 @@ fn build_vm_proto_cfg<'b>(
                     item.pc = pc + 1;
                 }
                 VmHandlerSemantics::Unlifted(note) => {
+                    if note.starts_with("unsupported if inside handler") {
+                        if decoded
+                            .get(&(disp_id, pc))
+                            .map_or(true, |site| site.is_unlifted)
+                        {
+                            decoded.insert(
+                                (disp_id, pc),
+                                DecodedSite {
+                                    ops: Vec::new(),
+                                    term: RawEdgeTerm::Fallthrough(disp_id, pc + 1),
+                                    is_unlifted: false,
+                                    is_nop: true,
+                                },
+                            );
+                        }
+                        item.pred = Some(PredEdge::Fallthrough(disp_id, pc));
+                        item.pc = pc + 1;
+                        continue;
+                    }
                     if item.forward_depth > 0 {
                         if let Some(pred) = item.pred {
                             retarget_pred_edge(&mut decoded, pred, (disp_id, pc));
@@ -2320,6 +3267,11 @@ fn build_vm_proto_cfg<'b>(
                         } = raw_term
                         {
                             if let Some(const_branch) = eval_const_cond(cond, &item.state, &item.keys) {
+                                dbg_folded += 1;
+                                if dbg_cfg && dbg_folded <= 120 {
+                                    let regs: Vec<(u32, i64)> = item.state.consts.iter().map(|(&r, &v)| (r, v)).filter(|(r, _)| *r <= 24).collect();
+                                    eprintln!("[DBG FOLD] disp={} pc={} cond={:?} branch={} then={:?} else={:?} keys={:?} regs={:?}", disp_id, pc, cond, const_branch, then_target, else_target, item.keys, regs);
+                                }
                                 let chosen = if const_branch { then_target } else { else_target };
                                 item.forward_depth += 1;
                                 item.disp_id = chosen.0;
@@ -2579,6 +3531,15 @@ fn build_vm_proto_cfg<'b>(
                             observed_captures,
                             outer,
                         );
+                        if std::env::var("LURAPH_DBG_KEYS").is_ok() && proto_id == 45 {
+                            if let IrOp::SetKey { key_idx, val } = op {
+                                let regs: Vec<(u32, i64)> = item.state.consts.iter().map(|(&r, &v)| (r, v)).filter(|(r, _)| *r <= 24).collect();
+                                eprintln!("[DBG SETKEY] disp={} pc={} key={} val={:?} -> keys={:?} regs={:?}", disp_id, pc, key_idx, val, item.keys, regs);
+                            }
+                            if crate::opt::op_written_regs(op).contains(&7) {
+                                eprintln!("[DBG REG7] disp={} pc={} op={:?} -> reg7={:?} keys={:?}", disp_id, pc, op, item.state.consts.get(&7), item.keys);
+                            }
+                        }
                     }
 
                     // Handle JumpReg with non-empty ops OR unresolved target
@@ -3236,6 +4197,10 @@ fn build_vm_proto_cfg<'b>(
     let mut seen_child = HashSet::new();
     discovered_protos.retain(|p| seen_child.insert(*p));
 
+    if dbg_cfg {
+        let new_errs = stats.smc_errors.len().saturating_sub(dbg_err0);
+        eprintln!("[DBG CFGDONE] proto#{} blocks={} lifted={} discovered={} new_errs={} folded={} total_errs={}", proto_id, blocks.len(), total_lifted, discovered_protos.len(), new_errs, dbg_folded, stats.smc_errors.len());
+    }
     let func = IrFunc {
         proto_id,
         name: if proto_id == root_pid {
@@ -3367,6 +4332,11 @@ impl<'a, 'b> InstCtx<'a, 'b> {
         match res {
             Ok(v) => {
                 self.stats.const_ok += 1;
+                if std::env::var("LURAPH_DBG_PROTO_CONST").is_ok() && matches!(&v, Val::Closure(_)) {
+                    if let Some((_, cid, _)) = &pool_key {
+                        eprintln!("[DBG PROTOCONST] tbl={} idx={} cid={}", tbl_id, idx, cid);
+                    }
+                }
                 if let Some(pk) = pool_key {
                     self.const_pool_cache.insert(pk, Some(v.clone()));
                 }
@@ -3901,7 +4871,37 @@ impl<'a, 'b> InstCtx<'a, 'b> {
                     Val::Closure(c) => self.closure_to_proto_id(c),
                     _ => None,
                 };
-
+                let dbg_nc_env = std::env::var("LURAPH_DBG_NEWCLOSURE").ok();
+                let dbg_nc_want: Option<ProtoId> = dbg_nc_env.as_deref().and_then(|v| v.parse().ok());
+                let dbg_nc_all = dbg_nc_env.as_deref() == Some("ALL");
+                if let Some(_cpid) = child_pid {
+                    if dbg_nc_all || dbg_nc_want == child_pid {
+                        let cid_of = |col: u8| -> Option<i64> {
+                            let tbl = self.const_cols[col as usize].as_ref()?.clone();
+                            let tb = tbl.borrow();
+                            let idx = self.pc;
+                            let idt = match tb.raw_get_int(-1) { Val::Table(t) => Some(t), _ => match tb.raw_get_int(-2) { Val::Table(t) => Some(t), _ => None } }?;
+                            let raw = idt.borrow().raw_get_int(idx as i64);
+                            raw.as_i64()
+                        };
+                        let p_cid = cid_of(*proto_col);
+                        let d_cid = cid_of(*desc_col);
+                        if dbg_nc_all {
+                            eprintln!("[NC-PAIR] child={} proto_cid={:?} desc_cid={:?}", _cpid, p_cid, d_cid);
+                        }
+                        if dbg_nc_want == child_pid {
+                            eprintln!("[DBG NEWCLOSURE] child={:?} pc={} proto_val={} desc_val={} proto_cid={:?} desc_cid={:?} is_args_table={} kinds={:?}", child_pid, self.pc, val_summary_dbg(&proto_val), val_summary_dbg(&desc_val), p_cid, d_cid, is_args_table, kinds);
+                            if let Val::Table(dt) = &desc_val {
+                                let db = dt.borrow();
+                                let slots: Vec<String> = (1..=8i64).map(|i| format!("{}:{}", i, val_summary_dbg(&db.raw_get_int(i)))).collect();
+                                eprintln!("  desc id={} arr={} entries={} slots=[{}] m2={} m1={} m0={}", db.id, db.array.len(), db.entries.len(), slots.join(", "), val_summary_dbg(&db.raw_get_int(-2)), val_summary_dbg(&db.raw_get_int(-1)), val_summary_dbg(&db.raw_get_int(0)));
+                            }
+                            if let Val::Closure(c) = &proto_val {
+                                eprintln!("  closure id={} tag={:?}", c.id, c.tag);
+                            }
+                        }
+                    }
+                }
                 let upval_desc = if *is_args_table {
                     if let Val::Table(ref args_tbl) = desc_val {
                         let ab = args_tbl.borrow();

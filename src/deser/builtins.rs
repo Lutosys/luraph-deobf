@@ -240,7 +240,8 @@ pub fn call_builtin_hosted<'h>(
             let v = args.first().ok_or_else(|| {
                 EvalError::Runtime("[string \"luraph\"]:1: missing argument #1 to 'tostring'".into())
             })?;
-            Ok(vec![Val::Str(v.to_lua_string())])
+            let ts = v.to_lua_string();
+            Ok(vec![Val::Str(ts)])
         }
         BuiltinId::Select => {
             let sel = args.first().ok_or_else(|| EvalError::Runtime("select: missing arg".into()))?;

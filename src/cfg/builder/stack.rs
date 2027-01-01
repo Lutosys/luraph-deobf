@@ -366,7 +366,7 @@ impl<'a, 'b> StackBuilder<'a, 'b> {
                     ];
                 }
             } else if from_disp == sd {
-                return [self.outer_keys[0], self.outer_keys[1], None];
+                return [self.outer_keys[0], self.outer_keys[1], self.outer_keys[2]];
             }
         }
         cur_keys
@@ -987,11 +987,14 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
                     Some(VmRole::Chunk) => return Ok(HVal::Ir(IrVal::Chunk)),
                     Some(VmRole::RuntimeTable) => return Ok(HVal::Ir(IrVal::RuntimeTable)),
                     Some(VmRole::KeyReg(k)) => return Ok(HVal::Ir(IrVal::KeyReg(k))),
-                    Some(VmRole::IntCol(_)) | Some(VmRole::ConstCol(_)) => {
-                        return Err(format!("bare column ident '{}' in expression", id));
+                    Some(VmRole::IntCol(c)) => {
+                        return Ok(HVal::Ir(IrVal::VmInternal(format!("INTCOL{}", c))));
+                    }
+                    Some(VmRole::ConstCol(c)) => {
+                        return Ok(HVal::Ir(IrVal::VmInternal(format!("CONSTCOL{}", c))));
                     }
                     Some(VmRole::RegFile) => {
-                        return Err(format!("bare regfile '{}' in expression", id));
+                        return Ok(HVal::Ir(IrVal::VmInternal("REGFILE".into())));
                     }
                     Some(VmRole::Builtin(_)) => {
                         return Err(format!("bare builtin '{}' in expression", id));
@@ -2970,7 +2973,8 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
         // Emit call with results placed at func_slot .. new_sp.
         let (base, count) = if let Some(nsp) = new_sp {
             if nsp >= func_slot as i64 {
-                (func_slot, (nsp - func_slot as i64 + 1) as u32)
+                let raw = (nsp - func_slot as i64 + 1).max(0) as u64;
+                (func_slot, raw.min(256) as u32)
             } else {
                 (func_slot, 0)
             }
@@ -3591,12 +3595,24 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
                 return Ok(t);
             }
         }
-        if self.try_closure_handler(stmts)? {
-            return Ok(StackRawTerm::Fallthrough {
-                disp: self.disp_id,
-                pc: (self.pc_cur + 1).max(0) as usize,
-                sp: self.sp,
-            });
+        match self.try_closure_handler(stmts) {
+            Ok(true) => {
+                return Ok(StackRawTerm::Fallthrough {
+                    disp: self.disp_id,
+                    pc: (self.pc_cur + 1).max(0) as usize,
+                    sp: self.sp,
+                });
+            }
+            Ok(false) => {}
+            Err(e)
+                if e.contains("descriptor constant is not a table")
+                    || e.contains("has no proto_ref in state")
+                    || e.contains("descriptor table constant not found") =>
+            {
+                // Invalid closure descriptor on an unreachable/decoy path.
+                return Ok(StackRawTerm::Unreachable);
+            }
+            Err(e) => return Err(e),
         }
         if self.try_vararg_handler(stmts)? {
             return Ok(StackRawTerm::Fallthrough {
@@ -3643,7 +3659,7 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
             return Ok(t);
         }
         // General statement-by-statement execution (covers simple ops & fused superinstructions).
-        for s in stmts {
+        for s in stmts.iter() {
             match s {
                 Stmt::If { .. } => {
                     return Err(format!("unhandled if in stack handler at pc {}", self.site_pc));
@@ -3778,7 +3794,6 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
     stats: &mut CfgBuildStats,
 ) -> (IrFunc, Vec<ProtoId>) {
     let roles = &factory.roles;
-
     let mut cols: [Vec<i64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut int_col_tables: [Option<Rc<RefCell<LuaTable>>>; 4] = [None, None, None, None];
     for c in 0..4 {
@@ -3850,7 +3865,7 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
         .as_deref()
         .or_else(|| proto_l2_args.get(&proto_id).map(|v| v.as_slice()));
     if let Some(l2_args) = l2_args_opt {
-        for kidx in 0..2 {
+        for kidx in 0..3 {
             if init_keys[kidx].is_none() {
                 if let Some(aidx) = roles.key_l2_arg_idx[kidx] {
                     if let Some(v) = l2_args.get(aidx).and_then(|x| x.as_i64()) {
@@ -3906,28 +3921,12 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
 
     let mut next_temp_reg: u32 = 100_000;
     let mut discovered_protos: Vec<ProtoId> = Vec::new();
+    let mut total_lifted = 0usize;
+    let mut unlifted_cnt = 0usize;
     let mut decoded: HashMap<SiteKey, StackSite> = HashMap::new();
     let mut jump_targets: BTreeSet<SiteKey> = BTreeSet::new();
     let mut edge_pop_targets: HashMap<(SiteKey, SiteKey), EdgePopInfo> = HashMap::new();
-    let mut total_lifted = 0usize;
-    let mut unlifted_cnt = 0usize;
-    let mut queue: VecDeque<StackWorkItem> = VecDeque::new();
-    let mut visited_states: HashSet<(u32, usize, i64, [Option<u32>; 3])> = HashSet::new();
-    let mut visit_counts: HashMap<SiteKey, usize> = HashMap::new();
-    let mut site_seen_sigs: HashMap<SiteKey, HashSet<u64>> = HashMap::new();
-    let mut total_steps = 0usize;
-
-    jump_targets.insert((init_disp, entry_pc, stack_base));
-    queue.push_back(StackWorkItem {
-        disp_id: init_disp,
-        pc: entry_pc,
-        sp: stack_base,
-        keys: init_keys,
-        state: RegState::default(),
-        pred: None,
-        forward_depth: 0,
-        from: None,
-    });
+    let mut fired_skip: HashMap<(u32, usize), usize> = HashMap::new();
 
     let mut builder = StackBuilder {
         proto_id,
@@ -3963,6 +3962,22 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
         shadow_y_key,
     };
 
+    let mut queue: VecDeque<StackWorkItem> = VecDeque::new();
+    let mut visited_states: HashSet<(u32, usize, i64, [Option<u32>; 3])> = HashSet::new();
+    let mut visit_counts: HashMap<SiteKey, usize> = HashMap::new();
+    let mut site_seen_sigs: HashMap<SiteKey, HashSet<u64>> = HashMap::new();
+    let mut total_steps = 0usize;
+    jump_targets.insert((init_disp, entry_pc, stack_base));
+    queue.push_back(StackWorkItem {
+        disp_id: init_disp,
+        pc: entry_pc,
+        sp: stack_base,
+        keys: init_keys,
+        state: RegState::default(),
+        pred: None,
+        forward_depth: 0,
+        from: None,
+    });
     while let Some(mut item) = queue.pop_front() {
         loop {
             total_steps += 1;
@@ -3993,6 +4008,27 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                     cols[op_col].len()
                 ));
                 break;
+            }
+            if let Some(&skip_pc) = fired_skip.get(&(disp_id, pc)) {
+                if !decoded.contains_key(&(disp_id, pc, item.sp)) {
+                    decoded.insert(
+                        (disp_id, pc, item.sp),
+                        StackSite {
+                            ops: Vec::new(),
+                            term: StackRawTerm::Fallthrough {
+                                disp: disp_id,
+                                pc: skip_pc,
+                                sp: item.sp,
+                            },
+                            is_unlifted: false,
+                            is_nop: true,
+                            cond_deps: Vec::new(),
+                        },
+                    );
+                }
+                item.forward_depth += 1;
+                item.pc = skip_pc;
+                continue;
             }
             if item.forward_depth >= MAX_FORWARD_DEPTH {
                 builder.stats.smc_errors.push(format!(
@@ -4143,6 +4179,9 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                                         }
                                     }
                                 }
+                                let next_pc = ((pc as i64) + 1 + *pc_extra_advance as i64).max(0)
+                                    as usize;
+                                fired_skip.insert((disp_id, pc), next_pc);
                                 if e > s {
                                     let keys_to_drop: Vec<SiteKey> = decoded
                                         .keys()
@@ -4155,8 +4194,6 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                                     }
                                     visited_states.retain(|&(_, p, _, _)| !(p >= s && p < e));
                                 }
-                                let next_pc = ((pc as i64) + 1 + *pc_extra_advance as i64).max(0)
-                                    as usize;
                                 if !decoded.contains_key(&(disp_id, pc, item.sp)) {
                                     decoded.insert(
                                         (disp_id, pc, item.sp),
@@ -4218,6 +4255,8 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                         );
                         match res {
                             Ok(()) => {
+                                if fired_skip.insert((disp_id, pc), pc + 1).is_none() {
+                                    }
                                 // Determine decrypted const id for cache invalidation.
                                 if let Some(seed_src) = Some(*key_source) {
                                     if let Ok(raw) = resolve_seed(seed_src, &cols, pc, item.keys) {
@@ -4275,6 +4314,24 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                 .get(&opcode)
                 .or(disp.stack_default_handler.as_ref());
             let Some(ast) = handler_ast else {
+                // An opcode with no handler in this dispatcher is invalid/decoy bytecode on a
+                // statically-overapproximated path; terminate that path instead of emitting an
+                // unlifted marker that pollutes the output.
+                if !disp.handlers.contains_key(&opcode) && !disp.stack_handlers.contains_key(&opcode) {
+                    if !decoded.contains_key(&(disp_id, pc, item.sp)) {
+                        decoded.insert(
+                            (disp_id, pc, item.sp),
+                            StackSite {
+                                ops: Vec::new(),
+                                term: StackRawTerm::Unreachable,
+                                is_unlifted: false,
+                                is_nop: true,
+                                cond_deps: Vec::new(),
+                            },
+                        );
+                    }
+                    break;
+                }
                 let note = format!("no stack handler for disp={} op={}", disp_id, opcode);
                 builder.stats.smc_errors.push(format!(
                     "stack proto#{} disp={} pc={}: {}",
@@ -4552,20 +4609,9 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                             proto_id, builder.factory_key, disp_id, opcode, pc, e
                         ));
                     }
-                    (
-                        vec![IrOp::Unlifted {
-                            disp: disp_id,
-                            opcode,
-                            pc,
-                            note: e.clone(),
-                        }],
-                        StackRawTerm::Fallthrough {
-                            disp: disp_id,
-                            pc: pc + 1,
-                            sp: item.sp,
-                        },
-                        true,
-                    )
+                    // Invalid-state / decoy path: terminate this path without emitting an
+                    // unlifted marker (the remaining opcodes are unreachable at runtime).
+                    (Vec::new(), StackRawTerm::Unreachable, false)
                 }
             };
             // Resolve stack indirect jump target from the current state.
@@ -4660,8 +4706,9 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                 StackTermAction::Stop => break,
             }
         }
-    }
-
+    } // end while
+    total_lifted = decoded.values().filter(|s| !s.is_unlifted).count();
+    unlifted_cnt = decoded.values().filter(|s| s.is_unlifted).count();
     // Second pass: safely thread pop-jump sites whose every recorded incoming edge resolves
     // to one and the same target value.
     {

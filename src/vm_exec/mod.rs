@@ -24,7 +24,8 @@ use self::roblox_env::{HostFnKind, RobloxEnv};
 const LUAI_MAXCALLS: usize = 20_000;
 const LUAI_ERRFUNC_EXTRA: usize = 2_500;
 const LUAI_MAXCCALLS: usize = 200;
-const MAX_VM_STEPS: u64 = 5_000_000;
+// Effectively infinite: Stage-2.5 bootstrap execution is not cut off at 5,000,001 steps.
+const MAX_VM_STEPS: u64 = u64::MAX;
 const SELF_WIPE_THRESHOLD: u32 = 256;
 const SELF_WIPE_ERR_PREFIX: &str = "anti-dump self-destruct trap: ";
 
@@ -91,6 +92,7 @@ impl FallbackHints {
 pub struct UnpackReport {
     pub user_root_proto_id: ProtoId,
     pub user_root_closure: Val,
+    pub user_root_args: Vec<Val>,
     pub user_chunk_id: Option<u64>,
     pub chunk1_id: u64,
     pub vm_steps: u64,
@@ -203,6 +205,7 @@ struct LuaCoro {
     ast_eager: Option<AstCoroState>,
 }
 
+
 pub struct BootstrapVm<'a> {
     pub lifted_factories: &'a HashMap<String, LiftedVmFactory>,
     pub outer_table: Rc<RefCell<LuaTable>>,
@@ -213,7 +216,7 @@ pub struct BootstrapVm<'a> {
     pub max_vm_steps: u64,
     /// When true, calling ANY VM proto whose `chunk_id != chunk1_id` halts immediately with `UserEntryReached`.
     pub enforce_user_halt: bool,
-    pub user_root_captured: Option<(ProtoId, Val, Option<u64>)>,
+    pub user_root_captured: Option<(ProtoId, Val, Option<u64>, Vec<Val>)>,
     /// Cached per-proto runtime tables (shared across recursive calls so SMC persists!)
     proto_cache: HashMap<ProtoId, Rc<RefCell<VmProtoRuntime>>>,
     /// Per-instance upvals & l2 keys extracted from `ProtoCurried` instantiation
@@ -251,6 +254,40 @@ pub struct BootstrapVm<'a> {
     unassigned_rt_builtins: Vec<BuiltinId>,
     deferred_rt_slots: HashMap<u64, i64>,
     pub resolved_rt_builtins: HashMap<i64, BuiltinId>,
+    /// Probe mode: capture pristine copies of user-proto int-column tables before runtime SMC
+    /// mutates them, so static Stage-4 lifting can re-apply SMC cleanly afterwards.
+    probe_snapshot_cols: bool,
+    probe_col_snapshots: Vec<(
+        Rc<RefCell<LuaTable>>,
+        Vec<Val>,
+        Vec<(TableKeyVal, Val, Val)>,
+        HashMap<TableKeyVal, usize>,
+    )>,
+    probe_snapshotted_ids: HashSet<u64>,
+    /// Live Lua tables/closures harvested from suspended VM frames during probing, scanned by
+    /// `probe_explore_closures` so local-only feature modules/callbacks are reachable.
+    probe_scan_roots: Vec<Val>,
+}
+
+fn trusted_user_closure(
+    ev: &Evaluator,
+    c: &Rc<Closure>,
+    root_pid_opt: Option<ProtoId>,
+) -> bool {
+    if let Some(&pid) = ev.closure_to_proto.get(&c.id) {
+        if Some(pid) == root_pid_opt {
+            return false;
+        }
+        if let Some(root) = root_pid_opt {
+            if pid < root {
+                return false;
+            }
+        }
+        if let Some(cap) = ev.captured_protos.get(pid) {
+            return cap.kind == crate::deser::RawProtoKind::Vm;
+        }
+    }
+    false
 }
 
 impl<'a> BootstrapVm<'a> {
@@ -312,10 +349,7 @@ impl<'a> BootstrapVm<'a> {
             env,
             chunk1_id,
             vm_steps: 0,
-            max_vm_steps: std::env::var("LURAPH_MAX_VM_STEPS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(MAX_VM_STEPS),
+            max_vm_steps: MAX_VM_STEPS,
             enforce_user_halt: true,
             user_root_captured: None,
             proto_cache: HashMap::new(),
@@ -340,6 +374,10 @@ impl<'a> BootstrapVm<'a> {
             unassigned_rt_builtins,
             deferred_rt_slots: HashMap::new(),
             resolved_rt_builtins: HashMap::new(),
+            probe_snapshot_cols: false,
+            probe_col_snapshots: Vec::new(),
+            probe_snapshotted_ids: HashSet::new(),
+            probe_scan_roots: Vec::new(),
         }
     }
 
@@ -496,6 +534,22 @@ impl<'a> BootstrapVm<'a> {
             }
         });
         let chunk_id = chunk_tbl.as_ref().map(|t| t.borrow().id).unwrap_or(0);
+        if self.probe_snapshot_cols && chunk_id != self.chunk1_id {
+            for tbl_opt in &int_col_tables {
+                if let Some(tbl) = tbl_opt {
+                    let tid = tbl.borrow().id;
+                    if self.probe_snapshotted_ids.insert(tid) {
+                        let tb = tbl.borrow();
+                        self.probe_col_snapshots.push((
+                            tbl.clone(),
+                            tb.array.clone(),
+                            tb.entries.clone(),
+                            tb.index.clone(),
+                        ));
+                    }
+                }
+            }
+        }
         let entry_pc = roles
             .entry_pc_arg_idx
             .and_then(|aidx| cap.factory_args.get(aidx)?.as_i64())
@@ -594,7 +648,7 @@ impl<'a> BootstrapVm<'a> {
                     upvals = v.clone();
                 }
             }
-            for kidx in 0..2 {
+            for kidx in 0..3 {
                 if keys[kidx].is_none() {
                     if let Some(aidx) = roles.key_l2_arg_idx[kidx] {
                         if let Some(v) = l2.get(aidx).and_then(|x| x.as_i64()) {
@@ -614,7 +668,7 @@ impl<'a> BootstrapVm<'a> {
                 }
             }
         }
-        for kidx in 0..2 {
+        for kidx in 0..3 {
             if keys[kidx].is_none() {
                 for (name, cell) in &closure.upvals {
                     if matches!(
@@ -674,7 +728,19 @@ impl<'a> BootstrapVm<'a> {
                 if self.enforce_user_halt {
             let cid = self.chunk_id_of_proto(ev, pid);
             if cid != Some(self.chunk1_id) {
-                self.user_root_captured = Some((pid, Val::Closure(closure.clone()), cid));
+                if std::env::var("LURAPH_DBG_HALT").is_ok() {
+                    let d: Vec<String> = args.iter().map(|v| match v {
+                        Val::Nil => "nil".into(),
+                        Val::Num(n) => format!("num({})", n),
+                        Val::Str(s) => format!("str({})", String::from_utf8_lossy(&s[..s.len().min(24)])),
+                        Val::Bool(b) => format!("bool({})", b),
+                        Val::Table(t) => format!("table(id={},arr={})", t.borrow().id, t.borrow().array.len()),
+                        Val::Closure(c) => format!("closure({})", c.id),
+                        other => other.type_name().to_string(),
+                    }).collect();
+                    eprintln!("[DBG HALT] pid={} chunk={:?} argcount={} args=[{}]", pid, cid, args.len(), d.join(", "));
+                }
+                self.user_root_captured = Some((pid, Val::Closure(closure.clone()), cid, args));
                 return Err(EvalError::UserEntryReached(pid));
             }
         }
@@ -774,7 +840,6 @@ impl<'a> BootstrapVm<'a> {
                 let f = self.top_frame()?;
                 (f.proto_id, f.factory_key.clone(), f.disp_id, f.pc, f.keys)
             };
-
             let rt = self.proto_rt(pid)?;
             let fac = self.factory(&fkey)?;
 
@@ -825,6 +890,7 @@ impl<'a> BootstrapVm<'a> {
                     let mut probe_cid: Option<i64> = None;
                     {
                         let mut rtb = rt.borrow_mut();
+                        self.observed_dyn_keys.entry((pid, pc)).or_insert(keys);
                         let mut eff_keys = keys;
                         let eff_key_idx = if *key_init_disp {
                             eff_keys[0] = Some(205);
@@ -898,7 +964,6 @@ impl<'a> BootstrapVm<'a> {
                     pid, disp_id, pc, opcode
                 ))
             })?;
-            
             match sem {
                 VmHandlerSemantics::Nop => {
                     self.top_frame_mut()?.pc = pc + 1;
@@ -931,6 +996,7 @@ impl<'a> BootstrapVm<'a> {
                     nop_val,
                     pc_extra_advance,
                 } => {
+                    self.observed_dyn_keys.entry((pid, pc)).or_insert(keys);
                     if self.xorshift_done.insert((pid, pc)) {
                         let mut rtb = rt.borrow_mut();
                         let (s, e) = apply_xorshift29(
@@ -962,6 +1028,7 @@ impl<'a> BootstrapVm<'a> {
                     varint,
                     patches,
                 } => {
+                    self.observed_dyn_keys.entry((pid, pc)).or_insert(keys);
                     {
                         let mut rtb = rt.borrow_mut();
                         let ctbl = rtb.chunk_tbl.clone();
@@ -1392,7 +1459,10 @@ impl<'a> BootstrapVm<'a> {
         if self.enforce_user_halt {
             if let Some(cid) = self.chunk_id_of_proto(ev, pid) {
                 if cid != self.chunk1_id {
-                    self.user_root_captured = Some((pid, Val::Closure(c.clone()), Some(cid)));
+                    if std::env::var("LURAPH_DBG_HALT").is_ok() {
+                        eprintln!("[DBG HALT-AST] pid={} chunk={:?} argcount={}", pid, cid, args.len());
+                    }
+                    self.user_root_captured = Some((pid, Val::Closure(c.clone()), Some(cid), args));
                     return Err(EvalError::UserEntryReached(pid));
                 }
             }
@@ -1425,6 +1495,7 @@ impl<'a> BootstrapVm<'a> {
         res
     }
 
+
     fn call_value_sync(
         &mut self,
         ev: &mut Evaluator,
@@ -1442,7 +1513,9 @@ impl<'a> BootstrapVm<'a> {
                     self.push_vm_frame(ev, c, pid, args, base_depth)?;
                     self.run_vm_until(ev, base_depth)
                 }
-                _ => ev.call_val_hosted(Val::Closure(c), args, Some(self)),
+                _ => {
+                    ev.call_val_hosted(Val::Closure(c), args, Some(self))
+                }
             },
             Val::Builtin(bid) => {
                 if let Some(res) = self.handle_builtin_hook(ev, bid, args.clone()) {
@@ -2462,9 +2535,15 @@ impl<'a> BootstrapVm<'a> {
         }
         let saved_max = ev.max_steps;
         ev.max_steps = ev.steps.saturating_add(10_000_000);
+        let tbl_id_for_dbg = tbl.borrow().id;
         let res = ev.index_get_hosted(Val::Table(tbl), Val::Num(idx as f64), Some(self));
         ev.max_steps = saved_max;
         let v = res?;
+        if std::env::var("LURAPH_DBG_PROTO_CONST").is_ok() && matches!(&v, Val::Closure(_)) {
+            if let Some((_, cid, _)) = &pool_key {
+                eprintln!("[DBG VMPROTOCONST] tbl={} idx={} cid={}", tbl_id_for_dbg, idx, cid);
+            }
+        }
         if let Some(pk) = pool_key {
             self.const_pool_cache.insert(pk, v.clone());
         }
@@ -3204,7 +3283,7 @@ impl<'a> BootstrapVm<'a> {
                     None
                 };
                 let t_name = t.type_name();
-                let v = ev.index_get_hosted(t, k, Some(self))?;
+                let v = ev.index_get_hosted(t.clone(), k.clone(), Some(self))?;
                 if matches!(v, Val::Nil) {
                     if let Some(ks) = k_str {
                         if self.recent_nil_lookups.len() >= 12 {
@@ -3855,7 +3934,7 @@ impl<'a> BootstrapVm<'a> {
             }
         }
         if let Some(l2) = self.extract_closure_l2_args(ev, closure_val, pid) {
-            for kidx in 0..2 {
+            for kidx in 0..3 {
                 if keys[kidx].is_none() {
                     if let Some(aidx) = roles.key_l2_arg_idx[kidx] {
                         if let Some(v) = l2.get(aidx).and_then(|x| x.as_i64()) {
@@ -3866,7 +3945,7 @@ impl<'a> BootstrapVm<'a> {
             }
         }
         if let Val::Closure(closure) = closure_val {
-            for kidx in 0..2 {
+            for kidx in 0..3 {
                 if keys[kidx].is_none() {
                     for (name, cell) in &closure.upvals {
                         if matches!(
@@ -3883,6 +3962,381 @@ impl<'a> BootstrapVm<'a> {
             }
         }
         keys
+    }
+
+    /// Restore int-column tables of user protos mutated while probing dynamic execution,
+    /// so static Stage-4 lifting sees the original columns and can run its own SMC pass.
+    pub fn restore_probe_pristine_cols(&mut self) {
+        for (tbl, arr, entries, index) in self.probe_col_snapshots.drain(..) {
+            let mut tb = tbl.borrow_mut();
+            tb.array = arr;
+            tb.entries = entries;
+            tb.index = index;
+        }
+        self.probe_snapshotted_ids.clear();
+    }
+
+    /// Probe-run a captured user-chunk prototype (Stage-2.5 chunk #2) with a bounded step budget.
+    /// Used to let the real VM reach `NewClosure` sites so their Level-2 instantiation arguments
+    /// (keys + upvalue tables) are recorded before static lifting.
+    fn harvest_probe_frames(&mut self, _min_frames: usize) {
+        // Disabled: retaining suspended/local frame tables across thousands of speculative probe
+        // calls can pin huge temporary allocations and exhaust memory.
+    }
+
+    pub fn probe_run_user_root(
+        &mut self,
+        ev: &mut Evaluator,
+        closure_val: &Val,
+        pid: ProtoId,
+        args: Vec<Val>,
+        max_steps: u64,
+        max_yields: usize,
+    ) -> Result<Vec<Val>, EvalError> {
+        let Val::Closure(c) = closure_val.clone() else {
+            return Err(EvalError::Runtime("probe_run_user_root: not a closure".into()));
+        };
+        let prev_halt = self.enforce_user_halt;
+        self.enforce_user_halt = false;
+        let prev_snapshot = self.probe_snapshot_cols;
+        self.probe_snapshot_cols = true;
+        let saved_vm_max = self.max_vm_steps;
+        self.max_vm_steps = self.vm_steps.saturating_add(max_steps);
+        let saved_ev_max = ev.max_steps;
+        ev.max_steps = ev.steps.saturating_add(max_steps.saturating_mul(8).saturating_add(20_000_000));
+        let saved_active_p = self.active_coro;
+        let (outer_base, saved_dbg_p, saved_cdepth_p, saved_ccdepth_p) = match self.cur_coro() {
+            Ok(co) => (co.frames.len(), co.debug_stack.len(), co.call_depth, co.c_call_depth),
+            Err(_) => (0, 0, 0, 0),
+        };
+        let mut res = <Self as EvalHost>::call_vm_proto(self, ev, c, pid, args);
+        // Automatically resume top-level yields (wait()/task.wait/IsLoaded loops): deliver an
+        // empty result set to the pending VM call and continue execution.
+        let mut yields = 0usize;
+        while matches!(&res, Err(EvalError::Yield(_))) && yields < max_yields {
+            yields += 1;
+            let pending = {
+                match self.cur_coro_mut() {
+                    Ok(co) => match co.frames.last_mut() {
+                        Some(f) => {
+                            let pid = f.proto_id;
+                            let pc = f.pc;
+                            f.pending_call
+                                .take()
+                                .map(|(rets, next_disp, next_pc)| (pid, pc, rets, next_disp, next_pc))
+                        }
+                        None => None,
+                    },
+                    Err(_) => None,
+                }
+            };
+            let Some((pid, pc, rets, next_disp, next_pc)) = pending else {
+                break;
+            };
+            let Ok(rt) = self.proto_rt(pid) else { break; };
+            if self.store_call_rets(ev, &rt, pc, &rets, Vec::new()).is_err() {
+                break;
+            }
+            if let Ok(co) = self.cur_coro_mut() {
+                if let Some(f) = co.frames.last_mut() {
+                    f.disp_id = next_disp;
+                    f.pc = next_pc;
+                }
+            }
+            res = self.run_vm_until(ev, outer_base);
+        }
+        if res.is_err() && !matches!(res, Err(EvalError::Yield(_))) && std::env::var("LURAPH_DBG_VM_ERR").is_ok() {
+            if let Ok(co) = self.cur_coro() {
+                let fr: Vec<String> = co.frames.iter().rev().take(16).map(|f| format!("p#{} d={} pc={}", f.proto_id, f.disp_id, f.pc)).collect();
+                eprintln!("[DBG PROBEERR] yields={} err={:?} frames=[{}]", yields, res.as_ref().err(), fr.join(", "));
+                for f in co.frames.iter().rev().take(4) {
+                    let pid = f.proto_id; let did = f.disp_id; let pc = f.pc;
+                    if let Ok(rt) = self.proto_rt(pid) {
+                        let rtb = rt.borrow();
+                        if let Some(fac) = self.lifted_factories.get(&f.factory_key) {
+                            if let Some(disp) = fac.dispatchers.get(&did) {
+                                let raw = rtb.cols[disp.op_col as usize].get(pc).copied().unwrap_or(-1) as u32;
+                                let sem = disp.handlers.get(&raw).map(|s| format!("{:?}", s)).unwrap_or_else(|| "NONE".into());
+                                eprintln!("[DBG PROBEFRAME] p#{} d={} pc={} rawop={} sem={}", pid, did, pc, raw, sem.chars().take(600).collect::<String>());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Harvest locals/upvalues from the suspended root frame (or returned closures) so the
+        // closure explorer can invoke feature modules that are never stored in globals.
+        self.harvest_probe_frames(0);
+        if let Ok(vals) = &res {
+            for v in vals {
+                if matches!(v, Val::Table(_) | Val::Closure(_)) {
+                    self.probe_scan_roots.push(v.clone());
+                }
+            }
+        }
+        if res.is_err() {
+            // Restore stack state after terminal errors/yield-limit stops so subsequent
+            // constant-decoding calls do not inherit stale probe frames.
+            self.active_coro = saved_active_p;
+            if let Some(co) = self.coros.get_mut(&saved_active_p) {
+                co.frames.truncate(outer_base);
+                co.debug_stack.truncate(saved_dbg_p);
+                co.call_depth = saved_cdepth_p;
+                co.c_call_depth = saved_ccdepth_p;
+            }
+        }
+        self.max_vm_steps = saved_vm_max;
+        ev.max_steps = saved_ev_max;
+        self.enforce_user_halt = prev_halt;
+        self.probe_snapshot_cols = prev_snapshot;
+        res
+    }
+
+    fn probe_call_value_bounded(
+        &mut self,
+        ev: &mut Evaluator,
+        func: &Val,
+        args: Vec<Val>,
+        max_steps: u64,
+    ) -> Result<Vec<Val>, EvalError> {
+        let saved_active = self.active_coro;
+        let (base_frames, saved_dbg, saved_cdepth, saved_ccdepth) = match self.cur_coro() {
+            Ok(co) => (
+                co.frames.len(),
+                co.debug_stack.len(),
+                co.call_depth,
+                co.c_call_depth,
+            ),
+            Err(_) => (0, 0, 0, 0),
+        };
+        let prev_halt = self.enforce_user_halt;
+        let prev_snap = self.probe_snapshot_cols;
+        self.enforce_user_halt = false;
+        self.probe_snapshot_cols = true;
+        let saved_vm_max = self.max_vm_steps;
+        self.max_vm_steps = self.vm_steps.saturating_add(max_steps);
+        let saved_ev_max = ev.max_steps;
+        ev.max_steps = ev
+            .steps
+            .saturating_add(max_steps.saturating_mul(8).saturating_add(2_000_000));
+        let res = ev.call_val_hosted(func.clone(), args, Some(self));
+        self.max_vm_steps = saved_vm_max;
+        ev.max_steps = saved_ev_max;
+        self.enforce_user_halt = prev_halt;
+        self.probe_snapshot_cols = prev_snap;
+        if res.is_err() {
+            self.active_coro = saved_active;
+            if let Some(co) = self.coros.get_mut(&saved_active) {
+                if co.frames.len() > base_frames {
+                    co.frames.truncate(base_frames);
+                }
+                if co.debug_stack.len() > saved_dbg {
+                    co.debug_stack.truncate(saved_dbg);
+                }
+                if co.call_depth > saved_cdepth {
+                    co.call_depth = saved_cdepth;
+                }
+                if co.c_call_depth > saved_ccdepth {
+                    co.c_call_depth = saved_ccdepth;
+                }
+            }
+        }
+        res
+    }
+
+    /// Probe exploration: traverse tables reachable from the script environment and invoke
+    /// user closures with permissive proxy args (bounded steps per call) so their bodies can
+    /// instantiate nested prototypes not reached by top-level initialization.
+    pub fn probe_explore_closures(
+        &mut self,
+        ev: &mut Evaluator,
+        max_calls: usize,
+        steps_per_call: u64,
+        max_rounds: usize,
+    ) -> (usize, usize) {
+        let Some(proxy) = self.env.probe_proxy_val.clone() else {
+            return (0, 0);
+        };
+        let start_cap = ev.captured_protos.len();
+        let mut called_ids: HashSet<u64> = HashSet::new();
+        let mut total_calls = 0usize;
+        let root_pid_opt = self.user_root_captured.as_ref().map(|(p, _, _, _)| *p);
+        let prev_panic_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        for _round in 0..max_rounds {
+            let mut q: std::collections::VecDeque<(Rc<RefCell<LuaTable>>, usize)> =
+                std::collections::VecDeque::new();
+            let mut seen_tbl: HashSet<u64> = HashSet::new();
+            let mut funcs: Vec<(u64, Val)> = Vec::new();
+            let mut seen_fn: HashSet<u64> = HashSet::new();
+            let et = self.env.env_table.clone();
+            let eid = et.borrow().id;
+            seen_tbl.insert(eid);
+            q.push_back((et, 0));
+            let scan_roots = std::mem::take(&mut self.probe_scan_roots);
+            for root in scan_roots {
+                match root {
+                    Val::Table(tt) => {
+                        let id = tt.borrow().id;
+                        if seen_tbl.insert(id) {
+                            q.push_back((tt, 0));
+                        }
+                    }
+                    Val::Closure(cc) => {
+                        if trusted_user_closure(ev, &cc, root_pid_opt)
+                            && seen_fn.insert(cc.id)
+                            && !called_ids.contains(&cc.id)
+                        {
+                            funcs.push((cc.id, Val::Closure(cc)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let max_depth = 4usize;
+            while let Some((tbl, depth)) = q.pop_front() {
+                if seen_tbl.len() > 8000 {
+                    break;
+                }
+                let vals: Vec<Val> = {
+                    let tb = tbl.borrow();
+                    if tb.array.len() > 500_000 || tb.entries.len() > 500_000 {
+                        continue;
+                    }
+                    tb.array
+                        .iter()
+                        .cloned()
+                        .chain(tb.entries.iter().map(|(_, _, v)| v.clone()))
+                        .collect()
+                };
+                for v in vals {
+                    match &v {
+                        Val::Table(tt) => {
+                            if depth < max_depth {
+                                let id = tt.borrow().id;
+                                if seen_tbl.insert(id) {
+                                    q.push_back((tt.clone(), depth + 1));
+                                }
+                            }
+                        }
+                        Val::Closure(c) => {
+                            // Enqueue upvalue values (tables/closures) too; script registries often
+                            // hang off closure upvalues rather than globals.
+                            if depth < max_depth {
+                                let uvals: Vec<Val> = c
+                                    .upvals
+                                    .iter()
+                                    .map(|(_, cell)| cell.borrow().clone())
+                                    .collect();
+                                for uv in uvals {
+                                    match uv {
+                                        Val::Table(tt) => {
+                                            let id = tt.borrow().id;
+                                            if seen_tbl.insert(id) {
+                                                q.push_back((tt.clone(), depth + 1));
+                                            }
+                                        }
+                                        Val::Closure(cc) => {
+                                            if trusted_user_closure(ev, &cc, root_pid_opt) && seen_fn.insert(cc.id)
+                                                && !called_ids.contains(&cc.id)
+                                            {
+                                                funcs.push((cc.id, Val::Closure(cc)));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if called_ids.contains(&c.id) || !seen_fn.insert(c.id) {
+                                continue;
+                            }
+                            if trusted_user_closure(ev, c, root_pid_opt) {
+                                funcs.push((c.id, v.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if funcs.is_empty() {
+                break;
+            }
+            if std::env::var("LURAPH_DBG_EXPLORE").is_ok() {
+                eprintln!(
+                    "[DBG EXPLORE] round={} funcs_avail={} called={} cap={}",
+                    _round,
+                    funcs.len(),
+                    total_calls,
+                    ev.captured_protos.len()
+                );
+            }
+            let args_mode = std::env::var("LURAPH_EXPLORE_ARGS")
+                .or_else(|_| std::env::var("DIAG_EXPLORE_ARGS"))
+                .unwrap_or_default();
+            let mut new_this_round = 0usize;
+            for (cid, fval) in funcs {
+                if total_calls >= max_calls {
+                    break;
+                }
+                called_ids.insert(cid);
+                total_calls += 1;
+                let before = ev.captured_protos.len();
+                let try_args: Vec<Val> = if args_mode == "nil" {
+                    Vec::new()
+                } else if args_mode == "alt" && total_calls % 2 == 0 {
+                    Vec::new()
+                } else if args_mode == "many" && total_calls % 3 == 1 {
+                    Vec::new()
+                } else if args_mode == "many" && total_calls % 3 == 2 {
+                    vec![Val::Num(0.0), Val::Str(b"".to_vec()), proxy.clone()]
+                } else {
+                    vec![proxy.clone(), proxy.clone(), proxy.clone()]
+                };
+                let saved_active_p = self.active_coro;
+                let (pf, pd, pcd, pccd) = match self.cur_coro() {
+                    Ok(co) => (co.frames.len(), co.debug_stack.len(), co.call_depth, co.c_call_depth),
+                    Err(_) => (0, 0, 0, 0),
+                };
+                let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.probe_call_value_bounded(ev, &fval, try_args.clone(), steps_per_call)
+                }));
+                if call_res.is_err() {
+                    self.active_coro = saved_active_p;
+                    if let Some(co) = self.coros.get_mut(&saved_active_p) {
+                        co.frames.truncate(pf);
+                        co.debug_stack.truncate(pd);
+                        co.call_depth = pcd;
+                        co.c_call_depth = pccd;
+                    }
+                }
+                if ev.captured_protos.len() == before && (args_mode == "both" || args_mode == "many") {
+                    let nil_args: Vec<Val> = Vec::new();
+                    let saved_active_p2 = self.active_coro;
+                    let (pf2, pd2, pcd2, pccd2) = match self.cur_coro() {
+                        Ok(co) => (co.frames.len(), co.debug_stack.len(), co.call_depth, co.c_call_depth),
+                        Err(_) => (0, 0, 0, 0),
+                    };
+                    let call_res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.probe_call_value_bounded(ev, &fval, nil_args, steps_per_call)
+                    }));
+                    if call_res2.is_err() {
+                        self.active_coro = saved_active_p2;
+                        if let Some(co) = self.coros.get_mut(&saved_active_p2) {
+                            co.frames.truncate(pf2);
+                            co.debug_stack.truncate(pd2);
+                            co.call_depth = pcd2;
+                            co.c_call_depth = pccd2;
+                        }
+                    }
+                }
+                new_this_round += ev.captured_protos.len().saturating_sub(before);
+            }
+            if total_calls >= max_calls || new_this_round == 0 {
+                break;
+            }
+        }
+        std::panic::set_hook(prev_panic_hook);
+        (total_calls, ev.captured_protos.len().saturating_sub(start_cap))
     }
 
     /// Execute a Stage-4 lazy constant lookup (`const_table[pc]`) using this VM so Chunk-2's
@@ -3909,7 +4363,7 @@ impl<'a> BootstrapVm<'a> {
             )
         };
         ev.max_steps = ev.steps.saturating_add(40_000_000);
-        self.max_vm_steps = self.vm_steps.saturating_add(8_000_000);
+        self.max_vm_steps = self.max_vm_steps.max(self.vm_steps.saturating_add(8_000_000));
         let res = ev.index_get_hosted(
             Val::Table(const_table.clone()),
             Val::Num(pc as f64),
@@ -3952,9 +4406,41 @@ impl<'a> EvalHost for BootstrapVm<'a> {
         if self.proto_needs_ast_fallback(ev, pid) {
             return self.exec_vm_proto_ast_fallback(ev, closure, pid, args);
         }
-        let base_depth = self.cur_coro()?.frames.len();
+        let saved_active = self.active_coro;
+        let saved_chain_len = self.coro_call_chain.len();
+        let (saved_frames, saved_dbg, saved_cdepth, saved_ccdepth) = {
+            let co = self.cur_coro()?;
+            (
+                co.frames.len(),
+                co.debug_stack.len(),
+                co.call_depth,
+                co.c_call_depth,
+            )
+        };
+        let base_depth = saved_frames;
         self.push_vm_frame(ev, closure, pid, args, base_depth)?;
-        self.run_vm_until(ev, base_depth)
+        let res = self.run_vm_until(ev, base_depth);
+        // On fatal errors the VM aborts mid-stack: unwind the frames/call counters back to
+        // the pre-call snapshot so failed speculative calls (e.g. constant decoding probes)
+        // never leak stack depth into subsequent evaluations. Yields are resumable control
+        // flow and must keep their frames intact.
+        if res.is_err() && !matches!(res, Err(EvalError::Yield(_))) {
+            if std::env::var("LURAPH_DBG_VM_ERR").is_ok() {
+                if let Some(co) = self.coros.get(&saved_active) {
+                    let fr: Vec<String> = co.frames.iter().rev().take(12).map(|f| format!("p#{} d={} pc={}", f.proto_id, f.disp_id, f.pc)).collect();
+                    eprintln!("[DBG VMERR] err={:?} frames=[{}]", res.as_ref().err(), fr.join(", "));
+                }
+            }
+            self.active_coro = saved_active;
+            self.coro_call_chain.truncate(saved_chain_len);
+            if let Some(co) = self.coros.get_mut(&saved_active) {
+                co.frames.truncate(saved_frames);
+                co.debug_stack.truncate(saved_dbg);
+                co.call_depth = saved_cdepth;
+                co.c_call_depth = saved_ccdepth;
+            }
+        }
+        res
     }
 
     fn call_host_fn(
@@ -4025,6 +4511,10 @@ impl<'a> EvalHost for BootstrapVm<'a> {
         r: &Val,
     ) -> Option<Result<Val, EvalError>> {
         self.env.binop_roblox(ev, op, l, r)
+    }
+
+    fn probe_proxy(&self) -> Option<Val> {
+        self.env.probe_proxy_val.clone()
     }
 
     fn get_global(&mut self, _ev: &mut Evaluator, name: &str) -> Option<Val> {
@@ -4194,10 +4684,10 @@ pub fn unpack_user_chunk_detailed<'a>(
 
     match exec_res {
         Err(EvalError::UserEntryReached(user_pid)) => {
-            let (pid, closure_val, user_chunk_id) = vm
+            let (pid, closure_val, user_chunk_id, user_root_args) = vm
                 .user_root_captured
                 .clone()
-                .unwrap_or((user_pid, Val::Nil, None));
+                .unwrap_or((user_pid, Val::Nil, None, Vec::new()));
             // Collect all Chunk-1 bootstrap proto IDs so Stage 6 can hide them unless `--keep-bootstrap`!
             let mut bootstrap_proto_ids = HashSet::new();
             for cap in &session.evaluator.captured_protos {
@@ -4214,6 +4704,7 @@ pub fn unpack_user_chunk_detailed<'a>(
             let report = UnpackReport {
                 user_root_proto_id: pid,
                 user_root_closure: closure_val,
+                user_root_args,
                 user_chunk_id,
                 chunk1_id,
                 vm_steps: vm.vm_steps,

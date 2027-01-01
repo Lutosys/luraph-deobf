@@ -1,6 +1,29 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+
+thread_local! {
+    static BUILTIN_GAME_ID: Cell<u64> = Cell::new(0);
+}
+
+/// Sets a built-in game profile's DataModel.GameId for subsequent Stage-2.5 environments
+/// on the current worker thread (keeps parallel corpus jobs isolated).
+pub fn set_builtin_game_id(id: Option<u64>) {
+    BUILTIN_GAME_ID.with(|cell| cell.set(id.unwrap_or(0)));
+}
+
+fn resolve_data_model_place_id() -> u64 {
+    std::env::var("LURAPH_PLACE_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn resolve_data_model_game_id() -> u64 {
+    if let Ok(raw) = std::env::var("LURAPH_GAME_ID") {
+        if let Ok(v) = raw.parse::<u64>() {
+            return v;
+        }
+    }
+    BUILTIN_GAME_ID.with(|cell| cell.get())
+}
 
 use crate::cfg::unicode_norm::{nfc_normalize, nfd_normalize};
 use crate::deser::builtins::{arg_num, arg_str, arg_table};
@@ -121,6 +144,8 @@ pub enum HostFnKind {
     GenericMethod(&'static str),
     // Generic no-op / identity stub for harmless method calls on mocks
     NoopMethod,
+    /// Probe-mode permissive object: indexing/calling it returns itself.
+    ProbeProxy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +176,8 @@ pub struct RobloxEnv {
     pub instance_vals: HashMap<u64, Val>,
     pub services: HashMap<String, Val>,
     pub game_id: u64,
+    pub data_model_game_id: u64,
+    pub data_model_place_id: u64,
     pub game_val: Val,
     pub workspace_val: Val,
     pub enum_root_id: u64,
@@ -169,6 +196,7 @@ pub struct RobloxEnv {
     pub method_cache: HashMap<(&'static str, &'static str), Val>,
     /// Captured `print(...)` / `warn(...)` messages emitted during bootstrap
     pub output_log: Vec<String>,
+    pub probe_proxy_val: Option<Val>,
     /// Separate `getrenv()` table & cloned-function targets for executor-targeted scripts
     pub renv_table: Option<Rc<RefCell<LuaTable>>>,
     pub cloned_fns: HashMap<u64, Val>,
@@ -200,6 +228,8 @@ impl RobloxEnv {
             instance_vals: HashMap::new(),
             services: HashMap::new(),
             game_id,
+            data_model_game_id: resolve_data_model_game_id(),
+            data_model_place_id: resolve_data_model_place_id(),
             game_val: game_val.clone(),
             workspace_val: workspace_val.clone(),
             enum_root_id,
@@ -216,6 +246,7 @@ impl RobloxEnv {
             connections: HashMap::new(),
             method_cache: HashMap::new(),
             output_log: Vec::new(),
+            probe_proxy_val: None,
             renv_table: None,
             cloned_fns: HashMap::new(),
         };
@@ -570,6 +601,27 @@ impl RobloxEnv {
     /// Populate Roblox executor globals (`getgenv`, `clonefunction`, `getrawmetatable`,
     /// `setrawmetatable`, `islclosure`, `iscclosure`, `request`/`http_request`) for scripts
     /// compiled for executor environments that unconditionally call `getgenv()` during bootstrap.
+    /// Enable permissive probing: missing globals resolve to a callable/indexable proxy object
+    /// so a script can run past unknown Roblox APIs while its closure structure is discovered.
+    pub fn enable_permissive_globals(&mut self, ev: &mut Evaluator) {
+        let pid = ev.next_id();
+        let proxy = Rc::new(RefCell::new(LuaTable::new(pid)));
+        let mt_id = ev.next_id();
+        let mut mt = LuaTable::new(mt_id);
+        let f_idx = self.alloc_host_fn(ev, "__probe_index", HostFnKind::ProbeProxy);
+        let f_call = self.alloc_host_fn(ev, "__probe_call", HostFnKind::ProbeProxy);
+        let _ = mt.raw_set(Val::Str(b"__index".to_vec()), f_idx);
+        let _ = mt.raw_set(Val::Str(b"__call".to_vec()), f_call);
+        proxy.borrow_mut().metatable = Some(Rc::new(RefCell::new(mt)));
+        let proxy_val = Val::Table(proxy);
+        self.probe_proxy_val = Some(proxy_val);
+        let emt_id = ev.next_id();
+        let mut emt = LuaTable::new(emt_id);
+        let f_env = self.alloc_host_fn(ev, "__probe_global", HostFnKind::ProbeProxy);
+        let _ = emt.raw_set(Val::Str(b"__index".to_vec()), f_env);
+        self.env_table.borrow_mut().metatable = Some(Rc::new(RefCell::new(emt)));
+    }
+
     pub fn enable_executor_globals(&mut self, ev: &mut Evaluator) {
         let renv_id = ev.next_id();
         let renv = Rc::new(RefCell::new(LuaTable::new(renv_id)));
@@ -660,10 +712,14 @@ impl RobloxEnv {
             return v.clone();
         }
         let id = ev.next_id();
+        let display_name = match svc_name {
+            "RunService" => "Run Service",
+            _ => svc_name,
+        };
         let tbl = Rc::new(RefCell::new(LuaTable::new(id)));
         let _ = tbl
             .borrow_mut()
-            .raw_set(Val::Str(b"Name".to_vec()), Val::Str(svc_name.as_bytes().to_vec()));
+            .raw_set(Val::Str(b"Name".to_vec()), Val::Str(display_name.as_bytes().to_vec()));
         let _ = tbl
             .borrow_mut()
             .raw_set(Val::Str(b"ClassName".to_vec()), Val::Str(svc_name.as_bytes().to_vec()));
@@ -672,7 +728,7 @@ impl RobloxEnv {
             id,
             MockInstance {
                 class_name: svc_name.to_string(),
-                name: svc_name.to_string(),
+                name: display_name.to_string(),
                 parent: Some(self.game_id),
                 size: (0.0, 0.0, 0.0, 0.0),
                 position: (0.0, 0.0, 0.0, 0.0),
@@ -1148,12 +1204,20 @@ impl RobloxEnv {
                             } else if let Some(static_name) = crate::roblox_api::lookup_method_static_name(&cls, &kstr) {
                                 Ok(self.cached_method(ev, "Instance", static_name, HostFnKind::GenericMethod(static_name)))
                             } else if let Some(pty) = crate::roblox_api::lookup_property_type(&cls, &kstr) {
+                                if cls == "DataModel" && kstr.as_ref() == "GameId" {
+                                    return Ok(Val::Num(self.data_model_game_id as f64));
+                                }
+                                if cls == "DataModel" && kstr.as_ref() == "PlaceId" {
+                                    return Ok(Val::Num(self.data_model_place_id as f64));
+                                }
                                 match pty {
                                     "bool" => Ok(Val::Bool(kstr.as_ref() == "Archivable")),
                                     "int" | "float" | "double" | "int64" => Ok(Val::Num(0.0)),
                                     "string" => Ok(Val::Str(Vec::new())),
-                                    _ => Ok(Val::Nil),
+                                    _ => Ok(self.probe_proxy_val.clone().unwrap_or(Val::Nil)),
                                 }
+                            } else if let Some(p) = self.probe_proxy_val.clone() {
+                                Ok(p)
                             } else {
                                 Err(EvalError::Runtime(format!(
                                     "[string \"luraph\"]:1: {} is not a valid member of {} \"{}\"",
@@ -3063,7 +3127,8 @@ impl RobloxEnv {
                     }
                 };
                 let id = ev.next_id();
-                self.random_states.insert(id, pcg32_seed(seed));
+                let st0 = pcg32_seed(seed);
+                self.random_states.insert(id, st0);
                 Ok(vec![Val::Userdata(
                     id,
                     "Random",
@@ -3094,7 +3159,8 @@ impl RobloxEnv {
                         self.random_states.insert(rid, st);
                         let lo = args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0);
                         let hi = args.get(2).and_then(|v| v.as_num()).unwrap_or(1.0);
-                        Ok(vec![Val::Num(lo + u * (hi - lo))])
+                        let res = lo + u * (hi - lo);
+                        Ok(vec![Val::Num(res)])
                     }
                     "NextInteger" => {
                         let lo = arg_num(&args, 1, "NextInteger")? as i64;
@@ -3107,7 +3173,8 @@ impl RobloxEnv {
                             pcg32_bounded_lemire(&mut st, span as u32) as i128
                         };
                         self.random_states.insert(rid, st);
-                        Ok(vec![Val::Num((lo as i128 + off) as f64)])
+                        let res = (lo as i128 + off) as f64;
+                        Ok(vec![Val::Num(res)])
                     }
                     "NextUnitVector" => {
                         let z = pcg32_next_double(&mut st) * 2.0 - 1.0;
@@ -3281,6 +3348,7 @@ impl RobloxEnv {
                 Ok(Vec::new())
             }
             HostFnKind::NoopMethod => Ok(Vec::new()),
+            HostFnKind::ProbeProxy => Ok(vec![self.probe_proxy_val.clone().unwrap_or(Val::Nil)]),
             // Handled directly by BootstrapVm (needs live stack/coros)
             HostFnKind::DebugInfo
             | HostFnKind::DebugTraceback
