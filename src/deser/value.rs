@@ -1008,6 +1008,14 @@ pub struct LuaTable {
     pub metatable: Option<Rc<RefCell<LuaTable>>>,
 }
 
+static DBG_TABLE_ID: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+#[inline]
+fn dbg_table_match(id: u64) -> bool {
+    *DBG_TABLE_ID.get_or_init(|| {
+        std::env::var("LURAPH_DBG_XTID").ok().and_then(|s| s.parse::<u64>().ok())
+    }) == Some(id)
+}
+
 impl LuaTable {
     pub fn new(id: u64) -> Self {
         Self {
@@ -1170,6 +1178,12 @@ impl LuaTable {
 
     #[inline]
     pub fn raw_set_int(&mut self, idx: i64, val: Val) {
+        if idx >= 30 && idx <= 45 && dbg_table_match(self.id) {
+            eprintln!("[DBG TBL_SETI] id={} idx={} val={:?} arrlen_before={} arr36={:?}", self.id, idx, val, self.array.len(), self.array.get(35));
+            if idx == 36 && matches!(val, Val::Nil) && std::env::var("LURAPH_DBG_TBL_BT").is_ok() {
+                eprintln!("[DBG TBL_NIL_BT] {}", std::backtrace::Backtrace::force_capture());
+            }
+        }
         if idx >= 1 && idx <= (u32::MAX as i64) {
             let uidx = idx as usize;
             if uidx <= self.array.len() {
@@ -1306,6 +1320,7 @@ impl LuaTable {
     }
 
     pub fn clear(&mut self) {
+        if dbg_table_match(self.id) { eprintln!("[DBG TBL_CLEAR] id={} arrlen={}", self.id, self.array.len()); }
         self.array.clear();
         self.entries.clear();
         self.int_index.clear();

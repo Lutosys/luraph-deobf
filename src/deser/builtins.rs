@@ -436,9 +436,36 @@ pub fn call_builtin_hosted<'h>(
                     "[string \"luraph\"]:1: missing argument #1 to 'loadstring'".into(),
                 ));
             }
-            Err(EvalError::EnvAccessAttempt(
-                "loadstring called inside Stage-2 sandbox".into(),
-            ))
+            let allowed = host
+                .as_deref()
+                .map(|h| h.allow_loadstring())
+                .unwrap_or(false);
+            if !allowed {
+                return Err(EvalError::EnvAccessAttempt(
+                    "loadstring called inside Stage-2 sandbox".into(),
+                ));
+            }
+            let src = arg_str(&args, 0, "loadstring")?.to_vec();
+            match crate::luau::parse(&src) {
+                Ok(chunk) => {
+                    let body = Rc::new(crate::luau::ast::FuncBody {
+                        params: Vec::new(),
+                        is_vararg: true,
+                        body: chunk.stmts,
+                    });
+                    let id = ev.next_id();
+                    Ok(vec![Val::Closure(Rc::new(Closure {
+                        id,
+                        body,
+                        upvals: Vec::new(),
+                        tag: None,
+                    }))])
+                }
+                Err(e) => Ok(vec![
+                    Val::Nil,
+                    Val::str_from(format!("{}", e).into_bytes()),
+                ]),
+            }
         }
         BuiltinId::Newproxy => {
             let id = ev.next_id();
@@ -532,14 +559,15 @@ pub fn call_builtin_hosted<'h>(
             Ok(vec![Val::Num(i32::from_le_bytes(sl) as f64)])
         }
         BuiltinId::BufferReadu32 => {
-            let (_, b) = arg_buf(&args, 0, "buffer.readu32")?;
+            let (bid, b) = arg_buf(&args, 0, "buffer.readu32")?;
             let off = arg_usize(&args, 1, "buffer.readu32")?;
             let b = b.borrow();
             let sl: [u8; 4] = b
                 .get(off..off + 4)
                 .ok_or_else(|| {
                     EvalError::Runtime(format!(
-                        "buffer.readu32 oob: off={} len={}",
+                        "buffer.readu32 oob: id={} off={} len={}",
+                        bid,
                         off,
                         b.len()
                     ))
@@ -869,6 +897,15 @@ pub fn call_builtin_hosted<'h>(
             } else {
                 src.clone()
             };
+            if let Ok(dbg_id) = std::env::var("LURAPH_DBG_XTID") {
+                if let Ok(did) = dbg_id.parse::<u64>() {
+                    let sid = src.borrow().id;
+                    let tid = dst.borrow().id;
+                    if sid == did || tid == did {
+                        eprintln!("[DBG TMOVE] src={} dst={} a={} b={} t={}", sid, tid, a, b, t);
+                    }
+                }
+            }
             if a <= b {
                 let count = (b - a + 1) as usize;
                 if count > 2_000_000 {

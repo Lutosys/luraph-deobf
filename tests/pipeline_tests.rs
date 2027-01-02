@@ -1966,24 +1966,42 @@ fn test_score_decrypted_slice_anti_wipe_guard() {
         unlifted_samples: Vec::new(),
     };
 
-    // Valid decrypted opcodes (handlers 5,6 + nop 2) score 3 each = 9.
+    // Valid decrypted opcodes (handlers 5,6 + nop 2) score 3 each (=9) plus +1 per zero
+    // operand cell (9 zero cells across cols[1..4]) = 18.
     let valid: [Vec<i64>; 4] = [vec![5, 6, 2], vec![0, 0, 0], vec![0, 0, 0], vec![0, 0, 0]];
     let valid_score = luraph_deobf::cfg::builder::test_score_decrypted_slice(&valid, 0, 3, &factory);
-    assert_eq!(valid_score, 9, "valid decoded ops must score 3 each");
+    assert_eq!(valid_score, 18, "valid decoded ops + zero operand columns must score 18");
+
+    // Re-wiped/noise operand columns with the same opcodes score strictly lower than zero-dense
+    // decrypted tuples (anti-wipe operand-zero density scoring).
+    let noisy_ops: [Vec<i64>; 4] = [
+        vec![5, 6, 2],
+        vec![123_456, 654_321, 777_777],
+        vec![987_654, 111_222, 333_444],
+        vec![555_666, 888_999, 222_111],
+    ];
+    let noisy_score =
+        luraph_deobf::cfg::builder::test_score_decrypted_slice(&noisy_ops, 0, 3, &factory);
+    assert_eq!(noisy_score, 9, "non-zero noise operand columns must get 0 density bonus");
+    assert!(
+        valid_score > noisy_score,
+        "zero-dense decrypted slice must outscore non-zero noise slice with identical opcodes"
+    );
 
     // A wiped/undecrypted slice contains garbage opcodes (out of range / not handlers):
-    // each op scores -6, so the wipe is rejected against any valid candidate.
+    // each op scores -6 (= -18) plus 0 density bonus for non-zero operands = -18.
     let wiped: [Vec<i64>; 4] = [
         vec![999_999, -1, 1_234_567],
-        vec![0, 0, 0],
-        vec![0, 0, 0],
-        vec![0, 0, 0],
+        vec![11, 22, 33],
+        vec![44, 55, 66],
+        vec![77, 88, 99],
     ];
     let wiped_score = luraph_deobf::cfg::builder::test_score_decrypted_slice(&wiped, 0, 3, &factory);
-    assert_eq!(wiped_score, -18, "garbage opcodes must score -6 each");
+    assert_eq!(wiped_score, -18, "garbage opcodes with non-zero operands must score -6 each");
     assert!(valid_score > wiped_score);
 
-    // With a default handler, small unknown opcodes (<1024) score 1, but huge values still -6.
+    // With a default handler, small unknown opcodes (<1024) score 1, huge values score -6,
+    // and zero operand columns add +1 each (1 + 1 - 6 + 9 = 5).
     let mut dispatchers2 = HashMap::new();
     dispatchers2.insert(
         0u32,
@@ -2008,7 +2026,7 @@ fn test_score_decrypted_slice_anti_wipe_guard() {
     };
     let mixed: [Vec<i64>; 4] = [vec![7, 700, 5000], vec![0, 0, 0], vec![0, 0, 0], vec![0, 0, 0]];
     let mixed_score = luraph_deobf::cfg::builder::test_score_decrypted_slice(&mixed, 0, 3, &factory2);
-    assert_eq!(mixed_score, 1 + 1 - 6);
+    assert_eq!(mixed_score, 1 + 1 - 6 + 9);
 }
 
 #[test]
@@ -2199,4 +2217,477 @@ fn test_stack_vm_shadow_key_multilayer_regression() {
         assert!(out.contains("player_count"), "expected recovered player_count payload");
         assert!(out.contains("X-Auth-Token"), "expected recovered HTTP request code");
     }
+}
+
+#[test]
+fn test_dispatch_walk_shared_epilogue_vs_true_restore() {
+    let info = luraph_deobf::vm::dispatch::test_extract_dispatcher_from_src(
+        r#"
+while true do
+  local op = g[pc]
+  if op < 2 then
+    local d = pc
+    if op == 0 then
+      x = g[d]
+    else
+      x = 2
+    end
+    pc = d
+  else
+    if op ~= 3 then
+      disp = j[sp]
+      sp -= 1
+      pc = g[pc] + 1
+      break
+    else
+      n = j[sp]
+      sp -= 1
+    end
+    pc = n
+  end
+  pc = pc + 1
+end
+"#,
+    )
+    .expect("dispatcher must extract");
+
+    // Genuine save/restore (`local d = pc; ...; pc = d`) is peeled and `d` rewritten to `pc`.
+    let h0 = info.handlers.get(&0).expect("missing op 0");
+    assert_eq!(h0.stmts.len(), 1, "op 0 should have true restore peeled: {:?}", h0.stmts);
+    let h1 = info.handlers.get(&1).expect("missing op 1");
+    assert_eq!(h1.stmts.len(), 1, "op 1 should have true restore peeled: {:?}", h1.stmts);
+
+    // Op 2 exits with `break`, so shared epilogue `pc = n` must NOT be appended.
+    let h2 = info.handlers.get(&2).expect("missing op 2");
+    assert!(
+        matches!(h2.stmts.last(), Some(Stmt::Break)),
+        "op 2 switch handler must end with Break, got {:?}",
+        h2.stmts
+    );
+
+    // Op 3 does NOT break, so shared epilogue `pc = n` MUST be preserved (3-stmt pop-jump).
+    let h3 = info.handlers.get(&3).expect("missing op 3");
+    assert_eq!(
+        h3.stmts.len(),
+        3,
+        "op 3 pop-jump must preserve trailing `pc = n`, got {:?}",
+        h3.stmts
+    );
+    assert!(
+        matches!(
+            h3.stmts.last(),
+            Some(Stmt::Assign { targets, values })
+                if targets.len() == 1
+                    && values.len() == 1
+                    && targets[0].as_ident() == Some("pc")
+                    && values[0].as_ident() == Some("n")
+        ),
+        "op 3 last stmt must be `pc = n`, got {:?}",
+        h3.stmts.last()
+    );
+}
+
+#[test]
+fn test_roles_single_slot_close_upvals_and_lifter_patterns() {
+    use luraph_deobf::deser::OuterEntryRole;
+    use luraph_deobf::luau::ast::Expr;
+    use luraph_deobf::vm::{analyze_vm_roles, lift_vm_factory, VmRole};
+
+    // Synthetic register-VM factory where OpenUpvals (`z`) only appears in a single-slot
+    // CloseUpvals handler (no full-close `for` loop), plus a `Repeat` `Assign` ToU32 handler
+    // and a shifted conditional PC `IfExpr` handler.
+    let src = br#"
+return function(m, chunk, c0, c1, c2, c3, k0, entry_pc, init_disp)
+  local alloc, env = m[1], m[2]
+  return function(uv)
+    return function(...)
+      local R = alloc(16)
+      local z
+      local pc = entry_pc
+      while true do
+        local op = c0[pc]
+        if op < 2 then
+          if op == 0 then
+            if z then
+              local r = c1[pc]
+              local cell = z[r]
+              if cell then
+                cell[4] = cell
+                cell[5] = R[r]
+                cell[6] = 5
+                z[r] = nil
+              end
+            end
+          else
+            local a = R[c1[pc]]
+            local x, t
+            repeat
+              t = a % 4294967296
+              if t ~= t then
+                x = 0
+                break
+              end
+              x = t - t % 1
+            until true
+            R[c2[pc]] = x
+          end
+        else
+          if op == 2 then
+            pc = (if R[c1[pc]] then c2[pc + 1] - 1 else pc) + 1
+          else
+            return
+          end
+        end
+        pc = pc + 1
+      end
+    end
+  end
+end
+"#;
+    let chunk = parse(src).expect("synthetic factory must parse");
+    let Stmt::Return(vals) = &chunk.stmts[0] else {
+        panic!("expected return");
+    };
+    let Expr::Func(fb) = &vals[0] else {
+        panic!("expected function");
+    };
+    let mut outer_roles = HashMap::new();
+    outer_roles.insert("1".to_string(), OuterEntryRole::Builtin(BuiltinId::TableCreate));
+    outer_roles.insert("2".to_string(), OuterEntryRole::Other);
+
+    let roles = analyze_vm_roles("test_fac", fb, &outer_roles)
+        .expect("synthetic factory roles must analyze");
+    assert_eq!(
+        roles.var_roles.get("z"),
+        Some(&VmRole::OpenUpvals),
+        "single-slot CloseUpvals pattern must classify `z` as OpenUpvals"
+    );
+
+    let lifted = lift_vm_factory("test_fac", fb, &outer_roles)
+        .expect("synthetic factory must lift");
+    assert!(
+        lifted.unlifted_samples.is_empty(),
+        "all synthetic handlers must lift cleanly, got {:?}",
+        lifted.unlifted_samples
+    );
+    let disp = lifted
+        .dispatchers
+        .values()
+        .next()
+        .unwrap_or_else(|| panic!("synthetic factory must have a dispatcher; var_roles={:?}", roles.var_roles));
+    assert!(
+        matches!(disp.handlers.get(&0), Some(VmHandlerSemantics::Generic { .. })),
+        "op 0 single-slot CloseUpvals must lift as Generic, got {:?}",
+        disp.handlers.get(&0)
+    );
+    assert!(
+        matches!(disp.handlers.get(&1), Some(VmHandlerSemantics::Generic { .. })),
+        "op 1 repeat-assign ToU32 must lift as Generic, got {:?}",
+        disp.handlers.get(&1)
+    );
+    assert!(
+        matches!(disp.handlers.get(&2), Some(VmHandlerSemantics::Generic { .. })),
+        "op 2 shifted IfExpr branch must lift as Generic, got {:?}",
+        disp.handlers.get(&2)
+    );
+}
+
+#[test]
+fn test_codegen_strip_junkie_wrapper_respects_keep_bootstrap() {
+    use luraph_deobf::cfg::CfgBuildStats;
+
+    // Proto 1: Junkie telemetry stub (`ServerStatsItem` / `UI2DTriangleCount`)
+    let sdk_func = IrFunc {
+        proto_id: 1,
+        name: "fn_1".into(),
+        num_params: 0,
+        is_vararg: true,
+        num_upvals: 0,
+        is_bootstrap: false,
+        is_native_jit: false,
+        entry: 0,
+        blocks: vec![BasicBlock {
+            id: 0,
+            start_pc: 1,
+            disp_id: 0,
+            ops: vec![
+                (1, IrOp::Move { dst: 1, src: IrVal::Const(ConstVal::Str(b"ServerStatsItem".to_vec())) }),
+                (2, IrOp::Move { dst: 2, src: IrVal::Const(ConstVal::Str(b"UI2DTriangleCount".to_vec())) }),
+            ],
+            term: Terminator::Return(ReturnVals::Fixed(vec![IrVal::Reg(1), IrVal::Reg(2)])),
+        }],
+        total_instrs_lifted: 2,
+        unlifted_instrs: 0,
+    };
+    // Proto 2: Real user payload function
+    let user_func = IrFunc {
+        proto_id: 2,
+        name: "fn_2".into(),
+        num_params: 0,
+        is_vararg: false,
+        num_upvals: 0,
+        is_bootstrap: false,
+        is_native_jit: false,
+        entry: 0,
+        blocks: vec![BasicBlock {
+            id: 0,
+            start_pc: 1,
+            disp_id: 0,
+            ops: vec![
+                (1, IrOp::LoadGlobal { dst: 1, key: IrVal::Const(ConstVal::Str(b"print".to_vec())) }),
+                (
+                    2,
+                    IrOp::Call {
+                        func: IrVal::Reg(1),
+                        args: CallArgs::Fixed(vec![IrVal::Const(ConstVal::Str(
+                            b"real_user_payload_marker".to_vec(),
+                        ))]),
+                        rets: CallRets::None,
+                    },
+                ),
+            ],
+            term: Terminator::Return(ReturnVals::Empty),
+        }],
+        total_instrs_lifted: 2,
+        unlifted_instrs: 0,
+    };
+    // Root main proto calling Junkie stub + user function
+    let main_func = IrFunc {
+        proto_id: 0,
+        name: "main".into(),
+        num_params: 0,
+        is_vararg: true,
+        num_upvals: 0,
+        is_bootstrap: false,
+        is_native_jit: false,
+        entry: 0,
+        blocks: vec![BasicBlock {
+            id: 0,
+            start_pc: 1,
+            disp_id: 0,
+            ops: vec![
+                (1, IrOp::LoadGlobal { dst: 1, key: IrVal::Const(ConstVal::Str(b"print".to_vec())) }),
+                (
+                    2,
+                    IrOp::Call {
+                        func: IrVal::Reg(1),
+                        args: CallArgs::Fixed(vec![IrVal::Const(ConstVal::Str(
+                            b"JNKIE - Protected".to_vec(),
+                        ))]),
+                        rets: CallRets::None,
+                    },
+                ),
+                (3, IrOp::Call { func: IrVal::Const(ConstVal::ProtoRef(2)), args: CallArgs::Fixed(vec![]), rets: CallRets::None }),
+            ],
+            term: Terminator::Return(ReturnVals::Empty),
+        }],
+        total_instrs_lifted: 2,
+        unlifted_instrs: 0,
+    };
+
+    let stats = CfgBuildStats {
+        unpacked_chunk2: true,
+        ..CfgBuildStats::default()
+    };
+
+    let mut m_strip = IrModule {
+        root_proto_id: 0,
+        funcs: vec![main_func.clone(), sdk_func.clone(), user_func.clone()],
+    };
+    let out_strip = emit_module_luau(
+        &mut m_strip,
+        &stats,
+        &CodegenOptions {
+            keep_bootstrap: false,
+            source_name: "test.lua".into(),
+        },
+    );
+    parse(out_strip.as_bytes()).expect("stripped output must parse cleanly");
+    assert!(
+        !out_strip.contains("ServerStatsItem"),
+        "Junkie telemetry stub must be stripped when keep_bootstrap=false:\n{}",
+        out_strip
+    );
+    assert!(
+        out_strip.contains("real_user_payload_marker"),
+        "user function must be preserved when keep_bootstrap=false:\n{}",
+        out_strip
+    );
+
+    let mut m_keep = IrModule {
+        root_proto_id: 0,
+        funcs: vec![main_func, sdk_func, user_func],
+    };
+    let out_keep = emit_module_luau(
+        &mut m_keep,
+        &stats,
+        &CodegenOptions {
+            keep_bootstrap: true,
+            source_name: "test.lua".into(),
+        },
+    );
+    parse(out_keep.as_bytes()).expect("keep-bootstrap output must parse cleanly");
+    assert!(
+        out_keep.contains("ServerStatsItem") && out_keep.contains("real_user_payload_marker"),
+        "keep_bootstrap=true must preserve both Junkie stub and user code:\n{}",
+        out_keep
+    );
+}
+
+#[test]
+fn test_synthetic_cfg_loop_counter_widening_pcall_upval_and_jump_reg() {
+    // End-to-end Stage-2 -> Stage-3 -> Stage-4 -> Stage-6 synthetic register-VM test covering:
+    // 1) Loop-counter FoldedCondRec widening (`local i = 0; while i < 11 do i = i + 1 end`)
+    //    so the post-loop exit edge is unfolded on the back-edge instead of dropped.
+    // 2) Higher-order `pcall(closure)` open-upvalue invalidation so `local ok = false; pcall(f);
+    //    if ok then ... else ...` keeps both branches alive.
+    // 3) Shared `JumpReg` indirect jump target resolution across converging branches (`0` IJ).
+    let src = br#"
+return setmetatable({
+  [1] = table.create,
+  [2] = getfenv(),
+  [10] = function(m, chunk, c0, c1, c2, c3, k0, k1, entry_pc, init_disp)
+    local alloc, env = m[1], m[2]
+    return function(uv)
+      return function(...)
+        local R = alloc(16)
+        local z
+        local pc = entry_pc
+        while true do
+          local op = c0[pc]
+          if op == 0 then
+            R[c1[pc]] = c2[pc]
+          elseif op == 1 then
+            R[c1[pc]] = k0[pc]
+          elseif op == 2 then
+            R[c1[pc]] = R[c2[pc]] + c3[pc]
+          elseif op == 3 then
+            if R[c1[pc]] < c2[pc] then
+              pc = c3[pc]
+            end
+          elseif op == 4 then
+            pc = c1[pc]
+          elseif op == 5 then
+            pc = R[c1[pc]]
+          elseif op == 6 then
+            R[c1[pc]] = env[k0[pc]]
+          elseif op == 7 then
+            R[c1[pc]](R[c2[pc]])
+          elseif op == 8 then
+            if R[c1[pc]] then
+              pc = c2[pc]
+            end
+          elseif op == 9 then
+            local dst, proto, desc = c1[pc], k0[pc], k1[pc]
+            local n = #desc / 3
+            local caps = alloc(n)
+            for i = 1, n do
+              local idx = desc[i * 3 - 1]
+              local k = desc[i * 3]
+              if k == 1 then
+                if not z then
+                  z = {}
+                end
+                local cell = z[idx]
+                if not cell then
+                  cell = { [4] = R, [6] = idx }
+                  z[idx] = cell
+                end
+                caps[i] = cell
+              else
+                caps[i] = uv[idx]
+              end
+            end
+            R[dst] = proto(caps)
+          elseif op == 10 then
+            local u = uv[1]
+            u[4][u[6]] = k0[pc]
+          elseif op == 12 then
+            if z then
+              local r = c1[pc]
+              local cell = z[r]
+              if cell then
+                cell[4] = cell
+                cell[5] = R[r]
+                cell[6] = 5
+                z[r] = nil
+              end
+            end
+          else
+            return R[c1[pc]]
+          end
+          pc = pc + 1
+        end
+      end
+    end
+  end,
+  entry = function(self)
+    -- child proto: sets uv[1] = true and returns nil
+    local child = self[10](self, nil, { 10, 11 }, { 1, 0 }, { 0, 0 }, { 0, 0 }, { [1] = true }, {}, 1, 0)
+    -- main proto:
+    --  1: R[1] = 0
+    --  2: if R[1] < 11 then pc = 3 (next=4) else fallthrough to 3
+    --  3: pc = 5 (jump to 6 = loop exit!)
+    --  4: R[1] = R[1] + 1
+    --  5: pc = 1 (back-edge to 2!)
+    --  6: R[2] = false
+    --  7: R[3] = NewClosure(child, [OpenReg(2)])
+    --  8: R[4] = _ENV["pcall"]
+    --  9: R[4](R[3])
+    -- 10: if R[2] then pc = 12 (next=13) else fallthrough to 11
+    -- 11: R[5] = 14 (JumpReg -> 15)
+    -- 12: pc = 13 (jump to 14 = shared JumpReg)
+    -- 13: R[5] = 16 (JumpReg -> 17)
+    -- 14: pc = R[5] (shared JumpReg!)
+    -- 15: R[6] = "err_branch_marker"
+    -- 16: return R[6]
+    -- 17: R[6] = "ok_branch_marker"
+    -- 18: return R[6]
+    local c0 = { 0, 3, 4, 2, 4, 1, 9, 6, 7, 8, 0, 4, 0, 5, 1, 11, 1, 11 }
+    local c1 = { 1, 1, 5, 1, 1, 2, 3, 4, 4, 2, 5, 13, 5, 5, 6, 6, 6, 6 }
+    local c2 = { 0, 11, 0, 1, 0, 0, 0, 0, 3, 12, 14, 0, 16, 0, 0, 0, 0, 0 }
+    local c3 = { 0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    local k0 = { [6] = false, [7] = child, [8] = "pcall", [15] = "err_branch_marker", [17] = "ok_branch_marker" }
+    local k1 = { [7] = { 0, 2, 1 } }
+    local main = self[10](self, nil, c0, c1, c2, c3, k0, k1, 1, 0)
+    return main({})
+  end,
+}, {}):entry()
+"#;
+    let chunk = parse(src).expect("synthetic Stage-2 script must parse");
+    let mut session = deserialize_stage2(&chunk, None).expect("synthetic Stage-2 must deserialize");
+    let lifted = analyze_all_vm_factories(&session.vm_factories, &session.outer_roles);
+    let fac = lifted.get("10").expect("VM factory 10 must be lifted");
+    assert!(
+        fac.unlifted_samples.is_empty(),
+        "synthetic VM handlers must lift cleanly, got {:?}",
+        fac.unlifted_samples
+    );
+    let (mut module, _failed, stats) = build_module_cfg(&mut session, &lifted);
+    assert_eq!(stats.unlifted_instrs, 0, "synthetic VM must lift 100%");
+
+    let out = emit_module_luau(
+        &mut module,
+        &stats,
+        &CodegenOptions {
+            keep_bootstrap: true,
+            source_name: "synthetic_cfg.lua".into(),
+        },
+    );
+    parse(out.as_bytes()).expect("emitted synthetic Luau must reparse cleanly");
+    assert!(
+        !out.contains("unresolved indirect jump"),
+        "shared JumpReg must resolve both targets:\n{}",
+        out
+    );
+    assert!(
+        out.contains("err_branch_marker"),
+        "loop exit + false branch after pcall must be recovered:\n{}",
+        out
+    );
+    assert!(
+        out.contains("ok_branch_marker"),
+        "pcall open-upvalue invalidation must preserve true branch:\n{}",
+        out
+    );
 }

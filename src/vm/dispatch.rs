@@ -204,6 +204,9 @@ fn extract_single_dispatcher(
         _ => return None,
     };
 
+    if std::env::var("LURAPH_DBG_DISP151").is_ok() && disp_id == 151 {
+        eprintln!("[DBG DISP151] op_var={} op_col={} first4={:#?}", op_var, op_col, &while_body[..while_body.len().min(4)]);
+    }
     // Determine max opcode bound from all numeric comparisons on `op_var`
     let mut max_op: i64 = -1;
     find_max_op_const(&while_body[1..], &op_var, &mut max_op);
@@ -577,6 +580,8 @@ fn walk_op_tree(
     }
     let mut rewrites = alias_rewrites.clone();
 
+    let mut tail_stmts: &[Stmt] = &[];
+
     if inner_stmts.len() >= 2 {
         let if_positions: Vec<usize> = inner_stmts
             .iter()
@@ -593,7 +598,7 @@ fn walk_op_tree(
         if if_positions.len() == 1 {
             let if_idx = if_positions[0];
             let mut local_aliases: Vec<(String, String)> = Vec::new();
-            let mut wrapper_ok = true;
+            let mut prefix_ok = true;
 
             // All statements BEFORE `if_idx` must be pure local decls or ident-to-ident saves
             for s in &inner_stmts[..if_idx] {
@@ -603,8 +608,10 @@ fn walk_op_tree(
                             if let Some(v) = values.get(idx) {
                                 if let Some(src) = v.as_ident() {
                                     local_aliases.push((n.clone(), src.to_string()));
+                                } else if matches!(v.strip_parens(), Expr::Nil) {
+                                    // Harmless scratch local init (`local o = nil`) before dispatch if
                                 } else {
-                                    wrapper_ok = false;
+                                    prefix_ok = false;
                                     break;
                                 }
                             }
@@ -614,50 +621,72 @@ fn walk_op_tree(
                         for (t, v) in targets.iter().zip(values.iter()) {
                             if let (Some(tn), Some(vn)) = (t.as_ident(), v.as_ident()) {
                                 local_aliases.push((tn.to_string(), vn.to_string()));
+                            } else if t.as_ident().is_some()
+                                && matches!(v.strip_parens(), Expr::Nil)
+                            {
+                                // Harmless scratch clear (`o = nil`) before dispatch if
                             } else {
-                                wrapper_ok = false;
+                                prefix_ok = false;
                                 break;
                             }
                         }
                     }
-                    _ => wrapper_ok = false,
+                    _ => prefix_ok = false,
                 }
-                if !wrapper_ok {
+                if !prefix_ok {
                     break;
                 }
             }
 
-            // All statements AFTER `if_idx` must be pure ident-to-ident restores
-            if wrapper_ok {
-                for s in &inner_stmts[if_idx + 1..] {
-                    match s {
-                        Stmt::Assign { targets, values } if targets.len() == values.len() => {
-                            if !targets
-                                .iter()
-                                .zip(values.iter())
-                                .all(|(t, v)| t.as_ident().is_some() && v.as_ident().is_some())
-                            {
-                                wrapper_ok = false;
-                                break;
-                            }
-                        }
-                        _ => {
-                            wrapper_ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if wrapper_ok {
+            if prefix_ok {
+                let mut cand_rewrites = rewrites.clone();
                 for (alias, src) in &local_aliases {
                     // Resolve transitive alias chains (e.g. `f = U` when `U` is itself aliased)
-                    let resolved = rewrites
+                    let resolved = cand_rewrites
                         .get(src)
                         .cloned()
                         .unwrap_or_else(|| src.clone());
-                    rewrites.insert(alias.clone(), resolved);
+                    cand_rewrites.insert(alias.clone(), resolved);
                 }
+
+                // Peel only genuine register-restore assignments from the end of
+                // `inner_stmts[if_idx + 1..]`: each `t = v` must restore a variable `t` from a
+                // previously saved alias `v` (in `local_aliases` or an enclosing `alias_rewrites`).
+                // Any remaining statements (e.g. `E = n;` after `if a ~= 87 then ... break else n = j[V]; V -= 1 end`)
+                // are real shared handler epilogues and must be propagated into non-exiting branches.
+                let mut tail_end = inner_stmts.len();
+                while tail_end > if_idx + 1 {
+                    let is_restore = match &inner_stmts[tail_end - 1] {
+                        Stmt::Assign { targets, values }
+                            if !targets.is_empty() && targets.len() == values.len() =>
+                        {
+                            targets.iter().zip(values.iter()).all(|(t, v)| {
+                                match (t.as_ident(), v.as_ident()) {
+                                    (Some(tn), Some(vn)) => {
+                                        let Some(v_orig) = cand_rewrites.get(vn) else {
+                                            return false;
+                                        };
+                                        let t_orig = cand_rewrites
+                                            .get(tn)
+                                            .map(|s| s.as_str())
+                                            .unwrap_or(tn);
+                                        v_orig.as_str() == t_orig
+                                    }
+                                    _ => false,
+                                }
+                            })
+                        }
+                        _ => false,
+                    };
+                    if is_restore {
+                        tail_end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                rewrites = cand_rewrites;
+                tail_stmts = &inner_stmts[if_idx + 1..tail_end];
                 inner_stmts = &inner_stmts[if_idx..if_idx + 1];
             }
         }
@@ -674,18 +703,21 @@ fn walk_op_tree(
         {
             if is_nan_op_guard(cond, op_var) && elseifs.is_empty() {
                 if let Some(eb) = else_body {
-                    walk_op_tree(disp_id, op_var, eb, rng, &rewrites, out);
+                    let eb_full = append_branch_tail(eb, tail_stmts);
+                    walk_op_tree(disp_id, op_var, &eb_full, rng, &rewrites, out);
                     return;
                 }
             }
             if let Some((cmp, k)) = parse_op_cmp(cond, op_var) {
                 let (t_rng, mut cur_f) = split_range(rng, cmp, k);
-                walk_op_tree(disp_id, op_var, then_body, &t_rng, &rewrites, out);
+                let tb_full = append_branch_tail(then_body, tail_stmts);
+                walk_op_tree(disp_id, op_var, &tb_full, &t_rng, &rewrites, out);
 
                 for (idx, (ec, eb)) in elseifs.iter().enumerate() {
                     if let Some((ecmp, ek)) = parse_op_cmp(ec, op_var) {
                         let (et_rng, ef_rng) = split_range(&cur_f, ecmp, ek);
-                        walk_op_tree(disp_id, op_var, eb, &et_rng, &rewrites, out);
+                        let eb_full = append_branch_tail(eb, tail_stmts);
+                        walk_op_tree(disp_id, op_var, &eb_full, &et_rng, &rewrites, out);
                         cur_f = ef_rng;
                     } else {
                         let leaf_if = Stmt::If {
@@ -694,21 +726,26 @@ fn walk_op_tree(
                             elseifs: elseifs[idx + 1..].to_vec(),
                             else_body: else_body.clone(),
                         };
-                        emit_leaf_range(disp_id, &cur_f, &[leaf_if], &rewrites, out);
+                        let mut leaf_stmts = Vec::with_capacity(1 + tail_stmts.len());
+                        leaf_stmts.push(leaf_if);
+                        leaf_stmts.extend_from_slice(tail_stmts);
+                        emit_leaf_range(disp_id, &cur_f, &leaf_stmts, &rewrites, out);
                         return;
                     }
                 }
 
                 if let Some(eb) = else_body {
-                    walk_op_tree(disp_id, op_var, eb, &cur_f, &rewrites, out);
+                    let eb_full = append_branch_tail(eb, tail_stmts);
+                    walk_op_tree(disp_id, op_var, &eb_full, &cur_f, &rewrites, out);
                 } else if let Some(only) = cur_f.single_elem() {
-                    emit_leaf_range(disp_id, &OpRange::single(only), &[], &rewrites, out);
+                    emit_leaf_range(disp_id, &OpRange::single(only), tail_stmts, &rewrites, out);
                 }
                 return;
             }
         }
 
         // Case 2: Single statement using Luau `if`-expression on `op_var`!
+        if tail_stmts.is_empty() {
         if let Stmt::Assign { targets, values } = &inner_stmts[0] {
             if targets.len() == 1 && values.len() == 1 {
                 if let Expr::IfExpr {
@@ -746,10 +783,36 @@ fn walk_op_tree(
                 }
             }
         }
+        }
     }
 
     // Leaf handler!
-    emit_leaf_range(disp_id, rng, inner_stmts, &rewrites, out);
+    if tail_stmts.is_empty() {
+        emit_leaf_range(disp_id, rng, inner_stmts, &rewrites, out);
+    } else {
+        let mut combined = Vec::with_capacity(inner_stmts.len() + tail_stmts.len());
+        combined.extend_from_slice(inner_stmts);
+        combined.extend_from_slice(tail_stmts);
+        emit_leaf_range(disp_id, rng, &combined, &rewrites, out);
+    }
+}
+
+fn stmts_end_with_exit(stmts: &[Stmt]) -> bool {
+    match stmts.last() {
+        Some(Stmt::Break | Stmt::Return(_)) => true,
+        Some(Stmt::Do(b)) => stmts_end_with_exit(b),
+        _ => false,
+    }
+}
+
+fn append_branch_tail(branch: &[Stmt], tail: &[Stmt]) -> Vec<Stmt> {
+    if tail.is_empty() || stmts_end_with_exit(branch) {
+        return branch.to_vec();
+    }
+    let mut out = Vec::with_capacity(branch.len() + tail.len());
+    out.extend_from_slice(branch);
+    out.extend_from_slice(tail);
+    out
 }
 
 fn emit_leaf_range(

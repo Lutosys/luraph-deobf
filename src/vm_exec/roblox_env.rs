@@ -1207,6 +1207,9 @@ impl RobloxEnv {
                     "FindService" => {
                         Ok(self.cached_method(ev, "Instance", "FindService", HostFnKind::GameFindService))
                     }
+                    "IsLoaded" => {
+                        Ok(self.cached_method(ev, "Instance", "IsLoaded", HostFnKind::GenericMethod("IsLoaded")))
+                    }
                     "HttpGet" | "HttpGetAsync" => {
                         Ok(self.cached_method(ev, "Instance", "HttpGet", HostFnKind::GenericMethod("HttpGet")))
                     }
@@ -3369,6 +3372,26 @@ impl RobloxEnv {
                             .unwrap_or_else(|| "<none>".into())
                     );
                 }
+                // Stub external POST/GET requests (user script backends, telemetry, etc.) so
+                // anti-tamper/feature code keeps executing and registers remaining closures.
+                if url.starts_with("http") && !url.starts_with("https://api.jnkie.com/api/v1/") {
+                    let r_id = ev.next_id();
+                    let mut rtbl = LuaTable::new(r_id);
+                    let _ = rtbl.raw_set(Val::str_from(b"Success".to_vec()), Val::Bool(true));
+                    let _ = rtbl.raw_set(Val::str_from(b"StatusCode".to_vec()), Val::Num(200.0));
+                    let _ = rtbl.raw_set(
+                        Val::str_from(b"StatusMessage".to_vec()),
+                        Val::str_from(b"OK".to_vec()),
+                    );
+                    let h_id = ev.next_id();
+                    let htbl = Rc::new(RefCell::new(LuaTable::new(h_id)));
+                    let _ = rtbl.raw_set(Val::str_from(b"Headers".to_vec()), Val::Table(htbl));
+                    let _ = rtbl.raw_set(
+                        Val::str_from(b"Body".to_vec()),
+                        Val::str_from(b"{}".to_vec()),
+                    );
+                    return Ok(vec![Val::Table(Rc::new(RefCell::new(rtbl)))]);
+                }
                 if is_precheck_http_allowed()
                     && self.http_req_count < 6
                     && url.starts_with("https://api.jnkie.com/api/v1/")
@@ -3405,6 +3428,9 @@ impl RobloxEnv {
                             if (200..300).contains(&status) || url.contains("/whitelist/verify") {
                                 if (200..300).contains(&status) {
                                     self.precheck_succeeded = true;
+                                    if std::env::var("LURAPH_DBG_HTTP").is_ok() {
+                                        eprintln!("[DBG HTTP] precheck_succeeded set true (env ptr {:p})", self);
+                                    }
                                 }
                                 let r_id = ev.next_id();
                                 let mut rtbl = LuaTable::new(r_id);
@@ -5093,6 +5119,7 @@ impl RobloxEnv {
                     "GetClientId" => Ok(vec![Val::str_from(
                         b"7F2A1B3C-4D5E-4F60-8A1B-2C3D4E5F6071".to_vec(),
                     )]),
+                    "IsLoaded" => Ok(vec![Val::Bool(true)]),
                     "GetSessionId" | "GetPlaySessionId" => Ok(vec![Val::str_from(
                         b"1A2B3C4D-5E6F-4708-9A0B-1C2D3E4F5061".to_vec(),
                     )]),
@@ -5262,10 +5289,23 @@ impl RobloxEnv {
                         if std::env::var("LURAPH_DBG_HTTP").is_ok() {
                             eprintln!("[DBG HTTP] game:HttpGet url={}", url);
                         }
-                        Err(EvalError::Runtime(format!(
-                            "remote HTTP request blocked (GET {})",
-                            url
-                        )))
+                        // External UI/dependency bundles are not part of the user source we lift.
+                        // Return a tiny permissive stub chunk so loadstring(dev:HttpGet(url))()
+                        // yields an indexable/callable object and the user script keeps running to
+                        // register its remaining closures.
+                        let stub = r#"local function mk()
+ local t = {}
+ local function call(...) return mk() end
+ return setmetatable(t, {
+  __index = function(self, k) return call end,
+  __call = function(self, ...) return mk() end,
+  __tostring = function() return "" end,
+  __len = function() return 0 end,
+  __concat = function(a, b) return mk() end,
+ })
+end
+return mk()"#;
+                        Ok(vec![Val::str_from(stub.as_bytes().to_vec())])
                     }
                     _ => {
                         let cls = match args.first() {
@@ -5288,7 +5328,10 @@ impl RobloxEnv {
                                 "UDim" => return Ok(vec![Val::Roblox(RobloxConst::UDim(0.0, 0.0))]),
                                 "Color3" => return Ok(vec![Val::Roblox(RobloxConst::Color3(0.0, 0.0, 0.0))]),
                                 "Rect" => return Ok(vec![Val::Roblox(RobloxConst::Rect(0.0, 0.0, 0.0, 0.0))]),
-                                "Array" | "Objects" | "Dictionary" => return Ok(vec![ev.new_table_val()]),
+                                "Array" | "Objects" | "Dictionary" | "Instances" | "Map"
+                                | "Array?" | "Dictionary?" => {
+                                    return Ok(vec![ev.new_table_val()])
+                                }
                                 _ => {}
                             }
                         }
@@ -6101,6 +6144,10 @@ fn execute_precheck_http(
             .unwrap_or(0);
         pos += hdr_end + sep_len;
         if code == 100 || code == 101 {
+            continue;
+        }
+        // Proxy CONNECT tunnel preamble: `HTTP/1.1 200 Connection Established\r\n\r\n`
+        if first.contains("Connection Established") {
             continue;
         }
         status_code = code;

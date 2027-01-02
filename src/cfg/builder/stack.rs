@@ -17,6 +17,10 @@ use super::*;
 
 const STACK_MAX_INSTRS_PER_PROTO: usize = 120_000;
 const STACK_MAX_VISITS_PER_PC: usize = 8;
+const STACK_MAX_SP_OFFSET: i64 = 512;
+const STACK_MAX_DISTINCT_SP_PER_PC: usize = 32;
+const STACK_MAX_SIGS_PER_SITE: usize = 256;
+const STACK_MAX_SIGS_PER_INDIRECT_SITE: usize = 256;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -105,11 +109,17 @@ fn needs_state_propagation(
                 stack.push(*exit_t);
             }
             StackRawTerm::IndirectStackJump { targets, .. } => {
+                if targets.is_empty() {
+                    return true;
+                }
                 for &(_, d, p, sp) in targets {
                     stack.push((d, p, sp));
                 }
             }
             StackRawTerm::IndirectJump { targets, .. } => {
+                if targets.is_empty() {
+                    return true;
+                }
                 for &(_, d, p, sp) in targets {
                     stack.push((d, p, sp));
                 }
@@ -407,18 +417,19 @@ impl<'a, 'b> StackBuilder<'a, 'b> {
             let ex = tb.raw_get_int(idx as i64);
             let mut pk = None;
             if matches!(ex, Val::Nil) && self.chunk_id != 0 {
-                let (id_tbl_opt, tag_val) = match (tb.raw_get_int(-1), tb.raw_get_int(-2)) {
-                    (Val::Table(t), other) => (Some(t), other),
-                    (other, Val::Table(t)) => (Some(t), other),
-                    _ => (None, Val::Nil),
-                };
-                if let Some(id_tbl) = id_tbl_opt {
-                    let raw_cid = id_tbl.borrow().raw_get_int(idx as i64);
-                    if !matches!(raw_cid, Val::Nil) {
-                        if let Some(cid) = raw_cid.as_i64() {
-                            pk = Some((self.chunk_id, cid, tag_val.to_table_key()));
-                        }
+                let m1 = tb.raw_get_int(-1);
+                let m2 = tb.raw_get_int(-2);
+                let cid_from = |v: &Val| -> Option<i64> {
+                    if let Val::Table(t) = v {
+                        t.borrow().raw_get_int(idx as i64).as_i64()
+                    } else {
+                        None
                     }
+                };
+                if let Some(cid) = cid_from(&m1) {
+                    pk = Some((self.chunk_id, cid, m2.to_table_key()));
+                } else if let Some(cid) = cid_from(&m2) {
+                    pk = Some((self.chunk_id, cid, m1.to_table_key()));
                 }
             }
             (tb.id, ex, pk)
@@ -1164,6 +1175,32 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
                 let k = self.eval_expr(key)?;
                 let bv = self.hval_to_ir(b);
                 let kv = self.hval_to_ir(k);
+                if matches!(bv, IrVal::RuntimeTable) {
+                    let key_str = match &kv {
+                        IrVal::Const(ConstVal::Num(n))
+                            if n.is_finite() && n.fract() == 0.0 =>
+                        {
+                            Some(format!("{}", *n as i64))
+                        }
+                        IrVal::Const(ConstVal::Str(s)) => {
+                            Some(String::from_utf8_lossy(s).into_owned())
+                        }
+                        _ => None,
+                    };
+                    if let Some(ks) = key_str {
+                        match self.ctx.session.outer_roles.get(&ks) {
+                            Some(OuterEntryRole::Builtin(BuiltinId::Getfenv)) => {
+                                return Ok(HVal::Ir(IrVal::Env));
+                            }
+                            Some(OuterEntryRole::Builtin(bid)) => {
+                                return Ok(HVal::Ir(IrVal::Const(ConstVal::Builtin(*bid))));
+                            }
+                            _ => {
+                                return Ok(HVal::Ir(IrVal::RuntimeField(ks)));
+                            }
+                        }
+                    }
+                }
                 let tmp = self.alloc_tmp();
                 if matches!(bv, IrVal::Env) {
                     self.out_ops.push(IrOp::LoadGlobal { dst: tmp, key: kv });
@@ -1175,6 +1212,19 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
             Expr::Field { base, field } => {
                 let b = self.eval_expr(base)?;
                 let bv = self.hval_to_ir(b);
+                if matches!(bv, IrVal::RuntimeTable) {
+                    match self.ctx.session.outer_roles.get(field) {
+                        Some(OuterEntryRole::Builtin(BuiltinId::Getfenv)) => {
+                            return Ok(HVal::Ir(IrVal::Env));
+                        }
+                        Some(OuterEntryRole::Builtin(bid)) => {
+                            return Ok(HVal::Ir(IrVal::Const(ConstVal::Builtin(*bid))));
+                        }
+                        _ => {
+                            return Ok(HVal::Ir(IrVal::RuntimeField(field.clone())));
+                        }
+                    }
+                }
                 let tmp = self.alloc_tmp();
                 let kv = IrVal::Const(ConstVal::Str(field.as_bytes().to_vec()));
                 if matches!(bv, IrVal::Env) {
@@ -3563,46 +3613,120 @@ impl<'x, 'a, 'b> SiteDec<'x, 'a, 'b> {
     }
 
     fn try_pop_jump_handler(&mut self, stmts: &[Stmt]) -> Result<Option<StackRawTerm>, String> {
-        if stmts.len() != 2 {
+        // Supports both 2-statement (`n = j[V]; E, V = n, V - 1` or `n, V = j[V], V - 1; E = n`)
+        // and 3-statement (`n = j[V]; V -= 1; E = n` / `n = j[V]; E = n; V -= 1`) pop-jump forms.
+        if stmts.len() != 2 && stmts.len() != 3 {
             return Ok(None);
         }
-        // First: `o = C[b]` (or any single target read from stack slot).
-        let (var_name, slot_expr) = match &stmts[0] {
+        let saved_sp = self.sp;
+        let mut var_name: Option<String> = None;
+        let mut slot: Option<i64> = None;
+        let mut sp_cur = self.sp;
+        let mut sp_updated = false;
+        let mut pc_ok = false;
+
+        // First statement: read `var_name = RegFile[slot_expr]` (optionally paired with `sp` update).
+        match &stmts[0] {
             Stmt::Local { names, values } if names.len() == 1 && values.len() == 1 => {
-                (names[0].clone(), values[0].clone())
+                if let Expr::Index { base, key } = values[0].strip_parens() {
+                    if base.as_ident().map_or(false, |bn| self.is_regfile(bn)) {
+                        slot = self.eval_int_expr(key);
+                        var_name = Some(names[0].clone());
+                    }
+                }
             }
-            Stmt::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
-                let Some(n) = targets[0].as_ident() else { return Ok(None) };
-                (n.to_string(), values[0].clone())
+            Stmt::Assign { targets, values } if !targets.is_empty() && targets.len() == values.len() => {
+                for (t, v) in targets.iter().zip(values.iter()) {
+                    let Some(tn) = t.as_ident() else { return Ok(None) };
+                    if self.is_sp(tn) {
+                        let Some(nv) = self.eval_int_expr(v) else { return Ok(None) };
+                        sp_cur = nv;
+                        sp_updated = true;
+                    } else if var_name.is_none() {
+                        if let Expr::Index { base, key } = v.strip_parens() {
+                            if base.as_ident().map_or(false, |bn| self.is_regfile(bn)) {
+                                slot = self.eval_int_expr(key);
+                                var_name = Some(tn.to_string());
+                                continue;
+                            }
+                        }
+                        return Ok(None);
+                    } else {
+                        return Ok(None);
+                    }
+                }
             }
             _ => return Ok(None),
-        };
-        let Expr::Index { base, key } = slot_expr.strip_parens() else { return Ok(None) };
-        let Some(bn) = base.as_ident() else { return Ok(None) };
-        if !self.is_regfile(bn) {
-            return Ok(None);
         }
-        let Some(slot) = self.eval_int_expr(key) else { return Ok(None) };
-        let Stmt::Assign { targets, values } = &stmts[1] else { return Ok(None) };
-        let mut pc_ok = false;
-        let mut sp_after: Option<i64> = None;
-        for (i, t) in targets.iter().enumerate() {
-            let Some(tn) = t.as_ident() else { continue };
-            let Some(v) = values.get(i) else { continue };
-            if self.is_pc(tn) {
-                if v.as_ident() == Some(var_name.as_str()) {
-                    pc_ok = true;
+        let (Some(var_name), Some(slot)) = (var_name, slot) else {
+            return Ok(None);
+        };
+
+        // Remaining statements (1 or 2): must only update `Pc = var_name` and/or `StackPtr`.
+        for st in &stmts[1..] {
+            match st {
+                Stmt::Assign { targets, values }
+                    if !targets.is_empty() && targets.len() == values.len() =>
+                {
+                    let mut next_sp = sp_cur;
+                    for (t, v) in targets.iter().zip(values.iter()) {
+                        let Some(tn) = t.as_ident() else {
+                            self.sp = saved_sp;
+                            return Ok(None);
+                        };
+                        if self.is_pc(tn) {
+                            if v.as_ident() == Some(var_name.as_str()) {
+                                pc_ok = true;
+                            } else {
+                                self.sp = saved_sp;
+                                return Ok(None);
+                            }
+                        } else if self.is_sp(tn) {
+                            self.sp = sp_cur;
+                            let nv = self.eval_int_expr(v);
+                            self.sp = saved_sp;
+                            let Some(nv) = nv else { return Ok(None) };
+                            next_sp = nv;
+                            sp_updated = true;
+                        } else {
+                            self.sp = saved_sp;
+                            return Ok(None);
+                        }
+                    }
+                    sp_cur = next_sp;
                 }
-            } else if self.is_sp(tn) {
-                let saved = self.sp;
-                sp_after = self.eval_int_expr(v);
-                self.sp = saved;
+                Stmt::CompoundAssign { target, op, value } => {
+                    let Some(tn) = target.as_ident() else {
+                        self.sp = saved_sp;
+                        return Ok(None);
+                    };
+                    if !self.is_sp(tn) {
+                        self.sp = saved_sp;
+                        return Ok(None);
+                    }
+                    self.sp = sp_cur;
+                    let dv = self.eval_int_expr(value);
+                    self.sp = saved_sp;
+                    let Some(dv) = dv else { return Ok(None) };
+                    match op {
+                        CompoundOp::Add => sp_cur = sp_cur.wrapping_add(dv),
+                        CompoundOp::Sub => sp_cur = sp_cur.wrapping_sub(dv),
+                        _ => return Ok(None),
+                    }
+                    sp_updated = true;
+                }
+                _ => {
+                    self.sp = saved_sp;
+                    return Ok(None);
+                }
             }
         }
+
+        self.sp = saved_sp;
         if !pc_ok {
             return Ok(None);
         }
-        let sp_after = sp_after.unwrap_or(self.sp - 1);
+        let sp_after = if sp_updated { sp_cur } else { saved_sp - 1 };
         if slot < 0 {
             return Err(format!("negative indirect jump slot {}", slot));
         }
@@ -4018,7 +4142,11 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
     let mut queue: VecDeque<StackWorkItem> = VecDeque::new();
     let mut visited_states: FxHashSet<(u32, usize, i64, [Option<u32>; 3])> = FxHashSet::default();
     let mut visit_counts: FxHashMap<SiteKey, usize> = FxHashMap::default();
+    let mut pc_distinct_sps: FxHashMap<(u32, usize), FxHashSet<i64>> = FxHashMap::default();
     let mut site_seen_sigs: FxHashMap<SiteKey, FxHashSet<u64>> = FxHashMap::default();
+    let mut unresolved_ij_sites: FxHashSet<SiteKey> = FxHashSet::default();
+    let mut deferred_pop_reprops: Vec<StackWorkItem> = Vec::new();
+    let mut deferred_pop_counts: FxHashMap<SiteKey, u8> = FxHashMap::default();
     let mut sd_scratch = SiteDecScratch::default();
     let mut prop_stack: Vec<SiteKey> = Vec::new();
     let mut prop_seen: FxHashSet<SiteKey> = FxHashSet::default();
@@ -4034,10 +4162,18 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
         forward_depth: 0,
         from: None,
     });
+    let dbg_slow_st = std::env::var("LURAPH_DBG_SLOW").is_ok();
+    let t_st = std::time::Instant::now();
     while let Some(mut item) = queue.pop_front() {
         loop {
             total_steps += 1;
+            if dbg_slow_st && total_steps % 2000 == 0 {
+                eprintln!("[SLOW STACK] pid={} steps={} disp={} pc={} sp={} q={} vis={} dec={} const_steps={} ms={}", proto_id, total_steps, item.disp_id, item.pc, item.sp, queue.len(), visited_states.len(), decoded.len(), builder.stats.const_eval_steps, t_st.elapsed().as_millis());
+            }
             if total_steps > STACK_MAX_INSTRS_PER_PROTO {
+                break;
+            }
+            if item.sp < 0 || item.sp > stack_base.saturating_add(STACK_MAX_SP_OFFSET) {
                 break;
             }
             let disp_id = item.disp_id;
@@ -4294,6 +4430,7 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                         varint,
                         patches,
                     } => {
+                        let prev_dec_len = decrypted_consts.len();
                         let res = apply_lazy_buf_xor(
                             &mut cols,
                             pc,
@@ -4310,21 +4447,16 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                             decrypted_consts,
                         );
                         match res {
-                            Ok(()) => {
-                                if fired_skip.insert((disp_id, pc), pc + 1).is_none() {
-                                    }
-                                // Determine decrypted const id for cache invalidation.
-                                if let Some(seed_src) = Some(*key_source) {
-                                    if let Ok(raw) = resolve_seed(seed_src, &cols, pc, item.keys) {
-                                        let cid = if *packed_shift8 {
-                                            (raw >> 8) as i64
-                                        } else {
-                                            cols[*const_id_col as usize].get(pc).copied().unwrap_or(0)
-                                        };
-                                        builder
-                                            .const_pool_cache
-                                            .invalidate_cid(chunk_id, cid);
-                                    }
+                            Ok(cid) => {
+                                fired_skip.insert((disp_id, pc), pc + 1);
+                                builder
+                                    .const_pool_cache
+                                    .invalidate_cid(chunk_id, cid);
+                                if let Some(ref mut vm) = builder.vm {
+                                    vm.decrypted_consts.insert((chunk_id, cid));
+                                }
+                                if decrypted_consts.len() > prev_dec_len {
+                                    builder.failed_consts.clear();
                                 }
                                 sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
                                 builder.stats.smc_lazy_xors += 1;
@@ -4393,6 +4525,21 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                     "stack proto#{} disp={} pc={}: {}",
                     proto_id, disp_id, pc, note
                 ));
+                let sp_set = pc_distinct_sps.entry((disp_id, pc)).or_default();
+                if !sp_set.contains(&item.sp) && sp_set.len() >= STACK_MAX_DISTINCT_SP_PER_PC {
+                    if dyn_patched {
+                        if let Some(pre) = dyn_pre_cell {
+                            for c in 0..4 {
+                                if pc < cols[c].len() {
+                                    cols[c][pc] = pre[c];
+                                }
+                            }
+                            sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
+                        }
+                    }
+                    break;
+                }
+                sp_set.insert(item.sp);
                 if !visited_states.insert((disp_id, pc, item.sp, item.keys)) {
                     break;
                 }
@@ -4443,79 +4590,192 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                 continue;
             }
             if let Some(existing) = decoded.get(&(disp_id, pc, item.sp)) {
-                let entry_sig = state_fingerprint(&item.state, item.keys);
-                if site_seen_sigs
-                    .get(&(disp_id, pc, item.sp))
-                    .map_or(false, |ss| ss.contains(&entry_sig))
-                {
-                    break;
-                }
-                site_seen_sigs
-                    .entry((disp_id, pc, item.sp))
-                    .or_default()
-                    .insert(entry_sig);
-                if let StackRawTerm::IndirectStackJump { slot, sp_after, .. } = existing.term {
-                    let keys_hint = item.state.consts.get(&slot).copied();
-                    let tgts = resolve_jump_reg_targets(slot, &item.state, &item.keys)
-                        .or_else(|| keys_hint.map(|k| vec![k]));
-                    if let Some(from) = item.from {
-                        let pop_key = (disp_id, pc, item.sp);
-                        let ent = edge_pop_targets.entry((from, pop_key)).or_insert(EdgePopInfo { unique: None, conflict: false });
-                        match &tgts {
-                            Some(tv) => ent.record(tv),
-                            None => ent.conflict = true,
-                        }
-                    }
-                    if let Some(tgts) = tgts {
-                        for k in tgts {
-                            let target_pc = (k + 1).max(0) as usize;
-                            let target_sp = sp_after;
-                            let mut add = false;
-                            if let Some(site) = decoded.get_mut(&(disp_id, pc, item.sp)) {
-                                if let StackRawTerm::IndirectStackJump { ref mut targets, .. } = site.term {
-                                    if !targets.iter().any(|&(tv, _, _, _)| tv == k) {
-                                        targets.push((k, disp_id, target_pc, target_sp));
-                                        add = true;
-                                    }
-                                }
-                            }
-                            if add {
-                                jump_targets.insert((disp_id, target_pc, target_sp));
-                            }
-                            let target_key = (disp_id, target_pc, target_sp);
-                            let next_sig = state_fingerprint(&item.state, item.keys);
-                            let target_seen = site_seen_sigs
-                                .get(&target_key)
-                                .map_or(false, |ss| ss.contains(&next_sig));
-                            let needs_state = !target_seen
-                                && needs_state_propagation(
-                                    target_key,
-                                    &item.state,
-                                    &decoded,
-                                    &mut prop_stack,
-                                    &mut prop_seen,
-                                );
-                            if add && !target_seen || needs_state {
-                                queue.push_back(StackWorkItem {
-                                    disp_id,
-                                    pc: target_pc,
-                                    sp: target_sp,
-                                    keys: item.keys,
-                                    state: item.state.clone(),
-                                    pred: None,
-                                    forward_depth: 0,
-                                    from: Some((disp_id, pc, item.sp)),
-                                });
-                            }
-                        }
-                    }
-                    break;
-                }
+                let is_ind = matches!(existing.term, StackRawTerm::IndirectStackJump { .. });
                 let deps_changed = !existing.cond_deps.is_empty()
                     && existing
                         .cond_deps
                         .iter()
                         .any(|(slot, sig)| slot_sig(&item.state, *slot) != *sig);
+                let entry_sig = state_fingerprint(&item.state, item.keys);
+                static DBG_ST_PC_PID: OnceLock<Option<usize>> = OnceLock::new();
+                static DBG_ST_PCS: OnceLock<HashSet<usize>> = OnceLock::new();
+                let dbg_st_watch = *DBG_ST_PC_PID.get_or_init(|| {
+                    std::env::var("LURAPH_DBG_PID").ok().and_then(|s| s.parse().ok())
+                }) == Some(proto_id)
+                    && DBG_ST_PCS
+                        .get_or_init(|| {
+                            std::env::var("LURAPH_DBG_ST_PCS")
+                                .ok()
+                                .map(|s| {
+                                    s.split(',')
+                                        .filter_map(|t| t.trim().parse::<usize>().ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .contains(&pc);
+                if dbg_st_watch {
+                    let sc = site_seen_sigs
+                        .get(&(disp_id, pc, item.sp))
+                        .map_or(0, |ss| ss.len());
+                    let sa = site_seen_sigs
+                        .get(&(disp_id, pc, item.sp))
+                        .map_or(false, |ss| ss.contains(&entry_sig));
+                    eprintln!(
+                        "[DBG ST-EX] pid={} pc={} sp={} ind={} seen_already={} seen_cnt={} r31={:?} r26={:?} r32={:?}",
+                        proto_id,
+                        pc,
+                        item.sp,
+                        is_ind,
+                        sa,
+                        sc,
+                        item.state.consts.get(&31),
+                        item.state.consts.get(&26),
+                        item.state.consts.get(&32)
+                    );
+                }
+                if is_ind {
+                    let seen_already = site_seen_sigs
+                        .get(&(disp_id, pc, item.sp))
+                        .map_or(false, |ss| ss.contains(&entry_sig));
+                    if seen_already {
+                        break;
+                    }
+                    let seen_cnt = site_seen_sigs
+                        .get(&(disp_id, pc, item.sp))
+                        .map_or(0, |ss| ss.len());
+                    let allow_reprop = seen_cnt < STACK_MAX_SIGS_PER_INDIRECT_SITE;
+                    if let StackRawTerm::IndirectStackJump { slot, sp_after, .. } = existing.term {
+                        let existing_ops = existing.ops.clone();
+                        for op in &existing_ops {
+                            step_const_prop(
+                                op,
+                                &mut item.state,
+                                &mut item.keys,
+                                builder.proto_summaries,
+                                builder.cur_upvals,
+                                builder.cur_param_consts,
+                                &mut *builder.observed_captures,
+                                builder.outer,
+                            );
+                        }
+                        let keys_hint = item.state.consts.get(&slot).copied();
+                        let tgts = resolve_jump_reg_targets(slot, &item.state, &item.keys)
+                            .or_else(|| keys_hint.map(|k| vec![k]));
+                        if let Some(from) = item.from {
+                            let pop_key = (disp_id, pc, item.sp);
+                            let ent = edge_pop_targets
+                                .entry((from, pop_key))
+                                .or_insert(EdgePopInfo { unique: None, conflict: false });
+                            match &tgts {
+                                Some(tv) => ent.record(tv),
+                                None => ent.conflict = true,
+                            }
+                        }
+                        // Never drop newly discovered indirect targets just because the shared
+                        // CFF pop-jump site has already seen >64 states; only cap redundant
+                        // state re-propagation into targets that were already discovered.
+                        if let Some(tgts) = tgts {
+                            let mut any_new = false;
+                            for k in tgts {
+                                let target_pc = (k + 1).max(0) as usize;
+                                let target_sp = sp_after;
+                                let mut add = false;
+                                if let Some(site) = decoded.get_mut(&(disp_id, pc, item.sp)) {
+                                    if let StackRawTerm::IndirectStackJump { ref mut targets, .. } = site.term {
+                                        if !targets.iter().any(|&(tv, _, _, _)| tv == k) {
+                                            targets.push((k, disp_id, target_pc, target_sp));
+                                            add = true;
+                                            any_new = true;
+                                        }
+                                    }
+                                }
+                                if add {
+                                    unresolved_ij_sites.remove(&(disp_id, pc, item.sp));
+                                    jump_targets.insert((disp_id, target_pc, target_sp));
+                                }
+                                let target_key = (disp_id, target_pc, target_sp);
+                                let next_sig = state_fingerprint(&item.state, item.keys);
+                                let target_seen = site_seen_sigs
+                                    .get(&target_key)
+                                    .map_or(false, |ss| ss.contains(&next_sig));
+                                let target_seen_cnt = site_seen_sigs
+                                    .get(&target_key)
+                                    .map_or(0, |ss| ss.len());
+                                let allow_target_reprop = allow_reprop
+                                    || (!unresolved_ij_sites.is_empty()
+                                        && target_seen_cnt < STACK_MAX_SIGS_PER_SITE);
+                                let needs_state = allow_target_reprop
+                                    && !target_seen
+                                    && needs_state_propagation(
+                                        target_key,
+                                        &item.state,
+                                        &decoded,
+                                        &mut prop_stack,
+                                        &mut prop_seen,
+                                    );
+                                if dbg_st_watch {
+                                    eprintln!(
+                                        "[DBG ST-IND] pid={} pc={} sp={} -> tgt=({},{},{}) add={} tseen={} allow={} needs={}",
+                                        proto_id, pc, item.sp, disp_id, target_pc, target_sp, add, target_seen, allow_target_reprop, needs_state
+                                    );
+                                }
+                                if (add && !target_seen) || needs_state {
+                                    queue.push_back(StackWorkItem {
+                                        disp_id,
+                                        pc: target_pc,
+                                        sp: target_sp,
+                                        keys: item.keys,
+                                        state: item.state.clone(),
+                                        pred: None,
+                                        forward_depth: 0,
+                                        from: Some((disp_id, pc, item.sp)),
+                                    });
+                                } else if !allow_target_reprop
+                                    && !target_seen
+                                    && deferred_pop_reprops.len() < 256
+                                    && *deferred_pop_counts.get(&target_key).unwrap_or(&0) < 64
+                                {
+                                    *deferred_pop_counts.entry(target_key).or_insert(0) += 1;
+                                    deferred_pop_reprops.push(StackWorkItem {
+                                        disp_id,
+                                        pc: target_pc,
+                                        sp: target_sp,
+                                        keys: item.keys,
+                                        state: item.state.clone(),
+                                        pred: None,
+                                        forward_depth: 0,
+                                        from: Some((disp_id, pc, item.sp)),
+                                    });
+                                }
+                            }
+                            if any_new || allow_reprop || !unresolved_ij_sites.is_empty() {
+                                let ss = site_seen_sigs
+                                    .entry((disp_id, pc, item.sp))
+                                    .or_default();
+                                if ss.len() < 2048 {
+                                    ss.insert(entry_sig);
+                                }
+                            }
+                        } else if allow_reprop {
+                            site_seen_sigs
+                                .entry((disp_id, pc, item.sp))
+                                .or_default()
+                                .insert(entry_sig);
+                        }
+                    }
+                    break;
+                }
+                let seen_set = site_seen_sigs
+                    .entry((disp_id, pc, item.sp))
+                    .or_default();
+                if seen_set.contains(&entry_sig) {
+                    break;
+                }
+                if !deps_changed && seen_set.len() >= STACK_MAX_SIGS_PER_SITE {
+                    break;
+                }
+                seen_set.insert(entry_sig);
                 if deps_changed {
                     sd_scratch.clear();
                     let mut sd = SiteDec {
@@ -4573,6 +4833,21 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                     StackTermAction::Stop => break,
                 }
             }
+            let sp_set = pc_distinct_sps.entry((disp_id, pc)).or_default();
+            if !sp_set.contains(&item.sp) && sp_set.len() >= STACK_MAX_DISTINCT_SP_PER_PC {
+                if dyn_patched {
+                    if let Some(pre) = dyn_pre_cell {
+                        for c in 0..4 {
+                            if pc < cols[c].len() {
+                                cols[c][pc] = pre[c];
+                            }
+                        }
+                        sync_int_cols_to_tables(&cols, &int_col_tables, pc, pc + 1);
+                    }
+                }
+                break;
+            }
+            sp_set.insert(item.sp);
             if !visited_states.insert((disp_id, pc, item.sp, item.keys)) {
                 if dyn_patched {
                     if let Some(pre) = dyn_pre_cell {
@@ -4666,13 +4941,82 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                     (Vec::new(), StackRawTerm::Unreachable, false)
                 }
             };
-            // Resolve stack indirect jump target from the current state.
-            let mut site_term = site_term;
+            // Capture entry-state signatures for any conditional-dependency slots BEFORE
+            // applying `site_ops`, then apply `step_const_prop` BEFORE resolving
+            // `IndirectStackJump` so fused writes to the jump slot (e.g. `Move { dst: slot }`)
+            // are visible to `resolve_jump_reg_targets`.
+            let cond_deps: Vec<(u32, SlotSig)> = dep_slots
+                .iter()
+                .map(|&sl| (sl, slot_sig(&item.state, sl)))
+                .collect();
+            let mut hit_noreturn = false;
+            static DBG_ST_PID: OnceLock<Option<u32>> = OnceLock::new();
+            let dbg_st_pid = *DBG_ST_PID.get_or_init(|| {
+                std::env::var("LURAPH_DBG_PID")
+                    .ok()
+                    .and_then(|x| x.parse().ok())
+            });
+            for op in &site_ops {
+                if op_is_luau_noreturn(op, &item.state) {
+                    if dbg_st_pid == Some(proto_id as u32) {
+                        eprintln!(
+                            "[DBG ST NORET] pid={} disp={} pc={} sp={} op={:?}",
+                            proto_id, disp_id, pc, item.sp, op
+                        );
+                    }
+                    hit_noreturn = true;
+                }
+                step_const_prop(
+                    op,
+                    &mut item.state,
+                    &mut item.keys,
+                    builder.proto_summaries,
+                    builder.cur_upvals,
+                    builder.cur_param_consts,
+                    &mut *builder.observed_captures,
+                    builder.outer,
+                );
+            }
+            if dbg_st_pid == Some(proto_id as u32) {
+                static DBG_ST_CNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if DBG_ST_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 120 {
+                    eprintln!(
+                        "[DBG ST SITE] pid={} disp={} pc={} sp={} op={} hit_noret={} keys={:?} ops={:?} term={:?}",
+                        proto_id, disp_id, pc, item.sp, opcode, hit_noreturn, item.keys, site_ops, site_term
+                    );
+                }
+            }
+            // Resolve stack indirect jump target from the post-`site_ops` state.
+            let mut site_term = if hit_noreturn
+                || matches!(&site_term, StackRawTerm::CondJump { cond, .. } if cond_is_luau_noreturn(cond, &item.state))
+            {
+                StackRawTerm::Unreachable
+            } else {
+                site_term
+            };
             if let StackRawTerm::IndirectStackJump { slot, sp_after, .. } = &site_term {
                 let slot = *slot;
                 let sp_after = *sp_after;
                 let mut targets = Vec::new();
                 let tgts = resolve_jump_reg_targets(slot, &item.state, &item.keys).unwrap_or_default();
+                static DBG_ST_IJ: OnceLock<bool> = OnceLock::new();
+                if tgts.is_empty()
+                    && *DBG_ST_IJ.get_or_init(|| std::env::var("LURAPH_DBG_IJ_TRACE").is_ok())
+                {
+                    eprintln!(
+                        "[DBG ST-IJ] pid={} disp={} pc={} sp={} slot={} keys={:?} consts_s={:?} abs_s={:?} ops={:?}",
+                        proto_id,
+                        disp_id,
+                        pc,
+                        item.sp,
+                        slot,
+                        item.keys,
+                        item.state.consts.get(&slot),
+                        item.state.abs.get(&slot),
+                        site_ops
+                    );
+                }
                 if let Some(from) = item.from {
                     let pop_key = (disp_id, pc, item.sp);
                     let ent = edge_pop_targets.entry((from, pop_key)).or_insert(EdgePopInfo { unique: None, conflict: false });
@@ -4693,28 +5037,14 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                         from: Some((disp_id, pc, item.sp)),
                     });
                 }
+                if targets.is_empty() {
+                    unresolved_ij_sites.insert((disp_id, pc, item.sp));
+                }
                 site_term = StackRawTerm::IndirectStackJump {
                     slot,
                     sp_after,
                     targets,
                 };
-            }
-            let cond_deps: Vec<(u32, SlotSig)> = dep_slots
-                .iter()
-                .map(|&sl| (sl, slot_sig(&item.state, sl)))
-                .collect();
-            // Update constant/key/capture state for emitted ops.
-            for op in &site_ops {
-                step_const_prop(
-                    op,
-                    &mut item.state,
-                    &mut item.keys,
-                    builder.proto_summaries,
-                    builder.cur_upvals,
-                    builder.cur_param_consts,
-                    &mut *builder.observed_captures,
-                    builder.outer,
-                );
             }
             match &site_term {
                 StackRawTerm::Return(_) | StackRawTerm::TailCall { .. } => {
@@ -4749,6 +5079,30 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
             match action {
                 StackTermAction::Continue => continue,
                 StackTermAction::Stop => break,
+            }
+        }
+        if queue.is_empty()
+            && !unresolved_ij_sites.is_empty()
+            && !deferred_pop_reprops.is_empty()
+        {
+            let pending = std::mem::take(&mut deferred_pop_reprops);
+            for d_item in pending {
+                let tkey = (d_item.disp_id, d_item.pc, d_item.sp);
+                let sig = state_fingerprint(&d_item.state, d_item.keys);
+                let tseen = site_seen_sigs
+                    .get(&tkey)
+                    .map_or(false, |ss| ss.contains(&sig));
+                if !tseen
+                    && needs_state_propagation(
+                        tkey,
+                        &d_item.state,
+                        &decoded,
+                        &mut prop_stack,
+                        &mut prop_seen,
+                    )
+                {
+                    queue.push_back(d_item);
+                }
             }
         }
     } // end while
@@ -4900,12 +5254,11 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                     cur = next;
                 }
                 StackRawTerm::Jump { disp, pc, sp } => {
-                    break Terminator::Jump(
-                        start_to_bb
-                            .get(&(*disp, *pc, *sp))
-                            .copied()
-                            .unwrap_or(usize::MAX),
-                    );
+                    break start_to_bb
+                        .get(&(*disp, *pc, *sp))
+                        .copied()
+                        .map(Terminator::Jump)
+                        .unwrap_or(Terminator::Unreachable);
                 }
                 StackRawTerm::CondJump {
                     cond,
@@ -4969,6 +5322,12 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                             start_to_bb.get(&(td, tp, tsp)).map(|&b| (k, b))
                         })
                         .collect();
+                    if mapped.is_empty() && !targets.is_empty() {
+                        break Terminator::Unreachable;
+                    }
+                    if mapped.len() == 1 {
+                        break Terminator::Jump(mapped[0].1);
+                    }
                     break Terminator::IndirectJump {
                         reg: *reg,
                         targets: mapped,
@@ -4981,6 +5340,9 @@ pub(super) fn build_stack_vm_proto_cfg<'b>(
                             start_to_bb.get(&(td, tp, tsp)).map(|&b| (k, b))
                         })
                         .collect();
+                    if mapped.is_empty() && !targets.is_empty() {
+                        break Terminator::Unreachable;
+                    }
                     if mapped.len() == 1 {
                         break Terminator::Jump(mapped[0].1);
                     }
@@ -5086,32 +5448,44 @@ fn transition_stack_term(
             then_t,
             else_t,
         } => {
-            jump_targets.insert((then_t.0, then_t.1, then_t.2));
-            jump_targets.insert((else_t.0, else_t.1, else_t.2));
-            let mut then_state = std::mem::take(&mut item.state);
-            let mut else_state = then_state.clone();
-            refine_branch_cond(&mut then_state, cond, true);
-            refine_branch_cond(&mut else_state, cond, false);
-            queue.push_back(StackWorkItem {
-                disp_id: then_t.0,
-                pc: then_t.1,
-                sp: then_t.2,
-                keys: builder.keys_for_disp(cur_disp, then_t.0, item.keys),
-                state: then_state,
-                pred: None,
-                forward_depth: 0,
-                from: Some((cur_disp, cur_pc, cur_sp)),
-            });
-            queue.push_back(StackWorkItem {
-                disp_id: else_t.0,
-                pc: else_t.1,
-                sp: else_t.2,
-                keys: builder.keys_for_disp(cur_disp, else_t.0, item.keys),
-                state: else_state,
-                pred: None,
-                forward_depth: 0,
-                from: Some((cur_disp, cur_pc, cur_sp)),
-            });
+            let folded = eval_const_cond(cond, &item.state, &item.keys);
+            let push_then = folded != Some(false);
+            let push_else = folded != Some(true);
+            let orig_state = std::mem::take(&mut item.state);
+            if push_then {
+                jump_targets.insert((then_t.0, then_t.1, then_t.2));
+                let mut then_state = if push_else {
+                    orig_state.clone()
+                } else {
+                    orig_state.clone()
+                };
+                refine_branch_cond(&mut then_state, cond, true);
+                queue.push_back(StackWorkItem {
+                    disp_id: then_t.0,
+                    pc: then_t.1,
+                    sp: then_t.2,
+                    keys: builder.keys_for_disp(cur_disp, then_t.0, item.keys),
+                    state: then_state,
+                    pred: None,
+                    forward_depth: 0,
+                    from: Some((cur_disp, cur_pc, cur_sp)),
+                });
+            }
+            if push_else {
+                jump_targets.insert((else_t.0, else_t.1, else_t.2));
+                let mut else_state = orig_state;
+                refine_branch_cond(&mut else_state, cond, false);
+                queue.push_back(StackWorkItem {
+                    disp_id: else_t.0,
+                    pc: else_t.1,
+                    sp: else_t.2,
+                    keys: builder.keys_for_disp(cur_disp, else_t.0, item.keys),
+                    state: else_state,
+                    pred: None,
+                    forward_depth: 0,
+                    from: Some((cur_disp, cur_pc, cur_sp)),
+                });
+            }
             StackTermAction::Stop
         }
         StackRawTerm::ForNumStep {
@@ -5191,5 +5565,83 @@ fn transition_stack_term(
             StackTermAction::Stop
         }
         StackRawTerm::Unreachable => StackTermAction::Stop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_needs_state_propagation_empty_indirect_jumps() {
+        let mut decoded: FxHashMap<SiteKey, StackSite> = FxHashMap::default();
+        // (0, 1, 0) -> (0, 2, 1) -> IndirectStackJump with empty targets (unresolved IJ).
+        decoded.insert(
+            (0, 1, 0),
+            StackSite {
+                ops: Vec::new(),
+                term: StackRawTerm::Jump { disp: 0, pc: 2, sp: 1 },
+                is_unlifted: false,
+                is_nop: false,
+                cond_deps: Vec::new(),
+            },
+        );
+        decoded.insert(
+            (0, 2, 1),
+            StackSite {
+                ops: Vec::new(),
+                term: StackRawTerm::IndirectStackJump {
+                    slot: 1,
+                    sp_after: 0,
+                    targets: Vec::new(),
+                },
+                is_unlifted: false,
+                is_nop: false,
+                cond_deps: Vec::new(),
+            },
+        );
+
+        let st = RegState::default();
+        let mut stack = Vec::new();
+        let mut seen = FxHashSet::default();
+        assert!(
+            needs_state_propagation((0, 1, 0), &st, &decoded, &mut stack, &mut seen),
+            "must keep propagating through paths that reach an unresolved IndirectStackJump"
+        );
+
+        // Once IndirectStackJump has a resolved target ending in Return, propagation can stop.
+        decoded.insert(
+            (0, 3, 0),
+            StackSite {
+                ops: Vec::new(),
+                term: StackRawTerm::Return(ReturnVals::Empty),
+                is_unlifted: false,
+                is_nop: false,
+                cond_deps: Vec::new(),
+            },
+        );
+        if let Some(s) = decoded.get_mut(&(0, 2, 1)) {
+            s.term = StackRawTerm::IndirectStackJump {
+                slot: 1,
+                sp_after: 0,
+                targets: vec![(2, 0, 3, 0)],
+            };
+        }
+        assert!(
+            !needs_state_propagation((0, 1, 0), &st, &decoded, &mut stack, &mut seen),
+            "once all reachable IndirectStackJump targets are resolved and deps match, propagation stops"
+        );
+
+        // Same rule for IndirectJump with empty targets.
+        if let Some(s) = decoded.get_mut(&(0, 2, 1)) {
+            s.term = StackRawTerm::IndirectJump {
+                reg: 1,
+                targets: Vec::new(),
+            };
+        }
+        assert!(
+            needs_state_propagation((0, 1, 0), &st, &decoded, &mut stack, &mut seen),
+            "must keep propagating through paths that reach an unresolved IndirectJump"
+        );
     }
 }

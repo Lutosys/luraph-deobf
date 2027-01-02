@@ -186,7 +186,7 @@ pub fn apply_lazy_buf_xor<S: std::hash::BuildHasher>(
     patches: &[(u8, i64)],
     keys: [Option<u32>; 3],
     decrypted_consts: &mut HashSet<(u64, i64), S>,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let raw_seed = resolve_seed(key_source, cols, pc, keys)?;
     let (const_id, seed_key) = if packed_shift8 {
         ((raw_seed >> 8) as i64, raw_seed & 0xFF)
@@ -224,10 +224,6 @@ pub fn apply_lazy_buf_xor<S: std::hash::BuildHasher>(
             // Already decrypted (offset is already inside buffer and XORing with magic_xor puts it OOB)
             decrypted_consts.insert((chunk_id, const_id));
         } else {
-            off_tbl
-                .borrow_mut()
-                .raw_set_int(const_id, Val::Num(dec_off as f64));
-
             {
                 let mut buf = buf_rc.borrow_mut();
                 let (len, data_start) = varint.decode(&buf, dec_off + 1).ok_or_else(|| {
@@ -272,6 +268,10 @@ pub fn apply_lazy_buf_xor<S: std::hash::BuildHasher>(
                     );
                 }
             }
+            // Only update `off_tbl[const_id]` AFTER varint/bounds validation and XOR decryption succeed.
+            off_tbl
+                .borrow_mut()
+                .raw_set_int(const_id, Val::Num(dec_off as f64));
             decrypted_consts.insert((chunk_id, const_id));
         }
     }
@@ -283,5 +283,5 @@ pub fn apply_lazy_buf_xor<S: std::hash::BuildHasher>(
         }
     }
 
-    Ok(())
+    Ok(const_id)
 }

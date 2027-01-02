@@ -78,6 +78,7 @@ pub enum TmplReturnVals {
     Range { base: TmplVal, end: TmplVal },
     Pack(TmplVal),
     FixedPlusPack { fixed: Vec<TmplVal>, pack_reg: TmplVal },
+    RangePlusPack { base: TmplVal, fixed_count: TmplVal, pack_reg: TmplVal },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -242,6 +243,7 @@ pub enum TmplOp {
     NewClosure {
         dst_col: u8,
         proto_col: u8,
+        proto_in_reg: bool,
         desc_col: u8,
         is_args_table: bool,
         kinds: UpvalKindMap,
@@ -508,6 +510,17 @@ pub fn lift_vm_factory(
     fb: &FuncBody,
     outer_roles: &HashMap<String, OuterEntryRole>,
 ) -> Option<LiftedVmFactory> {
+    if std::env::var("LURAPH_DBG_F116").is_ok() && factory_key == "116" {
+        if let Some(uw) = crate::vm::roles::unwrap_vm_factory(fb) {
+            eprintln!("[DBG F116] L1 body n={} L2 body n={} L3 body n={} pcall={}", uw.level1.body.len(), uw.level2.body.len(), uw.level3.body.len(), uw.is_pcall_wrapped);
+            for (li, body) in [("L1", &uw.level1.body), ("L2", &uw.level2.body), ("L3", &uw.level3.body)] {
+                for (i, st) in body.iter().enumerate() {
+                    if li == "L3" && i == 4 { continue; }
+                    eprintln!("[DBG F116 {}:{}] {:#?}", li, i, st);
+                }
+            }
+        }
+    }
     let roles = analyze_vm_roles(factory_key, fb, outer_roles)?;
     let raw_disps = extract_dispatchers(fb, &roles);
     let mut dispatchers = HashMap::new();
@@ -518,9 +531,15 @@ pub fn lift_vm_factory(
     let is_stack_vm = roles.is_stack_vm;
     for (disp_id, dinfo) in raw_disps {
         let local_roles_owned: Option<VmFactoryRoles> = roles
-            .stack_shadow_key
-            .as_ref()
-            .filter(|sh| sh.disp_id == disp_id)
+            .disp_shadow_keys
+            .iter()
+            .find(|sh| sh.disp_id == disp_id)
+            .or_else(|| {
+                roles
+                    .stack_shadow_key
+                    .as_ref()
+                    .filter(|sh| sh.disp_id == disp_id)
+            })
             .map(|sh| {
                 let mut r = roles.clone();
                 r.var_roles.insert(sh.shadow_name.clone(), VmRole::KeyReg(0));
@@ -542,6 +561,9 @@ pub fn lift_vm_factory(
             None
         };
         for (op, h) in dinfo.handlers {
+            if std::env::var("LURAPH_DBG_D151AST").is_ok() && disp_id == 151 && matches!(op, 9 | 21 | 45 | 1 | 47 | 22) {
+                eprintln!("[DBG D151AST] op={} stmts={:#?}", op, h.stmts);
+            }
             total_handlers += 1;
             if is_stack_vm {
                 // Stack-VM handlers are interpreted/translated at CFG decode time from the raw AST.
@@ -571,6 +593,9 @@ pub fn lift_vm_factory(
                 }
             }
             if let VmHandlerSemantics::Unlifted(ref note) = sem {
+                if std::env::var("LURAPH_DBG_UNLIFTED_DUMP").is_ok() {
+                    eprintln!("[UL_DUMP] fk={} disp={} op={} note={} roles={:?}\n  stmts={:?}", factory_key, disp_id, op, note, handler_roles.var_roles, h.stmts);
+                }
                 if unlifted_samples.len() < 16 {
                     unlifted_samples.push((disp_id, op, note.clone()));
                 }
@@ -585,19 +610,23 @@ pub fn lift_vm_factory(
                 lifted_handlers += 1;
             }
             None
-        } else {
-            dinfo.default_handler.map(|h| {
-                total_handlers += 1;
-                let sem = lift_handler(&h, &roles);
-                if let VmHandlerSemantics::Unlifted(ref note) = sem {
-                    if unlifted_samples.len() < 16 {
-                        unlifted_samples.push((disp_id, 0, note.clone()));
-                    }
-                } else {
-                    lifted_handlers += 1;
+        } else if let Some(h) = dinfo.default_handler {
+            total_handlers += 1;
+            let sem = lift_handler(&h, handler_roles);
+            if let VmHandlerSemantics::Unlifted(ref note) = sem {
+                if unlifted_samples.len() < 16 {
+                    unlifted_samples.push((disp_id, 0, note.clone()));
                 }
-                sem
-            })
+            } else {
+                lifted_handlers += 1;
+            }
+            Some(sem)
+        } else {
+            // Switch-style dispatcher with no explicit catch-all branch: in the original
+            // Lua dispatch loop any opcode that matches no `if` arm falls through to the
+            // trailing `pc += 1`, i.e. it is an implicit NOP (this is how absent keys
+            // such as 68 and out-of-range decoy values in the op column behave).
+            Some(VmHandlerSemantics::Nop)
         };
         let mut lifted_disp = LiftedDispatcher {
             disp_id,
@@ -769,18 +798,20 @@ fn match_repeat_tou32<'a>(body: &'a [Stmt], cond: &Expr) -> Option<(&'a str, &'a
     if !matches!(cond.strip_parens(), Expr::Bool(true)) || body.len() != 3 {
         return None;
     }
-    let Stmt::Local { names, values } = &body[0] else {
-        return None;
+    let (tmp, val0) = match &body[0] {
+        Stmt::Local { names, values } if names.len() == 1 && values.len() == 1 => {
+            (names[0].as_str(), &values[0])
+        }
+        Stmt::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
+            (targets[0].as_ident()?, &values[0])
+        }
+        _ => return None,
     };
-    if names.len() != 1 || values.len() != 1 {
-        return None;
-    }
-    let tmp = names[0].as_str();
     let Expr::BinOp {
         op: BinOp::Mod,
         left: src,
         right: modulus,
-    } = values[0].strip_parens()
+    } = val0.strip_parens()
     else {
         return None;
     };
@@ -1168,6 +1199,9 @@ fn try_lift_xorshift_decrypt(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<V
     if col_shifts.len() == 2 && len_off == 0 && seed_off == 0 {
         return None;
     }
+    if std::env::var("LURAPH_DBG_XSAST").is_ok() && len_col == 1 && start_col == 2 && nop_col == 3 && nop_val == 68 {
+        eprintln!("[DBG XSAST] start=({},{}) len=({},{}) seed=({:?},{}) nop=({},{}) shifts={:?} extra={} stmts={:#?}", start_col, start_add, len_col, len_off, seed_source, seed_off, nop_col, nop_val, col_shifts, pc_extra, stmts);
+    }
     Some(VmHandlerSemantics::XorshiftBlockDecrypt {
         start_col,
         start_add,
@@ -1325,6 +1359,18 @@ fn try_lift_dynamic_unpack(stmts: &[Stmt], roles: &VmFactoryRoles) -> Option<VmH
                                         const_xor = Some(k as u32);
                                     } else if expr_contains_num(a, 127.0) {
                                         shift = extract_rshift_amount(a, roles).unwrap_or(0);
+                                    } else if let Expr::Call { func: af, .. } = a.strip_parens() {
+                                        if let Some(afn) = af.as_ident() {
+                                            match roles.var_roles.get(afn) {
+                                                Some(VmRole::Builtin(BuiltinId::Bit32Band)) => {
+                                                    src = Some(DynValSrc::SplitLo);
+                                                }
+                                                Some(VmRole::Builtin(BuiltinId::Bit32Rshift)) => {
+                                                    src = Some(DynValSrc::SplitHi);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
                                     } else if let Expr::Index { base: cb, key: ck } = a.strip_parens() {
                                         if cb.as_ident().is_some() {
                                             if let Some(cid) = ck.as_i64() {
@@ -1919,6 +1965,16 @@ impl<'a> SymLifter<'a> {
                 idx += tail_start;
                 continue;
             }
+            // Fused ForNumStep tail inside superinstructions:
+            // `ForIter += ForStep; [l = if ...]; if l then R[vr] = ForIter; pc = body else pc = exit end; [pc += k]`
+            if let Some(consumed) = self.try_lift_for_num_step_at(&stmts[idx..])? {
+                idx += consumed;
+                continue;
+            }
+            // Fused ForGenPrep / ForGenStep tail inside superinstructions
+            if self.try_lift_fused_for_tail(&stmts[idx..])? {
+                break;
+            }
             // Look ahead for `MethodPrep` pair: `R[Y+1] = t; R[Y] = t[key]`
             if idx + 1 < stmts.len() {
                 if let Some(mp) = self.try_lift_method_prep(&stmts[idx], &stmts[idx + 1]) {
@@ -2068,32 +2124,84 @@ impl<'a> SymLifter<'a> {
                             continue;
                         }
                         // Conditional PC expression: `pc = if cond then A else B`
-                        if let Expr::IfExpr {
-                            cond,
-                            then_expr,
-                            elseifs,
-                            else_expr,
-                        } = vexpr.strip_parens()
-                        {
-                            if elseifs.is_empty() {
-                                let tcond = self.eval_cond(cond)?;
-                                let t_tgt = if then_expr.as_ident() == Some(tn) {
-                                    None
+                        // or shifted `(if cond then A else B) +/- k` (fused superinstruction tail).
+                        let if_pc_parts = match vexpr.strip_parens() {
+                            Expr::IfExpr {
+                                cond,
+                                then_expr,
+                                elseifs,
+                                else_expr,
+                            } if elseifs.is_empty() => Some((cond, then_expr, else_expr, 0i64)),
+                            Expr::BinOp {
+                                op: op @ (BinOp::Add | BinOp::Sub),
+                                left,
+                                right,
+                            } => match (left.strip_parens(), right.strip_parens()) {
+                                (
+                                    Expr::IfExpr {
+                                        cond,
+                                        then_expr,
+                                        elseifs,
+                                        else_expr,
+                                    },
+                                    rhs_e,
+                                ) if elseifs.is_empty() => rhs_e.as_i64().map(|k| {
+                                    let delta = if *op == BinOp::Add { k } else { -k };
+                                    (cond, then_expr, else_expr, delta)
+                                }),
+                                (
+                                    lhs_e,
+                                    Expr::IfExpr {
+                                        cond,
+                                        then_expr,
+                                        elseifs,
+                                        else_expr,
+                                    },
+                                ) if elseifs.is_empty() && *op == BinOp::Add => {
+                                    lhs_e.as_i64().map(|k| (cond, then_expr, else_expr, k))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some((cond, then_expr, else_expr, delta)) = if_pc_parts {
+                            let tcond = self.eval_cond(cond)?;
+                            let apply_delta = |v: TmplVal, d: i64| -> TmplVal {
+                                if d == 0 {
+                                    v
+                                } else if d > 0 {
+                                    simplify_add_sub(TmplVal::Add(
+                                        Box::new(v),
+                                        Box::new(TmplVal::Lit(ConstVal::Num(d as f64))),
+                                    ))
                                 } else {
-                                    Some(self.eval_val(then_expr)?)
-                                };
-                                let e_tgt = if else_expr.as_ident() == Some(tn) {
-                                    None
-                                } else {
-                                    Some(self.eval_val(else_expr)?)
-                                };
-                                self.term = TmplTerm::CondJump {
-                                    cond: tcond,
-                                    then_target: t_tgt,
-                                    else_target: e_tgt,
-                                };
-                                continue;
+                                    simplify_add_sub(TmplVal::Sub(
+                                        Box::new(v),
+                                        Box::new(TmplVal::Lit(ConstVal::Num((-d) as f64))),
+                                    ))
+                                }
+                            };
+                            let then_is_pc = then_expr.strip_parens().as_ident() == Some(tn);
+                            let else_is_pc = else_expr.strip_parens().as_ident() == Some(tn);
+                            if (then_is_pc || else_is_pc) && delta != 0 {
+                                self.pc_extra_advance += delta as i32;
                             }
+                            let t_tgt = if then_is_pc {
+                                None
+                            } else {
+                                Some(apply_delta(self.eval_val(then_expr)?, delta))
+                            };
+                            let e_tgt = if else_is_pc {
+                                None
+                            } else {
+                                Some(apply_delta(self.eval_val(else_expr)?, delta))
+                            };
+                            self.term = TmplTerm::CondJump {
+                                cond: tcond,
+                                then_target: t_tgt,
+                                else_target: e_tgt,
+                            };
+                            continue;
                         }
                         // Direct jump `pc = col[pc]`, indirect jump `pc = R[col[pc]]`, or no-op `pc = pc`!
                         if vexpr.as_ident() == Some(tn) {
@@ -2413,6 +2521,18 @@ impl<'a> SymLifter<'a> {
     }
 
     fn lift_call_stmt(&mut self, expr: &Expr) -> Result<(), String> {
+        // Handle Luraph vararg helper method call: `R:<method>(tbl_var, 0, ...)` -> marks `tbl_var` as VarargTable.
+        if let Expr::MethodCall { base, args, .. } = expr.strip_parens() {
+            if base.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::RuntimeTable)
+                && args.len() >= 2
+                && matches!(args.last().map(|e| e.strip_parens()), Some(Expr::Vararg))
+            {
+                if let Some(tbl_name) = args[0].as_ident() {
+                    self.locals.insert(tbl_name.to_string(), SymSlot::VarargTable);
+                    return Ok(());
+                }
+            }
+        }
         let Expr::Call { func, args } = expr.strip_parens() else {
             return Err(format!("non-call in Stmt::Call: {:?}", expr));
         };
@@ -2607,6 +2727,31 @@ impl<'a> SymLifter<'a> {
                         return Ok(());
                     }
                 }
+                // 4d: Direct SetList with indexed table register: `table.move(R, 24, 26, 1, R[23])`
+                if let Expr::Index { base, key } = args[4].strip_parens() {
+                    if base.as_ident().map_or(false, |b| self.is_reg_file(b)) {
+                        let tbl_reg = self.eval_val(key)?;
+                        let start_reg = self.eval_val(&args[1])?;
+                        let end_reg = self.eval_val(&args[2])?;
+                        let dst_start = self.eval_val(&args[3])?;
+                        let count = simplify_add_sub(TmplVal::Add(
+                            Box::new(TmplVal::Sub(Box::new(end_reg), Box::new(start_reg.clone()))),
+                            Box::new(TmplVal::Lit(ConstVal::Num(1.0))),
+                        ));
+                        let offset = simplify_add_sub(TmplVal::Sub(
+                            Box::new(dst_start),
+                            Box::new(TmplVal::Lit(ConstVal::Num(1.0))),
+                        ));
+                        self.ops.push(TmplOp::SetList {
+                            tbl_reg,
+                            start_reg,
+                            count,
+                            offset,
+                            vararg_reg: None,
+                        });
+                        return Ok(());
+                    }
+                }
             }
 
             // Idiom 5: SetList vararg tail: `table.move(N, 1, N.n, OP+t, A)` where `N = R[j]` and previous op is SetList!
@@ -2655,6 +2800,16 @@ impl<'a> SymLifter<'a> {
         if else_body.is_none() && contains_nil_table_clear(then_body) {
             self.ops.push(TmplOp::CloseUpvals { regs: Vec::new() });
             return Ok(());
+        }
+        if std::env::var("LURAPH_DBG_UNLIFTED").is_ok() {
+            eprintln!("[DBG UNLIFTED IF] cond={:?} role={:?} local={:?} then={:?} elseifs={} else={:?}",
+                cond,
+                cond.as_ident().and_then(|n| self.role_of(n)),
+                cond.as_ident().and_then(|n| self.locals.get(n)),
+                then_body,
+                elseifs.len(),
+                else_body,
+            );
         }
         Err(format!("unsupported if inside handler: {:?}", cond))
     }
@@ -2865,6 +3020,18 @@ impl<'a> SymLifter<'a> {
                     let base = self.eval_val(&args[1])?;
                     let end = self.eval_val(&args[2])?;
                     return Ok(Some(TmplReturnVals::Range { base, end }));
+                }
+                if let Some(SymSlot::StagedOpenArgs {
+                    base_reg,
+                    fixed_count,
+                    pack_reg,
+                }) = self.locals.get(an)
+                {
+                    return Ok(Some(TmplReturnVals::RangePlusPack {
+                        base: base_reg.clone(),
+                        fixed_count: fixed_count.clone(),
+                        pack_reg: pack_reg.clone(),
+                    }));
                 }
             }
             if let Ok(TmplVal::Reg(pack_reg)) = self.eval_val(&args[0]) {
@@ -3330,11 +3497,20 @@ impl<'a> SymLifter<'a> {
         // Signature: contains `#var / 3` inside a nested `if` and writes `R[dst] = proto(...)`.
         // Locate the top-level `if` containing `#var / 3` first; only match when `stmts[0]` is
         // the start of this NewClosure preamble (so leading fused ops in superinstructions lift first).
+        let dbg_nc = std::env::var("LURAPH_DBG_UNLIFTED").is_ok();
         let div3_idx = stmts.iter().position(|s| {
             let mut has = false;
             scan_for_div3(std::slice::from_ref(s), &mut has);
             has
         })?;
+        let extract_reg_int_col_at_pc = |expr: &Expr| -> Option<(u8, i32)> {
+            if let Expr::Index { base, key } = expr.strip_parens() {
+                if base.as_ident().map_or(false, |b| self.is_reg_file(b)) {
+                    return extract_int_col_at_pc(key, self.roles);
+                }
+            }
+            None
+        };
         let is_nc_preamble_stmt = |s: &Stmt| -> bool {
             match s {
                 Stmt::Local { values, .. } => {
@@ -3342,6 +3518,7 @@ impl<'a> SymLifter<'a> {
                         || values.iter().all(|v| {
                             extract_int_col_at_pc(v, self.roles).is_some()
                                 || extract_const_col_at_pc(v, self.roles).is_some()
+                                || extract_reg_int_col_at_pc(v).is_some()
                                 || matches!(
                                     v.strip_parens(),
                                     Expr::Ident(_) | Expr::Table(_)
@@ -3371,6 +3548,7 @@ impl<'a> SymLifter<'a> {
                     let has_nc_source = values.iter().any(|v| {
                         extract_int_col_at_pc(v, self.roles).is_some()
                             || extract_const_col_at_pc(v, self.roles).is_some()
+                            || extract_reg_int_col_at_pc(v).is_some()
                             || matches!(
                                 v.strip_parens(),
                                 Expr::Index { key, .. }
@@ -3401,6 +3579,9 @@ impl<'a> SymLifter<'a> {
             head_start -= 1;
         }
         if head_start > 0 {
+            if dbg_nc {
+                eprintln!("[DBG NC] fail head_start={} div3_idx={} blocker={:?}", head_start, div3_idx, stmts[head_start - 1]);
+            }
             return None;
         }
 
@@ -3456,6 +3637,7 @@ impl<'a> SymLifter<'a> {
         let mut dst_col = None;
         let mut dst_ident: Option<String> = None;
         let mut proto_col = None;
+        let mut proto_in_reg = false;
         let mut desc_col = None;
         let mut nc_pc_off: Option<i32> = None;
         let mut record_off = |off: i32| -> bool {
@@ -3464,7 +3646,12 @@ impl<'a> SymLifter<'a> {
                     nc_pc_off = Some(off);
                     true
                 }
-                Some(prev) => prev == off,
+                Some(prev) => {
+                    if prev != off && dbg_nc {
+                        eprintln!("[DBG NC] fail record_off prev={} off={}", prev, off);
+                    }
+                    prev == off
+                }
             }
         };
         let mut is_args_table = false;
@@ -3483,8 +3670,24 @@ impl<'a> SymLifter<'a> {
                                 dst_col = Some(c);
                                 dst_ident = names.get(vi).cloned();
                             }
+                        } else if let Some((c, off)) = extract_reg_int_col_at_pc(v) {
+                            if !record_off(off) {
+                                return None;
+                            }
+                            if !proto_in_reg && proto_col.is_some() && desc_col.is_none() {
+                                desc_col = proto_col;
+                            }
+                            proto_col = Some(c);
+                            proto_in_reg = true;
                         } else if let Some((c, off)) = extract_const_col_at_pc(v, self.roles) {
-                            if proto_col.is_none() {
+                            if proto_in_reg {
+                                if desc_col.is_none() {
+                                    if !record_off(off) {
+                                        return None;
+                                    }
+                                    desc_col = Some(c);
+                                }
+                            } else if proto_col.is_none() {
                                 if !record_off(off) {
                                     return None;
                                 }
@@ -3516,8 +3719,24 @@ impl<'a> SymLifter<'a> {
                                 dst_col = Some(c);
                                 dst_ident = targets.get(vi).and_then(|t| t.as_ident()).map(str::to_string);
                             }
+                        } else if let Some((c, off)) = extract_reg_int_col_at_pc(v) {
+                            if !record_off(off) {
+                                return None;
+                            }
+                            if !proto_in_reg && proto_col.is_some() && desc_col.is_none() {
+                                desc_col = proto_col;
+                            }
+                            proto_col = Some(c);
+                            proto_in_reg = true;
                         } else if let Some((c, off)) = extract_const_col_at_pc(v, self.roles) {
-                            if proto_col.is_none() {
+                            if proto_in_reg {
+                                if desc_col.is_none() {
+                                    if !record_off(off) {
+                                        return None;
+                                    }
+                                    desc_col = Some(c);
+                                }
+                            } else if proto_col.is_none() {
                                 if !record_off(off) {
                                     return None;
                                 }
@@ -3571,14 +3790,41 @@ impl<'a> SymLifter<'a> {
         // Extract exact `UpvalKindMap` from the `for XP = 1, sP, 1 do ... end` loop!
         extract_upval_kind_map(nc_stmts, self.roles, &mut kinds);
 
-        let dcol = dst_col?;
+        let dcol = match dst_col {
+            Some(v) => v,
+            None => {
+                if dbg_nc {
+                    eprintln!("[DBG NC] fail dst_col=None div3_idx={} proto={:?} desc={:?} is_args={} nc_len={} stmts[0]={:?}", div3_idx, proto_col, desc_col, is_args_table, nc_stmts.len(), stmts.first());
+                }
+                return None;
+            }
+        };
         let pc_off = nc_pc_off.unwrap_or(0);
         let dst_binding = dst_ident.map(|id| (id, dcol, pc_off));
+        let pcol = match proto_col {
+            Some(v) => v,
+            None => {
+                if dbg_nc {
+                    eprintln!("[DBG NC] fail proto_col=None div3_idx={} dst={:?} desc={:?} is_args={}", div3_idx, dst_col, desc_col, is_args_table);
+                }
+                return None;
+            }
+        };
+        let dscol = match desc_col {
+            Some(v) => v,
+            None => {
+                if dbg_nc {
+                    eprintln!("[DBG NC] fail desc_col=None div3_idx={} dst={:?} proto={:?} is_args={}", div3_idx, dst_col, proto_col, is_args_table);
+                }
+                return None;
+            }
+        };
         Some((
             TmplOp::NewClosure {
                 dst_col: dcol,
-                proto_col: proto_col?,
-                desc_col: desc_col?,
+                proto_col: pcol,
+                proto_in_reg,
+                desc_col: dscol,
                 is_args_table,
                 kinds,
                 pc_off,
@@ -3586,6 +3832,100 @@ impl<'a> SymLifter<'a> {
             tail_start,
             dst_binding,
         ))
+    }
+
+    fn try_lift_for_num_step_at(&mut self, tail: &[Stmt]) -> Result<Option<usize>, String> {
+        let Some(Stmt::CompoundAssign {
+            target,
+            op: CompoundOp::Add,
+            value,
+        }) = tail.first()
+        else {
+            return Ok(None);
+        };
+        if target.as_ident().and_then(|n| self.role_of(n)) != Some(&VmRole::ForIter)
+            || value.as_ident().and_then(|n| self.role_of(n)) != Some(&VmRole::ForStep)
+        {
+            return Ok(None);
+        }
+        let Some(if_pos) = tail.iter().position(|s| matches!(s, Stmt::If { .. })) else {
+            return Ok(None);
+        };
+        if if_pos > 3 {
+            return Ok(None);
+        }
+        let Stmt::If {
+            then_body,
+            elseifs,
+            else_body: Some(eb),
+            ..
+        } = &tail[if_pos]
+        else {
+            return Ok(None);
+        };
+        if !elseifs.is_empty() {
+            return Ok(None);
+        }
+        let mut var_reg = None;
+        let mut body_target = None;
+        for ts in then_body {
+            if let Stmt::Assign { targets, values } = ts {
+                for (t, v) in targets.iter().zip(values.iter()) {
+                    if let Some(r) = self.extract_reg_target(t)? {
+                        var_reg = Some(r);
+                    } else if t.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::Pc) {
+                        body_target = Some(self.eval_val(v)?);
+                    }
+                }
+            }
+        }
+        let exit_target = extract_single_pc_target(eb, self)?;
+        let (Some(vr), Some(mut bt), Some(mut et)) = (var_reg, body_target, exit_target) else {
+            return Ok(None);
+        };
+        let mut consumed = if_pos + 1;
+        // Fold trailing `pc = pc + k` / `pc += k` into both targets!
+        if let Some(next_st) = tail.get(consumed) {
+            let extra_k = match next_st {
+                Stmt::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
+                    if targets[0].as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::Pc) {
+                        self.extract_pc_advance_expr(&values[0])
+                    } else {
+                        None
+                    }
+                }
+                Stmt::CompoundAssign {
+                    target,
+                    op: CompoundOp::Add,
+                    value,
+                } => {
+                    if target.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::Pc) {
+                        value.as_i64().map(|k| k as i32)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(k) = extra_k {
+                if k > 0 {
+                    let kv = TmplVal::Lit(ConstVal::Num(k as f64));
+                    bt = simplify_add_sub(TmplVal::Add(Box::new(bt), Box::new(kv.clone())));
+                    et = simplify_add_sub(TmplVal::Add(Box::new(et), Box::new(kv)));
+                } else if k < 0 {
+                    let kv = TmplVal::Lit(ConstVal::Num((-k) as f64));
+                    bt = simplify_add_sub(TmplVal::Sub(Box::new(bt), Box::new(kv.clone())));
+                    et = simplify_add_sub(TmplVal::Sub(Box::new(et), Box::new(kv)));
+                }
+                consumed += 1;
+            }
+        }
+        self.term = TmplTerm::ForNumStep {
+            var_reg: vr,
+            body_target: bt,
+            exit_target: et,
+        };
+        Ok(Some(consumed))
     }
 
     fn try_lift_for_idiom(&mut self, stmts: &[Stmt]) -> Result<bool, String> {
@@ -3735,8 +4075,23 @@ impl<'a> SymLifter<'a> {
                             let ret_slots = targets.len().saturating_sub(call_pos);
                             num_vars = ret_slots.saturating_sub(1).max(1);
                         } else if targets.len() == 1 && values.len() == 1 && base_reg.is_none() {
-                            if let Some((c, 0)) = extract_int_col_at_pc(&values[0], self.roles) {
-                                base_reg = Some(TmplVal::IntCol(c, 0));
+                            if let Some((c, off)) = extract_int_col_at_pc(&values[0], self.roles) {
+                                base_reg = Some(TmplVal::IntCol(c, off));
+                            } else if let Expr::BinOp {
+                                op: BinOp::Sub,
+                                left,
+                                right,
+                            } = values[0].strip_parens()
+                            {
+                                if right.as_i64() == Some(1) {
+                                    if let Some((c, off)) = extract_int_col_at_pc(left, self.roles) {
+                                        base_reg = Some(TmplVal::IntCol(c, off));
+                                    } else if let Some(n) = left.as_i64() {
+                                        base_reg = Some(TmplVal::Lit(ConstVal::Num(n as f64)));
+                                    }
+                                }
+                            } else if let Some(n) = values[0].as_i64() {
+                                base_reg = Some(TmplVal::Lit(ConstVal::Num(n as f64)));
                             }
                         }
                     }
@@ -3752,7 +4107,13 @@ impl<'a> SymLifter<'a> {
                         ..
                     } => {
                         for ts in then_body {
-                            if let Stmt::Assign { targets, values } = ts {
+                            if let Stmt::ForNum { end, .. } = ts {
+                                if let Some(k) = end.as_i64() {
+                                    num_vars = (k.max(1) as usize).min(16);
+                                } else {
+                                    num_vars = num_vars.max(2);
+                                }
+                            } else if let Stmt::Assign { targets, values } = ts {
                                 for (t, v) in targets.iter().zip(values.iter()) {
                                     if t.as_ident().and_then(|n| self.role_of(n))
                                         == Some(&VmRole::Pc)
@@ -3775,6 +4136,185 @@ impl<'a> SymLifter<'a> {
                     exit_target: et,
                 };
                 return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Recognizes a fused `ForGenPrep` or `ForGenStep` tail inside a superinstruction handler.
+    fn try_lift_fused_for_tail(&mut self, tail: &[Stmt]) -> Result<bool, String> {
+        let first = match tail.first() {
+            Some(s) => s,
+            None => return Ok(false),
+        };
+
+        // 1) Fused ForGenPrep tail:
+        //    starts with `j, G = base, K; K, c = {...}, s(r); c(R, J[j], J[...], J[...]); H, ... = target, ...`
+        //    OR `G, K, j = K, {}, base; K[9]=G; ...; c = s(r); c(R, J[j], ...); H, ... = target, ...`
+        let reads_or_writes_for_stack = match first {
+            Stmt::Assign { targets, values } => {
+                let lhs_fs = targets
+                    .iter()
+                    .any(|t| t.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::ForStack));
+                let rhs_fs = values
+                    .iter()
+                    .any(|v| v.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::ForStack));
+                lhs_fs || rhs_fs
+            }
+            _ => false,
+        };
+        if reads_or_writes_for_stack {
+            let has_coro_prime = tail.iter().any(|s| {
+                matches!(s, Stmt::Call(Expr::Call { args, .. }) if args.len() == 4)
+            });
+            if has_coro_prime {
+                // Capture any local integer binding (e.g. `j = 13` / `j = 17`) from the tail prefix
+                // before evaluating `args[1]` (`J[j]`).
+                let mut tail_ints: HashMap<String, TmplVal> = HashMap::new();
+                let mut base_reg: Option<TmplVal> = None;
+                let mut var_count = TmplVal::Lit(ConstVal::Num(2.0));
+                let mut jump_target: Option<TmplVal> = None;
+                for s in tail {
+                    match s {
+                        Stmt::Assign { targets, values } => {
+                            for (t, v) in targets.iter().zip(values.iter()) {
+                                let Some(tn) = t.as_ident() else { continue };
+                                match self.role_of(tn) {
+                                    Some(VmRole::Pc) => {
+                                        jump_target = Some(self.eval_val(v)?);
+                                    }
+                                    Some(VmRole::ForVar) => {
+                                        if let Ok(vc) = self.eval_val(v) {
+                                            var_count = vc;
+                                        }
+                                    }
+                                    Some(VmRole::ForStack | VmRole::ForIter) => {}
+                                    _ => {
+                                        if let Some((c, off)) = extract_int_col_at_pc(v, self.roles)
+                                        {
+                                            tail_ints.insert(tn.to_string(), TmplVal::IntCol(c, off));
+                                        } else if let Some(n) = v.as_i64() {
+                                            tail_ints.insert(
+                                                tn.to_string(),
+                                                TmplVal::Lit(ConstVal::Num(n as f64)),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Stmt::Call(Expr::Call { args, .. }) if args.len() == 4 => {
+                            if let Expr::Index { base, key } = args[1].strip_parens() {
+                                if base.as_ident().map_or(false, |b| self.is_reg_file(b)) {
+                                    if let Some(kid) = key.as_ident() {
+                                        if let Some(tv) = tail_ints.get(kid) {
+                                            base_reg = Some(tv.clone());
+                                        } else if let Ok(tv) = self.eval_val(key) {
+                                            base_reg = Some(tv);
+                                        }
+                                    } else if let Ok(tv) = self.eval_val(key) {
+                                        base_reg = Some(tv);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(br), Some(jt)) = (base_reg, jump_target) {
+                    self.ops.push(TmplOp::ForGenPrep {
+                        base_reg: br,
+                        var_count,
+                    });
+                    self.term = TmplTerm::Jump(jt);
+                    return Ok(true);
+                }
+            }
+        }
+
+        // 2) Fused ForGenStep tail:
+        //    `local v, m, h = E(); if v then J[j]=m; J[18]=h; H=k[H]-1 else H=Q[H+1]-1 end; [H, ... = H+1, ...]`
+        let is_for_iter_call = |v: &Expr| -> bool {
+            matches!(v.strip_parens(), Expr::Call { func, args } if args.is_empty()
+                && func.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::ForIter))
+        };
+        let call_ret_slots = match first {
+            Stmt::Local { names, values } => values
+                .iter()
+                .position(is_for_iter_call)
+                .map(|p| names.len().saturating_sub(p)),
+            Stmt::Assign { targets, values } => values
+                .iter()
+                .position(is_for_iter_call)
+                .map(|p| targets.len().saturating_sub(p)),
+            _ => None,
+        };
+        if let Some(ret_slots) = call_ret_slots {
+            if let Some(Stmt::If {
+                then_body,
+                else_body: Some(eb),
+                ..
+            }) = tail.get(1)
+            {
+                let mut base_reg: Option<TmplVal> = None;
+                let mut num_vars = ret_slots.saturating_sub(1).max(1);
+                let mut body_target: Option<TmplVal> = None;
+                for ts in then_body {
+                    if let Stmt::ForNum { end, .. } = ts {
+                        if let Some(k) = end.as_i64() {
+                            num_vars = (k.max(1) as usize).min(16);
+                        } else {
+                            num_vars = num_vars.max(2);
+                        }
+                    } else if let Stmt::Assign { targets, values } = ts {
+                        for (t, v) in targets.iter().zip(values.iter()) {
+                            if t.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::Pc) {
+                                body_target = Some(self.eval_val(v)?);
+                            } else if base_reg.is_none() {
+                                if let Expr::Index { base, key } = t.strip_parens() {
+                                    if base.as_ident().map_or(false, |b| self.is_reg_file(b)) {
+                                        if let Ok(tv) = self.eval_val(key) {
+                                            base_reg = Some(tv);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let exit_target = extract_single_pc_target(eb, self)?;
+                // Fold any trailing `H, ... = H + k, ...` into both targets!
+                let mut extra_k: i64 = 0;
+                if let Some(Stmt::Assign { targets, values }) = tail.get(2) {
+                    for (t, v) in targets.iter().zip(values.iter()) {
+                        if t.as_ident().and_then(|n| self.role_of(n)) == Some(&VmRole::Pc) {
+                            if let Some(k) = self.extract_pc_advance_expr(v) {
+                                extra_k = k as i64;
+                            }
+                        }
+                    }
+                }
+                if let (Some(br), Some(mut bt), Some(mut et)) = (base_reg, body_target, exit_target)
+                {
+                    if extra_k != 0 {
+                        bt = simplify_add_sub(TmplVal::Add(
+                            Box::new(bt),
+                            Box::new(TmplVal::Lit(ConstVal::Num(extra_k as f64))),
+                        ));
+                        et = simplify_add_sub(TmplVal::Add(
+                            Box::new(et),
+                            Box::new(TmplVal::Lit(ConstVal::Num(extra_k as f64))),
+                        ));
+                    }
+                    self.term = TmplTerm::ForGenStep {
+                        base_reg: br,
+                        num_vars,
+                        body_target: bt,
+                        exit_target: et,
+                    };
+                    return Ok(true);
+                }
             }
         }
 

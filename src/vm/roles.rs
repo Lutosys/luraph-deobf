@@ -83,6 +83,8 @@ pub struct VmFactoryRoles {
     /// Optional per-dispatcher shadowed local key pair (e.g. factory 111 `Y==184`:
     /// `C = c; local c, f = y, l`, where `c` is initialized from an L2 arg).
     pub stack_shadow_key: Option<StackShadowKey>,
+    /// All per-dispatcher shadowed local key declarations (`if disp == D then local d = L; ...`).
+    pub disp_shadow_keys: Vec<StackShadowKey>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -473,68 +475,24 @@ pub fn analyze_vm_roles(
         }
     }
 
-    // Detect per-dispatcher shadowed local key pairs in Level-3 `if Y == <disp>` blocks
-    // (factory 111 pattern: `C = c; local c, f = y, l; while true do ...`).
-    let mut stack_shadow_key: Option<StackShadowKey> = None;
+    // Detect per-dispatcher shadowed local key pairs in `if Y == <disp>` blocks
+    // (factory 111 pattern: `C = c; local c, f = y, l; while true do ...`, register-VM
+    // `if i == 139 then local d = L; while true do ...` where `d` shadows an outer ConstCol,
+    // and assignment-initialized key reuse `if b == 162 then D = a; while true do ...` where
+    // another dispatcher reuses `D` for a different role such as `ForVar`).
+    let mut disp_shadow_keys: Vec<StackShadowKey> = Vec::new();
     if let Some(disp_var) = scan.disp_var.as_ref() {
-        for stmt in unwrapped.level3.body.iter() {
-            let Stmt::If { cond, then_body, .. } = stmt else { continue };
-            let Expr::BinOp { op: BinOp::Eq, left, right } = cond.strip_parens() else { continue };
-            let disp_id = if left.as_ident() == Some(disp_var.as_str()) {
-                right.as_i64()
-            } else if right.as_ident() == Some(disp_var.as_str()) {
-                left.as_i64()
-            } else {
-                None
-            };
-            let Some(disp_id) = disp_id else { continue };
-            for st in then_body.iter() {
-                let Stmt::Local { names, values } = st else { continue };
-                let mut shadow_found: Option<(String, usize)> = None;
-                let mut extra_name = String::new();
-                let mut extra_key_src: Option<u8> = None;
-                for (n, v) in names.iter().zip(values.iter()) {
-                    let Some(vin) = v.as_ident() else { continue };
-                    if matches!(var_roles.get(n), Some(VmRole::KeyReg(_))) {
-                        if let Some(&l2i) = live_l2_vars.get(vin).or_else(|| cap.assign_from_l2.get(vin)) {
-                            shadow_found = Some((n.clone(), l2i));
-                        }
-                    } else if let Some(VmRole::KeyReg(k)) = var_roles.get(vin).copied() {
-                        if extra_name.is_empty() {
-                            extra_name = n.clone();
-                            extra_key_src = Some(k);
-                        }
-                    }
-                }
-                if let Some((n, l2i)) = shadow_found {
-                    let mut alias_name = String::new();
-                    for st2 in then_body.iter() {
-                        if let Stmt::Assign { targets, values } = st2 {
-                            if targets.len() == 1 && values.len() == 1 {
-                                if values[0].as_ident() == Some(n.as_str()) {
-                                    if let Some(t) = targets[0].as_ident() {
-                                        if t != n {
-                                            alias_name = t.to_string();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    stack_shadow_key = Some(StackShadowKey {
-                        disp_id: disp_id as u32,
-                        shadow_name: n,
-                        alias_name,
-                        l2_arg_idx: l2i,
-                        extra_name,
-                        extra_key_src,
-                    });
-                    break;
-                }
-            }
-            if stack_shadow_key.is_some() { break; }
-        }
+        collect_disp_shadow_keys(
+            unwrapped.disp_stmts,
+            disp_var,
+            &live_l2_vars,
+            &cap.assign_from_l2,
+            &var_roles,
+            &mut key_l2_arg_idx,
+            &mut disp_shadow_keys,
+        );
     }
+    let stack_shadow_key = disp_shadow_keys.first().cloned();
 
     // Resolve `Upvals` (from dispatcher usage `U[col[pc]]` or fallback to Level-2 param 0!)
     let mut upvals_l2_arg_idx = None;
@@ -610,7 +568,11 @@ pub fn analyze_vm_roles(
             }
         }
     }
-    if chunk_arg_idx.is_none() {
+    if chunk_arg_idx.is_none()
+        && !live_l1_vars
+            .iter()
+            .any(|(vn, &pidx)| pidx == 1 && indexed_by_pc_set.contains(vn))
+    {
         chunk_arg_idx = Some(1);
     }
 
@@ -782,6 +744,7 @@ pub fn analyze_vm_roles(
         stack_top_arg_idx,
         stack_ptr_name,
         stack_shadow_key,
+        disp_shadow_keys,
     })
 }
 
@@ -1882,6 +1845,12 @@ fn detect_upval_and_for_roles(
                             Stmt::Assign { targets, .. } => targets.iter().any(|t| {
                                 matches!(t.strip_parens(), Expr::Index { base, .. } if base.as_ident() == Some(reg_file))
                             }),
+                            Stmt::ForNum { body, .. } => body.iter().any(|bs| match bs {
+                                Stmt::Assign { targets, .. } => targets.iter().any(|t| {
+                                    matches!(t.strip_parens(), Expr::Index { base, .. } if base.as_ident() == Some(reg_file))
+                                }),
+                                _ => false,
+                            }),
                             _ => false,
                         });
                         let exit_sets_pc = eb.len() == 1
@@ -2010,6 +1979,42 @@ fn detect_upval_and_for_roles(
                                 }
                             }
                         }
+                    } else {
+                        // Single-slot `CloseUpvals` pattern:
+                        // `if tbl_var then local idx = col[pc]; local cell = tbl_var[idx];
+                        //    if cell then cell[s]=cell; cell[v]=reg_file[idx]; cell[i]=v; tbl_var[idx]=nil end ... end`
+                        let mut matched_close_uv = false;
+                        for ts in then_body {
+                            if let Stmt::If { then_body: inner, .. } = ts {
+                                let mut has_tbl_nil = false;
+                                let mut has_rf_copy = false;
+                                for ins in inner {
+                                    if let Stmt::Assign { targets, values } = ins {
+                                        if targets.len() == 1 && values.len() == 1 {
+                                            if let Expr::Index { base, .. } = targets[0].strip_parens() {
+                                                if base.as_ident() == Some(tbl_var)
+                                                    && matches!(values[0].strip_parens(), Expr::Nil)
+                                                {
+                                                    has_tbl_nil = true;
+                                                }
+                                            }
+                                            if let Expr::Index { base, .. } = values[0].strip_parens() {
+                                                if base.as_ident() == Some(reg_file) {
+                                                    has_rf_copy = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if has_tbl_nil && has_rf_copy {
+                                    matched_close_uv = true;
+                                    extract_open_upval_slots(inner, reg_file, upval_slots);
+                                }
+                            }
+                        }
+                        if matched_close_uv && !roles.contains_key(tbl_var) {
+                            roles.insert(tbl_var.to_string(), VmRole::OpenUpvals);
+                        }
                     }
                 }
                 if i > 0 {
@@ -2117,7 +2122,300 @@ pub fn test_minimal_roles() -> VmFactoryRoles {
         stack_top_arg_idx: None,
         stack_ptr_name: None,
         stack_shadow_key: None,
+        disp_shadow_keys: Vec::new(),
     }
+}
+
+fn collect_disp_shadow_keys(
+    stmts: &[Stmt],
+    disp_var: &str,
+    live_l2_vars: &HashMap<String, usize>,
+    assign_from_l2: &HashMap<String, usize>,
+    var_roles: &HashMap<String, VmRole>,
+    key_l2_arg_idx: &mut [Option<usize>; 3],
+    out: &mut Vec<StackShadowKey>,
+) {
+    let inspect_disp_branch = |disp_id: u32,
+                               then_body: &[Stmt],
+                               key_l2_arg_idx: &mut [Option<usize>; 3],
+                               out: &mut Vec<StackShadowKey>| {
+        if out.iter().any(|sh| sh.disp_id == disp_id) {
+            return;
+        }
+        // Pass 1: prefer `Stmt::Local` shadow-key declarations (`C = c; local c, f = y, l`
+        // or `local d = L`) so a preceding alias save like `C = c` never preempts the
+        // `local` declaration. Pass 2: fall back to assignment-initialized key reuse
+        // (`if b == 162 then D = a; while true do ...`) where `a` is an L2 param.
+        for pass in 0..2 {
+            let mut matched = false;
+            for st in then_body {
+                if crate::stage1::infinite_vm_loop_body(st).is_some() {
+                    break;
+                }
+                let mut shadow_found: Option<(String, usize)> = None;
+                let mut extra_name = String::new();
+                let mut extra_key_src: Option<u8> = None;
+                match (pass, st) {
+                    (0, Stmt::Local { names, values }) => {
+                        for (n, v) in names.iter().zip(values.iter()) {
+                            let Some(vin) = v.as_ident() else { continue };
+                            let l2_opt = live_l2_vars
+                                .get(vin)
+                                .or_else(|| assign_from_l2.get(vin))
+                                .copied();
+                            if matches!(var_roles.get(n), Some(VmRole::KeyReg(_))) {
+                                if let Some(l2i) = l2_opt {
+                                    shadow_found = Some((n.clone(), l2i));
+                                }
+                            } else if let Some(VmRole::KeyReg(k)) = var_roles.get(vin).copied() {
+                                if extra_name.is_empty() {
+                                    extra_name = n.clone();
+                                    extra_key_src = Some(k);
+                                }
+                            } else if shadow_found.is_none() {
+                                if let Some(l2i) = l2_opt {
+                                    if block_uses_var_as_key(then_body, n, var_roles) {
+                                        shadow_found = Some((n.clone(), l2i));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (1, Stmt::Assign { targets, values }) => {
+                        for (t, v) in targets.iter().zip(values.iter()) {
+                            let (Some(n), Some(vin)) = (t.as_ident(), v.as_ident()) else {
+                                continue;
+                            };
+                            if matches!(var_roles.get(vin), Some(VmRole::KeyReg(_))) {
+                                continue;
+                            }
+                            let l2_opt = live_l2_vars
+                                .get(vin)
+                                .or_else(|| assign_from_l2.get(vin))
+                                .copied();
+                            if let Some(l2i) = l2_opt {
+                                if matches!(var_roles.get(n), Some(VmRole::KeyReg(_)))
+                                    || block_uses_var_as_key(then_body, n, var_roles)
+                                {
+                                    shadow_found = Some((n.to_string(), l2i));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => continue,
+                }
+                if let Some((n, l2i)) = shadow_found {
+                    let mut alias_name = String::new();
+                    if matches!(st, Stmt::Local { .. }) {
+                        for st2 in then_body {
+                            if let Stmt::Assign { targets, values } = st2 {
+                                if targets.len() == 1 && values.len() == 1 {
+                                    if values[0].as_ident() == Some(n.as_str()) {
+                                        if let Some(t) = targets[0].as_ident() {
+                                            if t != n {
+                                                alias_name = t.to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if key_l2_arg_idx[0].is_none() {
+                        key_l2_arg_idx[0] = Some(l2i);
+                    }
+                    out.push(StackShadowKey {
+                        disp_id,
+                        shadow_name: n,
+                        alias_name,
+                        l2_arg_idx: l2i,
+                        extra_name,
+                        extra_key_src,
+                    });
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+    };
+
+    for stmt in stmts {
+        let Stmt::If {
+            cond,
+            then_body,
+            elseifs,
+            else_body,
+        } = stmt
+        else {
+            continue;
+        };
+        let extract_disp = |c: &Expr| -> Option<u32> {
+            let Expr::BinOp {
+                op: BinOp::Eq,
+                left,
+                right,
+            } = c.strip_parens()
+            else {
+                return None;
+            };
+            if left.as_ident() == Some(disp_var) {
+                right.as_i64().map(|v| v as u32)
+            } else if right.as_ident() == Some(disp_var) {
+                left.as_i64().map(|v| v as u32)
+            } else {
+                None
+            }
+        };
+        if let Some(did) = extract_disp(cond) {
+            inspect_disp_branch(did, then_body, key_l2_arg_idx, out);
+        } else {
+            collect_disp_shadow_keys(
+                then_body,
+                disp_var,
+                live_l2_vars,
+                assign_from_l2,
+                var_roles,
+                key_l2_arg_idx,
+                out,
+            );
+        }
+        for (ec, eb) in elseifs {
+            if let Some(did) = extract_disp(ec) {
+                inspect_disp_branch(did, eb, key_l2_arg_idx, out);
+            } else {
+                collect_disp_shadow_keys(
+                    eb,
+                    disp_var,
+                    live_l2_vars,
+                    assign_from_l2,
+                    var_roles,
+                    key_l2_arg_idx,
+                    out,
+                );
+            }
+        }
+        if let Some(eb) = else_body {
+            collect_disp_shadow_keys(
+                eb,
+                disp_var,
+                live_l2_vars,
+                assign_from_l2,
+                var_roles,
+                key_l2_arg_idx,
+                out,
+            );
+        }
+    }
+}
+
+fn block_uses_var_as_key(
+    stmts: &[Stmt],
+    name: &str,
+    var_roles: &HashMap<String, VmRole>,
+) -> bool {
+    fn expr_uses(e: &Expr, name: &str, var_roles: &HashMap<String, VmRole>) -> bool {
+        match e {
+            Expr::Call { func, args } => {
+                if let Some(fn_name) = func.strip_parens().as_ident() {
+                    if var_roles.get(fn_name) == Some(&VmRole::Builtin(BuiltinId::Bit32Rshift))
+                        && args.len() == 2
+                        && args[0].strip_parens().as_ident() == Some(name)
+                        && matches!(args[1].as_i64(), Some(14) | Some(28) | Some(29))
+                    {
+                        return true;
+                    }
+                }
+                expr_uses(func, name, var_roles)
+                    || args.iter().any(|a| expr_uses(a, name, var_roles))
+            }
+            Expr::Paren(inner) | Expr::UnOp { expr: inner, .. } => {
+                expr_uses(inner, name, var_roles)
+            }
+            Expr::BinOp { left, right, .. } => {
+                expr_uses(left, name, var_roles) || expr_uses(right, name, var_roles)
+            }
+            Expr::Index { base, key } => {
+                expr_uses(base, name, var_roles) || expr_uses(key, name, var_roles)
+            }
+            Expr::Field { base, .. } => expr_uses(base, name, var_roles),
+            Expr::MethodCall { base, args, .. } => {
+                expr_uses(base, name, var_roles)
+                    || args.iter().any(|a| expr_uses(a, name, var_roles))
+            }
+            Expr::IfExpr {
+                cond,
+                then_expr,
+                elseifs,
+                else_expr,
+            } => {
+                expr_uses(cond, name, var_roles)
+                    || expr_uses(then_expr, name, var_roles)
+                    || elseifs
+                        .iter()
+                        .any(|(c, e)| expr_uses(c, name, var_roles) || expr_uses(e, name, var_roles))
+                    || expr_uses(else_expr, name, var_roles)
+            }
+            _ => false,
+        }
+    }
+    for s in stmts {
+        let hit = match s {
+            Stmt::Assign { targets, values } => {
+                targets.iter().any(|t| expr_uses(t, name, var_roles))
+                    || values.iter().any(|v| expr_uses(v, name, var_roles))
+            }
+            Stmt::Local { values, .. } => values.iter().any(|v| expr_uses(v, name, var_roles)),
+            Stmt::If {
+                cond,
+                then_body,
+                elseifs,
+                else_body,
+            } => {
+                expr_uses(cond, name, var_roles)
+                    || block_uses_var_as_key(then_body, name, var_roles)
+                    || elseifs.iter().any(|(c, b)| {
+                        expr_uses(c, name, var_roles) || block_uses_var_as_key(b, name, var_roles)
+                    })
+                    || else_body
+                        .as_ref()
+                        .map_or(false, |b| block_uses_var_as_key(b, name, var_roles))
+            }
+            Stmt::While { cond, body } | Stmt::Repeat { body, cond } => {
+                expr_uses(cond, name, var_roles) || block_uses_var_as_key(body, name, var_roles)
+            }
+            Stmt::ForNum {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                expr_uses(start, name, var_roles)
+                    || expr_uses(end, name, var_roles)
+                    || step.as_ref().map_or(false, |e| expr_uses(e, name, var_roles))
+                    || block_uses_var_as_key(body, name, var_roles)
+            }
+            Stmt::ForGen { iters, body, .. } => {
+                iters.iter().any(|e| expr_uses(e, name, var_roles))
+                    || block_uses_var_as_key(body, name, var_roles)
+            }
+            Stmt::Do(b) => block_uses_var_as_key(b, name, var_roles),
+            Stmt::Call(e) => expr_uses(e, name, var_roles),
+            Stmt::Return(vs) => vs.iter().any(|v| expr_uses(v, name, var_roles)),
+            Stmt::CompoundAssign { target, value, .. } => {
+                expr_uses(target, name, var_roles) || expr_uses(value, name, var_roles)
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 

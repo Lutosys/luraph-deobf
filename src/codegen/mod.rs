@@ -42,6 +42,9 @@ pub fn emit_module_luau(
         if !stats.unpacked_chunk2 && is_vm_bootstrap_func(f, module.root_proto_id) {
             f.is_bootstrap = true;
         }
+        if !opts.keep_bootstrap && is_internal_lph_jit(f) {
+            f.is_bootstrap = true;
+        }
         optimize_func_with(f, Some(&mutated_upvals));
     }
 
@@ -301,7 +304,633 @@ pub fn emit_module_luau(
         ctx.active_stack.pop();
     }
 
-    out
+    if opts.keep_bootstrap {
+        out
+    } else {
+        strip_junkie_wrapper(out)
+    }
+}
+
+/// Remove the Junkie/Luraph loader + anti-tamper wrapper from an emitted chunk,
+/// leaving only the user script's helper functions.  The root proto of a Junkie
+/// protected script is the authentication/loader driver (`JNKIE - Protected ...`);
+/// its top-level helper functions are a contiguous Junkie SDK prefix followed by
+/// Detects Luraph Stage-2 internal native-JIT helpers and 6-arg VM-compiled anti-tamper
+/// bytecode-buffer scramblers (e.g. `_LPH_RT[88](arg[4])` / `buffer.readu32`/`writeu32` traps).
+/// Stripped by default when `!opts.keep_bootstrap`, preserved under `--keep-bootstrap`.
+fn is_internal_lph_jit(f: &crate::ir::IrFunc) -> bool {
+    use crate::deser::BuiltinId;
+    use crate::ir::{CallArgs, ConstVal, IrBinOp, IrCond, IrOp, IrVal, ReturnVals, Terminator};
+    let val_uses_rt = |v: &IrVal| matches!(v, IrVal::RuntimeTable | IrVal::RuntimeField(_));
+    let call_args_use_rt = |args: &CallArgs| match args {
+        CallArgs::Fixed(vs) => vs.iter().any(val_uses_rt),
+        CallArgs::RangeWithPack { fixed, .. } => fixed.iter().any(val_uses_rt),
+        _ => false,
+    };
+    let mut uses_rt = false;
+    let mut has_band_16383 = false;
+    let mut has_indirect_jump = false;
+    let mut has_buf_len = false;
+    let mut has_buf_read = false;
+    let mut has_buf_write = false;
+    let mut has_i31_mask = false;
+    let check_builtin = |bid: BuiltinId, has_buf_len: &mut bool, has_buf_read: &mut bool, has_buf_write: &mut bool| {
+        match bid {
+            BuiltinId::BufferLen => *has_buf_len = true,
+            BuiltinId::BufferReadu32 | BuiltinId::BufferReadi32 | BuiltinId::BufferReadu8 => {
+                *has_buf_read = true;
+            }
+            BuiltinId::BufferWriteu32 | BuiltinId::BufferWritei32 | BuiltinId::BufferWriteu8 => {
+                *has_buf_write = true;
+            }
+            _ => {}
+        }
+    };
+    for bb in &f.blocks {
+        match &bb.term {
+            Terminator::IndirectJump { .. } => {
+                has_indirect_jump = true;
+            }
+            Terminator::CondJump { cond, .. } => match cond {
+                IrCond::Truthy(v) | IrCond::Falsy(v) => {
+                    if val_uses_rt(v) {
+                        uses_rt = true;
+                    }
+                }
+                IrCond::Cmp { lhs, rhs, .. } => {
+                    if val_uses_rt(lhs) || val_uses_rt(rhs) {
+                        uses_rt = true;
+                    }
+                }
+            },
+            Terminator::Return(rv) => match rv {
+                ReturnVals::Fixed(vs) | ReturnVals::FixedPlusPack { fixed: vs, .. } => {
+                    if vs.iter().any(val_uses_rt) {
+                        uses_rt = true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        for (_, op) in &bb.ops {
+            match op {
+                IrOp::Move { src, .. }
+                | IrOp::UnOp { val: src, .. }
+                | IrOp::SetUpval { val: src, .. }
+                | IrOp::SetKey { val: src, .. }
+                | IrOp::LoadGlobal { key: src, .. } => {
+                    if val_uses_rt(src) {
+                        uses_rt = true;
+                    }
+                    if let IrVal::Const(ConstVal::Builtin(bid)) = src {
+                        check_builtin(*bid, &mut has_buf_len, &mut has_buf_read, &mut has_buf_write);
+                    }
+                }
+                IrOp::SetGlobal { key, val } => {
+                    if val_uses_rt(key) || val_uses_rt(val) {
+                        uses_rt = true;
+                    }
+                }
+                IrOp::MoveDyn {
+                    dst_base,
+                    dst_off,
+                    src,
+                } => {
+                    if val_uses_rt(dst_base) || val_uses_rt(dst_off) || val_uses_rt(src) {
+                        uses_rt = true;
+                    }
+                }
+                IrOp::BinOp {
+                    op: bop,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if val_uses_rt(lhs) || val_uses_rt(rhs) {
+                        uses_rt = true;
+                    }
+                    if *bop == IrBinOp::BitAnd {
+                        if matches!(rhs, IrVal::Const(ConstVal::Num(n)) if *n == 16383.0)
+                            || matches!(lhs, IrVal::Const(ConstVal::Num(n)) if *n == 16383.0)
+                        {
+                            has_band_16383 = true;
+                        }
+                        if matches!(rhs, IrVal::Const(ConstVal::Num(n)) if *n == 2147483647.0)
+                            || matches!(lhs, IrVal::Const(ConstVal::Num(n)) if *n == 2147483647.0)
+                        {
+                            has_i31_mask = true;
+                        }
+                    }
+                }
+                IrOp::BuiltinCall { builtin, args, .. } => {
+                    if args.iter().any(val_uses_rt) {
+                        uses_rt = true;
+                    }
+                    check_builtin(*builtin, &mut has_buf_len, &mut has_buf_read, &mut has_buf_write);
+                    if *builtin == BuiltinId::Bit32Band {
+                        if args
+                            .iter()
+                            .any(|a| matches!(a, IrVal::Const(ConstVal::Num(n)) if *n == 16383.0))
+                        {
+                            has_band_16383 = true;
+                        }
+                        if args.iter().any(
+                            |a| matches!(a, IrVal::Const(ConstVal::Num(n)) if *n == 2147483647.0),
+                        ) {
+                            has_i31_mask = true;
+                        }
+                    }
+                }
+                IrOp::GetTable { tbl, key, .. } => {
+                    if val_uses_rt(tbl) || val_uses_rt(key) {
+                        uses_rt = true;
+                    }
+                }
+                IrOp::SetTable { tbl, key, val } => {
+                    if val_uses_rt(tbl) || val_uses_rt(key) || val_uses_rt(val) {
+                        uses_rt = true;
+                    }
+                }
+                IrOp::SetListFixed { tbl, elems, .. } => {
+                    if val_uses_rt(tbl) || elems.iter().any(val_uses_rt) {
+                        uses_rt = true;
+                    }
+                }
+                IrOp::MethodPrep { obj, method, .. } => {
+                    if val_uses_rt(obj) || val_uses_rt(method) {
+                        uses_rt = true;
+                    }
+                }
+                IrOp::Call { func, args, .. } => {
+                    if val_uses_rt(func) || call_args_use_rt(args) {
+                        uses_rt = true;
+                    }
+                    if let IrVal::Const(ConstVal::Builtin(bid)) = func {
+                        check_builtin(*bid, &mut has_buf_len, &mut has_buf_read, &mut has_buf_write);
+                    }
+                }
+                IrOp::MethodCall { obj, args, .. } => {
+                    if val_uses_rt(obj) || call_args_use_rt(args) {
+                        uses_rt = true;
+                    }
+                }
+                IrOp::GetUpvalTable { key, .. } => {
+                    if val_uses_rt(key) {
+                        uses_rt = true;
+                    }
+                }
+                IrOp::SetUpvalTable { key, val, .. } => {
+                    if val_uses_rt(key) || val_uses_rt(val) {
+                        uses_rt = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if f.is_native_jit {
+        return uses_rt || (has_band_16383 && has_indirect_jump);
+    }
+    // Luraph v15.2 VM-compiled 6-arg bytecode-buffer corruption trap
+    f.num_params == 6 && !f.is_vararg && has_buf_len && has_buf_read && has_buf_write && has_i31_mask
+}
+
+/// the user script's functions, with the occasional late-emitted buffer helper.
+fn strip_junkie_wrapper(src: String) -> String {
+    if !(src.contains("JNKIE") || src.contains("jnkie.com") || src.contains("JUNKIE-DEVELOPMENT")) {
+        return src;
+    }
+    let lines: Vec<&str> = src.split('\n').collect();
+    let parse_fn_start = |line: &str| -> Option<(String, Option<u32>)> {
+        if line.starts_with(char::is_whitespace) || line.starts_with("--") {
+            return None;
+        }
+        let name = if let Some(rest) = line.strip_prefix("local function ") {
+            rest.split(|c: char| c == '(' || c.is_whitespace()).next()?.to_string()
+        } else if line.starts_with("fn") && line.contains(" = function") {
+            line.split_whitespace().next()?.to_string()
+        } else {
+            return None;
+        };
+        if !name.starts_with("fn") {
+            return None;
+        }
+        let idx = if name.len() == 2 {
+            Some(1)
+        } else {
+            name[2..].parse::<u32>().ok()
+        };
+        Some((name, idx))
+    };
+
+    let mut blocks: Vec<(usize, usize, String, Option<u32>)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < lines.len() {
+        if let Some((name, idx)) = parse_fn_start(lines[pos]) {
+            let mut end = pos;
+            let one_line = lines[pos].trim_end().ends_with(" end") || lines[pos].trim_end().ends_with(" end;");
+            if !one_line {
+                let mut j = pos + 1;
+                while j < lines.len() {
+                    if lines[j].trim_end() == "end" || lines[j].trim_end() == "end;" {
+                        end = j;
+                        break;
+                    }
+                    j += 1;
+                }
+                if end == pos {
+                    end = (lines.len() - 1).min(pos);
+                }
+            }
+            blocks.push((pos, end, name, idx));
+            pos = end + 1;
+        } else {
+            pos += 1;
+        }
+    }
+    if blocks.is_empty() {
+        return src;
+    }
+
+    let body_of = |b: &(usize, usize, String, Option<u32>)| -> String {
+        lines[b.0..=b.1].join("\n")
+    };
+    let first_wrapper_idx = blocks
+        .iter()
+        .filter_map(|b| {
+            let idx = b.3?;
+            let body = body_of(b);
+            if body.contains("return arg.GetService(arg, \"") || body.contains("return arg.new(\"") {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .min();
+
+    let has_large_bxor_pair = |body: &str| -> bool {
+        let Some(pos) = body.find("bit32.bxor(") else {
+            return false;
+        };
+        let rest = &body[pos + 11..];
+        let Some(end) = rest.find(')') else {
+            return false;
+        };
+        let inner = &rest[..end];
+        let mut parts = inner.split(',');
+        let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        let a = a.trim();
+        let b = b.trim();
+        a.len() >= 7
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && ((b.len() >= 7 && b.bytes().all(|c| c.is_ascii_digit()))
+                || b == "uv1 % 268435456")
+    };
+    let is_late_bxor_stub = |body: &str| -> bool {
+        let line_cnt = body.lines().count();
+        if line_cnt > 28 {
+            return false;
+        }
+        if !body.starts_with("local function fn") && !body.contains(" = function(arg)") {
+            return false;
+        }
+        if body.contains("uv1 % 268435456") && body.contains("bit32.bxor(") {
+            return true;
+        }
+        line_cnt <= 22
+            && has_large_bxor_pair(body)
+            && (body.contains("while true do")
+                || body.contains("-- unresolved indirect jump"))
+    };
+    let is_uv1_const_stub = |body: &str| -> bool {
+        let mut ls = body.lines().map(str::trim).filter(|l| !l.is_empty());
+        let Some(l0) = ls.next() else { return false; };
+        if !l0.ends_with("(...)") {
+            return false;
+        }
+        let Some(l1) = ls.next() else { return false; };
+        if l1 != "local uv1" && l1 != "local uv1, v1" {
+            return false;
+        }
+        let Some(l2) = ls.next() else { return false; };
+        let Some(rhs) = l2.strip_prefix("uv1 = ") else {
+            return false;
+        };
+        if rhs.is_empty() || !rhs.bytes().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        let Some(l3) = ls.next() else { return false; };
+        l3.starts_with("return ")
+    };
+
+    let count_occurrences = |s: &str, pat: &str| s.matches(pat).count();
+    let has_clear_user_ui = |body: &str| -> bool {
+        body.contains("ScreenGui")
+            || body.contains("AddTab")
+            || body.contains("AddToggle")
+            || body.contains("AddButton")
+            || body.contains("rbxassetid://")
+            || body.contains("CoreGui")
+            || body.contains("gethui")
+            || body.contains("StarterGui")
+    };
+    let is_strong_sdk = |body: &str| -> bool {
+        if body.contains("JNKIE")
+            || body.contains("jnkie.com")
+            || body.contains("JUNKIE-DEVELOPMENT")
+            || body.contains("GetSecret")
+            || body.contains("J2_")
+        {
+            return true;
+        }
+        // User scripts with clear Roblox UI markers legitimately read ServerStatsItem (ping),
+        // GetTeleportSetting, or buffer.* — never drop them on non-Junkie-exclusive strings.
+        if has_clear_user_ui(body) {
+            return false;
+        }
+        if body.contains("EXECUTING")
+            || body.contains("hellow")
+            || body.contains("Invalid key length")
+            || (body.lines().count() <= 10 && body.contains("error(\"J\","))
+            || body.contains("Invalid nonce length")
+            || body.contains("GetTeleportSetting")
+            || body.contains("SetTeleportSetting")
+            || body.contains("C stack overflow")
+            || body.contains("ServerStatsItem")
+            || body.contains("PerformanceStats")
+            || body.contains("FrameRateManager")
+            || body.contains("MemoryTrackingEnabled")
+            || body.contains("GetMemoryUsageMbForTag")
+            || body.contains("tostring(({}).n)")
+            || body.contains("UI2DTriangleCount")
+            || body.contains("RenderGPUFrameTime")
+            || body.contains("DataSendKbps")
+            || body.contains("DataReceiveKbps")
+            || (body.contains("OverlapParams.new") && body.contains("2147483629"))
+            || (body.contains("buffer.len") && body.contains("buffer.write"))
+            || (body.contains("_LPH_INTCOL0")
+                && body.contains("_LPH_INTCOL1")
+                && body.contains("_LPH_INTCOL2")
+                && body.contains("_LPH_INTCOL3"))
+            || is_late_bxor_stub(body)
+        {
+            return true;
+        }
+        false
+    };
+    let is_broad_sdk = |body: &str| -> bool {
+        if is_strong_sdk(body) || is_uv1_const_stub(body) {
+            return true;
+        }
+        // Functions with clear Roblox user UI markers without unambiguous Junkie-only
+        // strings are user payloads, not Junkie SDK helpers.
+        if has_clear_user_ui(body) {
+            return false;
+        }
+        if count_occurrences(body, "bit32.") >= 20 {
+            return true;
+        }
+        for needle in [
+            "SCRIPT_KEY",
+            "isfunctionhooked",
+            "hookfunction",
+            "newcclosure",
+            "SharedTable",
+            "debug.info",
+            "utf8.graphemes",
+            "crypt.",
+            "ServerStatsItem",
+            "PerformanceStats",
+            "RenderBreakdown",
+            "RenderCPUFrameTime",
+            "RenderGPUFrameTime",
+            "UI2DTriangleCount",
+            "ShadowsTriangleCount",
+            "DataSendKbps",
+            "DataReceiveKbps",
+            "GetRelativeVelocityAtFloor",
+            "InstanceCount",
+            "ContactsCount",
+            "TotalRakIn",
+            "DataPingDetails",
+            "Packets Thread",
+            "Workspace.FPS",
+            "Workspace.Heartbeat",
+            "HeartbeatTime",
+            "FrameTime * 1000000000",
+            "PhysicsStepTime",
+            "PhysicsReceiveKbps",
+            "FrameRateManager",
+            "MemoryTrackingEnabled",
+            "GetMemoryUsageMbForTag",
+            "Luau.AverageGcTime",
+            "Luau.threads",
+            "SceneTriangleCount",
+            "SceneDrawcallCount",
+            "ShadowsDrawcallCount",
+            "PrimitivesCount",
+            "MovingPrimitivesCount",
+            "HeartbeatTimeMs",
+            "PhysicsStepTimeMs",
+            "GetTotalScriptPlusExecutionTime",
+            "game.GetService(game, \"Stats\")",
+            "GetJobsInfo",
+            "RbxAnalyticsService",
+            "GetPlaySessionId",
+            "GetSessionId",
+            "typeof(http.request)",
+            "error(\"J\",",
+            "return pcall()",
+            "coroutine.wrap",
+            "getfenv",
+            "OverlapParams.new",
+            "task.wait(5)",
+            "TeleportSetting",
+            "r = \"No script key",
+            "tostring(({}).n)",
+            "({}).n",
+            "\"0123456789abcdef\"",
+            "string.match(string.format(\"%*\", {}), \"0x(%x+)\")",
+            "local v = uv1(uv2, arg2)\n\targ[arg2] = v",
+        ] {
+            if body.contains(needle) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Keep tiny user helper stubs that sit immediately before the first wrapper
+    // (`return {}`, `return arg()`, empty body) while still dropping the whole
+    // Junkie SDK prefix before them.
+    let first_wrapper_idx = first_wrapper_idx.filter(|&w| w <= 140);
+    let mut prefix_cutoff = first_wrapper_idx;
+    if let Some(w) = first_wrapper_idx {
+        let mut cut = w;
+        loop {
+            let prev = blocks
+                .iter()
+                .filter(|b| b.3.map_or(false, |i| i < cut))
+                .max_by_key(|b| b.3.unwrap_or(0));
+            let Some(pb) = prev else { break; };
+            let compact: String = body_of(pb).chars().filter(|c| !c.is_whitespace()).collect();
+            let after_header = compact
+                .find('(')
+                .and_then(|open| compact[open..].find(')').map(|c| open + c + 1))
+                .map(|p| &compact[p..]);
+            let empty_body = after_header == Some("end");
+            let is_stub = empty_body
+                || compact.ends_with("return{}end")
+                || compact.ends_with("returnarg()end");
+            if is_stub {
+                cut = pb.3.unwrap_or(cut);
+            } else {
+                break;
+            }
+        }
+        prefix_cutoff = Some(cut);
+    } else {
+        // Fallback for Junkie scripts whose user code does not start with a
+        // `GetService`/`new` wrapper: locate the last Junkie SDK tail anchor
+        // in the early prefix (`idx <= 135`) before clear user code begins.
+        let mut last_anchor: Option<u32> = None;
+        let is_clear_user_body = |body: &str| -> bool {
+            for marker in [
+                "rbxassetid://",
+                "CoreGui",
+                "gethui",
+                "isfile",
+                "writefile",
+                "ScreenGui",
+                "AddTab",
+                "AddToggle",
+                "AddButton",
+                "StarterGui",
+                "loadstring",
+            ] {
+                if body.contains(marker) {
+                    return true;
+                }
+            }
+            false
+        };
+        for b in &blocks {
+            let Some(idx) = b.3 else { continue; };
+            if idx > 135 {
+                break;
+            }
+            let body = body_of(b);
+            if idx >= 40 && !is_strong_sdk(&body) && has_clear_user_ui(&body) {
+                break;
+            }
+            if idx >= 70 && !is_broad_sdk(&body) && is_clear_user_body(&body) {
+                break;
+            }
+            let has_uv1_bxor_guard = body.contains("bit32.bxor(uv1, ")
+                && body.contains(") == ")
+                && body
+                    .split("bit32.bxor(uv1, ")
+                    .nth(1)
+                    .and_then(|s| s.split(')').next())
+                    .map_or(false, |d| d.len() >= 7 && d.bytes().all(|c| c.is_ascii_digit()));
+            let is_tail_anchor = body.contains("tostring(({}).n)")
+                || body.contains("({}).n")
+                || body.contains("\"0123456789abcdef\"")
+                || body.contains("local v = uv1(uv2, arg2)\n\targ[arg2] = v")
+                || body.contains("string.match(string.format(\"%*\", {}), \"0x(%x+)\")")
+                || (idx <= 135 && body.lines().count() <= 22 && has_large_bxor_pair(&body))
+                || (idx <= 135 && has_uv1_bxor_guard)
+                || (idx <= 105 && (body.contains("_LPH_RT") || body.contains("_LPH_INTCOL0")))
+                || (idx <= 115
+                    && body.contains("_LPH_CHUNK")
+                    && body.contains("_LPH_INTCOL0")
+                    && body.contains("_LPH_INTCOL1"))
+                || (idx <= 95 && is_broad_sdk(&body));
+            if is_tail_anchor {
+                last_anchor = Some(idx);
+            }
+        }
+        if let Some(la) = last_anchor {
+            prefix_cutoff = Some(la + 1);
+        }
+    }
+
+    let mut removed_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut keep_block: Vec<bool> = Vec::with_capacity(blocks.len());
+    for b in &blocks {
+        let body = body_of(b);
+        let idx = b.3;
+        let prefix = idx
+            .zip(prefix_cutoff)
+            .map_or(false, |(i, w)| i < w);
+        let remove = prefix
+            || match idx.zip(prefix_cutoff) {
+                Some((i, w)) if i >= w => is_strong_sdk(&body),
+                _ => is_broad_sdk(&body),
+            };
+        if remove {
+            removed_names.insert(b.2.clone());
+        }
+        keep_block.push(!remove);
+    }
+
+    let last_end = blocks.last().map(|b| b.1).unwrap_or(0);
+    let mut root_start = last_end + 1;
+    while root_start < lines.len() && lines[root_start].trim().is_empty() {
+        root_start += 1;
+    }
+    let root_is_junkie = root_start < lines.len() && {
+        let root_txt = lines[root_start..].join("\n");
+        root_txt.contains("JNKIE")
+            || root_txt.contains("jnkie.com")
+            || root_txt.contains("SCRIPT_KEY")
+            || root_txt.contains("EXECUTING")
+    };
+
+    let mut out_lines: Vec<String> = Vec::new();
+    // Header + forward declarations (drop removed names from `local fnA, fnB` declarations).
+    for &line in &lines[..blocks[0].0] {
+        let trimmed = line.trim_start();
+        if line.starts_with("local fn") && !line.starts_with("local function") {
+            let rest = line.trim_start_matches("local ").trim();
+            if rest.split(", ").all(|n| n.starts_with("fn")) {
+                let kept: Vec<&str> = rest
+                    .split(", ")
+                    .filter(|n| !removed_names.contains(n.trim()))
+                    .collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                out_lines.push(format!("local {}", kept.join(", ")));
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+        let _ = trimmed;
+    }
+    for (bi, b) in blocks.iter().enumerate() {
+        if keep_block[bi] {
+            for &line in &lines[b.0..=b.1] {
+                out_lines.push(line.to_string());
+            }
+            out_lines.push(String::new());
+        }
+    }
+    if !root_is_junkie && root_start < lines.len() {
+        for &line in &lines[root_start..] {
+            out_lines.push(line.to_string());
+        }
+    }
+    // Trim excessive blank lines at EOF while keeping a final newline.
+    while out_lines.last().map_or(false, |l| l.trim().is_empty()) {
+        out_lines.pop();
+    }
+    let mut res = out_lines.join("\n");
+    res.push('\n');
+    res
 }
 
 struct EmitCtx<'a> {

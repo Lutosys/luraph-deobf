@@ -2127,6 +2127,10 @@ fn run_bc_loop<'h>(
 ) -> Result<usize, EvalError> {
     let code = &cf.code;
     let consts = &cf.consts;
+    static DBG_XTID: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let dbg_xtid = *DBG_XTID.get_or_init(|| {
+        std::env::var("LURAPH_DBG_XTID").ok().and_then(|s| s.parse::<u64>().ok())
+    });
     let mut pc: usize = 0;
     let mut last_multi: usize = 0;
 
@@ -2323,6 +2327,9 @@ fn run_bc_loop<'h>(
                 let key = ev.bc_stack.pop().unwrap_or(Val::Nil);
                 let base = ev.bc_stack.pop().unwrap_or(Val::Nil);
                 if let Val::Table(ref t) = base {
+                    if dbg_xtid == Some(t.borrow().id) {
+                        eprintln!("[DBG XSET] pc={} key={:?} val={:?}", pc, key, val);
+                    }
                     let fast = {
                         let mut tb = t.borrow_mut();
                         if tb.metatable.is_none() {
@@ -2346,6 +2353,9 @@ fn run_bc_loop<'h>(
                 let ki = *k as i64;
                 if let Val::Table(ref t) = base {
                     let mut tb = t.borrow_mut();
+                    if dbg_xtid == Some(tb.id) {
+                        eprintln!("[DBG XSETI] pc={} key={} val={:?}", pc, ki, val);
+                    }
                     if tb.metatable.is_none() {
                         tb.raw_set_int(ki, val);
                         pc += 1;
@@ -2479,6 +2489,61 @@ fn run_bc_loop<'h>(
                         Val::Str(s) => Val::Num(s.len() as f64),
                         Val::Table(t) => Val::Num(t.borrow().raw_len() as f64),
                         _ => {
+                            if std::env::var("LURAPH_DBG_C2_ERR").is_ok() {
+                                eprintln!("[DBG LEN_NIL_BC] val={:?} pc={} tag={:?} params={:?} consts_head={:?}", v, pc, closure.tag, closure.body.params, consts.iter().take(12).map(|s| String::from_utf8_lossy(s.as_slice()).into_owned()).collect::<Vec<_>>());
+                                let lo = pc.saturating_sub(20);
+                                eprintln!("[DBG LEN_NIL_CODE] {:?}", &code[lo..=pc]);
+                                eprintln!("[DBG LEN_NIL_FREE] names={:?} locals={} upvals={}", cf.free_names, cf.num_locals, closure.upvals.len());
+                                let sb = slot_base;
+                                let mut lv = Vec::new();
+                                for i in 0..cf.num_locals.min(32) {
+                                    let val = if cf.boxed_slots.get(i).copied().unwrap_or(false) {
+                                        boxed.get(i).and_then(|b| b.as_ref()).map(|c| c.borrow().clone()).unwrap_or(Val::Nil)
+                                    } else { ev.bc_slots.get(sb + i).cloned().unwrap_or(Val::Nil) };
+                                    lv.push(format!("s{}={:?}", i, val));
+                                }
+                                eprintln!("[DBG LEN_NIL_LOCALS] {}", lv.join(" "));
+                                let stv: Vec<String> = ev.bc_stack.iter().rev().take(12).rev().map(|x| format!("{:?}", x)).collect();
+                                eprintln!("[DBG LEN_NIL_STACK] {}", stv.join(" "));
+                                let mut ctx9 = Vec::new();
+                                let mut ctx11 = Vec::new();
+                                for (ii, op) in code[..=pc].iter().enumerate() {
+                                    if matches!(op, BcOp::SetLocal(9) | BcOp::InitLocal(9)) { ctx9.push(ii); }
+                                    if matches!(op, BcOp::SetLocal(11) | BcOp::InitLocal(11)) { ctx11.push(ii); }
+                                }
+                                for (tag, positions) in [("s9", ctx9), ("s11", ctx11)] {
+                                    if let Some(&last) = positions.last() {
+                                        let lo = last.saturating_sub(8);
+                                        eprintln!("[DBG LEN_NIL_{}] at {} ctx {:?}", tag, last, &code[lo..=last]);
+                                    }
+                                }
+                                let rel: Vec<String> = closure.upvals.iter().take(20).map(|(n, cell)| {
+                                    let cv = cell.borrow().clone();
+                                    format!("{n}={}", match &cv { Val::Table(t) => { let tb=t.borrow(); format!("T{}[arr={},ent={}]", tb.id, tb.array.len(), tb.entries.len()) }, other => format!("{:?}", other).chars().take(40).collect::<String>() })
+                                }).collect();
+                                eprintln!("[DBG LEN_NIL_UPVALS] {}", rel.join(" "));
+                                if let Val::Table(t) = ev.bc_slots.get(slot_base + 9).cloned().unwrap_or(Val::Nil) {
+                                    let tb = t.borrow();
+                                    let sample: Vec<String> = (1..=40i64).map(|k| format!("{}:{}", k, match tb.raw_get_int(k) { Val::Nil => "nil".into(), Val::Num(n) => format!("{}", n), Val::Str(s) => format!("S{:?}", String::from_utf8_lossy(&s[..s.len().min(16)])), other => other.type_name().into() })).collect();
+                                    eprintln!("[DBG LEN_NIL_T9] id={} arr={} ent={} sample=[{}]", tb.id, tb.array.len(), tb.entries.len(), sample.join(","));
+                                }
+                                let rel2: Vec<String> = cf.free_names.iter().enumerate().filter(|(_, n)| n.as_str()=="R" || n.as_str()=="D").map(|(i, n)| {
+                                    let v = resolved_upvals.get(i).and_then(|o| o.as_ref()).map(|c| c.borrow().clone()).unwrap_or(Val::Nil);
+                                    format!("free{}={}={:?}", i, n, v)
+                                }).collect();
+                                eprintln!("[DBG LEN_NIL_RD] {}", rel2.join(" "));
+                                for (tag, si) in [("s2", 2usize), ("s5", 5usize)] {
+                                    if let Some(Val::Table(t)) = ev.bc_slots.get(slot_base + si) {
+                                        let tb = t.borrow();
+                                        let mut ss = Vec::new();
+                                        for k in 1..=8i64 {
+                                            ss.push(format!("{}:{:?}", k, match tb.raw_get_int(k) { Val::Nil => "nil".into(), Val::Str(s) => format!("S{:?}", String::from_utf8_lossy(&s[..s.len().min(24)])), Val::Num(n) => format!("N{}", n), Val::Table(tt) => format!("T{}", tt.borrow().id), other => other.type_name().to_string() }));
+                                        }
+                                        eprintln!("[DBG LEN_NIL_{}] id={} arr={} ent={} [{}]", tag, tb.id, tb.array.len(), tb.entries.len(), ss.join(","));
+                                    }
+                                }
+                                let _ = std::fs::write("target/tmp_len_ast.txt", format!("{:#?}", closure.body));
+                            }
                             return Err(EvalError::Runtime(format!(
                                 "attempt to get length of {}",
                                 v.type_name()

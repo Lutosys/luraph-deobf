@@ -111,6 +111,12 @@ pub trait EvalHost {
         None
     }
 
+    /// Whether `loadstring` may parse/execute runtime source (used while continuing a
+    /// precheck-authorized Junkie wrapper so external UI chunks can be stubbed/loaded).
+    fn allow_loadstring(&self) -> bool {
+        false
+    }
+
     /// Resolve an index operation on a captured environment sentinel (e.g. `getfenv()` value
     /// that was produced before a host was attached). `None` lets the evaluator raise its
     /// sandbox EnvAccessAttempt error.
@@ -759,6 +765,9 @@ impl Evaluator {
     }
 
     pub(super) fn get_or_compile(&mut self, body: &Rc<FuncBody>) -> Option<Rc<CompiledFunc>> {
+        if std::env::var("LURAPH_NO_BC").is_ok() {
+            return None;
+        }
         let key = Rc::as_ptr(body) as usize;
         if let Some(cached) = self.compiled_cache.get(&key) {
             return cached.clone();
@@ -1375,10 +1384,15 @@ impl Evaluator {
                     UnOp::Len => match v {
                         Val::Str(s) => Ok(Val::Num(s.len() as f64)),
                         Val::Table(t) => Ok(Val::Num(t.borrow().raw_len() as f64)),
-                        _ => Err(EvalError::Runtime(format!(
-                            "attempt to get length of {}",
-                            v.type_name()
-                        ))),
+                        _ => {
+                            if std::env::var("LURAPH_DBG_C2_ERR").is_ok() {
+                                eprintln!("[DBG LEN_NIL_AST] expr={:?} val={:?}", expr, v);
+                            }
+                            Err(EvalError::Runtime(format!(
+                                "attempt to get length of {}",
+                                v.type_name()
+                            )))
+                        }
                     },
                 }
             }
@@ -1657,6 +1671,29 @@ impl Evaluator {
         r: Val,
         host: Option<&mut (dyn EvalHost + 'h)>,
     ) -> Result<Val, EvalError> {
+        let probe_proxy = host.as_deref().and_then(|h| h.probe_proxy());
+        if let Some(ref proxy) = probe_proxy {
+            let is_probe = |v: &Val| v.raw_eq(proxy);
+            match op {
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                    if is_probe(&l) || is_probe(&r) =>
+                {
+                    return Ok(Val::Bool(false));
+                }
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::FloorDiv
+                | BinOp::Mod
+                | BinOp::Pow
+                    if is_probe(&l) || is_probe(&r) =>
+                {
+                    return Ok(proxy.clone());
+                }
+                _ => {}
+            }
+        }
         if let Some(h) = host {
             if matches!(&l, Val::Roblox(_) | Val::Userdata(..))
                 || matches!(&r, Val::Roblox(_) | Val::Userdata(..))

@@ -173,6 +173,7 @@ struct VmFrame {
     upvals: Val,
     varargs: Vec<Val>,
     open_upvals: FxHashMap<u32, Rc<RefCell<LuaTable>>>,
+    vararg_upvals: Vec<(u32, u32, Rc<RefCell<LuaTable>>)>,
     for_stack: Vec<ForFrameState>,
     pending_call: Option<(TmplCallRets, u32, usize)>,
 }
@@ -225,13 +226,15 @@ pub struct BootstrapVm<'a> {
     pub max_vm_steps: u64,
     /// When true, calling ANY VM proto whose `chunk_id != chunk1_id` halts immediately with `UserEntryReached`.
     pub enforce_user_halt: bool,
+    /// Permit `loadstring` while executing a precheck-authorized Chunk #2 continuation.
+    pub allow_loadstring: bool,
     pub user_root_captured: Option<(ProtoId, Val, Option<u64>, Vec<Val>)>,
     /// Cached per-proto runtime tables (shared across recursive calls so SMC persists!)
     proto_cache: FxHashMap<ProtoId, Rc<RefCell<VmProtoRuntime>>>,
     /// Per-instance upvals & l2 keys extracted from `ProtoCurried` instantiation
     inst_l2_args: FxHashMap<u64, Vec<Val>>,
     /// Guard set preventing double-XOR on `LazyBufferXor`
-    decrypted_consts: FxHashSet<(u64, i64)>,
+    pub(crate) decrypted_consts: FxHashSet<(u64, i64)>,
     /// Guard set preventing double-decrypt on `XorshiftBlockDecrypt`
     xorshift_done: FxHashSet<(ProtoId, usize)>,
     /// Memoized lazy constant lookups
@@ -269,6 +272,7 @@ pub struct BootstrapVm<'a> {
     /// Probe mode: capture pristine copies of user-proto int-column tables before runtime SMC
     /// mutates them, so static Stage-4 lifting can re-apply SMC cleanly afterwards.
     probe_snapshot_cols: bool,
+    snapshot_target_chunk: Option<u64>,
     probe_col_snapshots: Vec<(Rc<RefCell<LuaTable>>, TableSnapshot)>,
     probe_snapshotted_ids: FxHashSet<u64>,
     /// Live Lua tables/closures harvested from suspended VM frames during probing, scanned by
@@ -372,6 +376,7 @@ impl<'a> BootstrapVm<'a> {
             vm_steps: 0,
             max_vm_steps: MAX_VM_STEPS,
             enforce_user_halt: true,
+        allow_loadstring: false,
             user_root_captured: None,
             proto_cache: FxHashMap::default(),
             inst_l2_args: FxHashMap::default(),
@@ -397,6 +402,7 @@ impl<'a> BootstrapVm<'a> {
             deferred_rt_slots: FxHashMap::default(),
             resolved_rt_builtins: HashMap::new(),
             probe_snapshot_cols: false,
+            snapshot_target_chunk: None,
             probe_col_snapshots: Vec::new(),
             probe_snapshotted_ids: FxHashSet::default(),
             probe_scan_roots: Vec::new(),
@@ -511,6 +517,48 @@ impl<'a> BootstrapVm<'a> {
         }
     }
 
+    fn snapshot_proto_cols_if_needed(&mut self, ev: &Evaluator, pid: ProtoId) {
+        if !self.probe_snapshot_cols {
+            return;
+        }
+        let Some(cap) = ev.captured_protos.get(pid) else {
+            return;
+        };
+        let Some(fac) = self.lifted_factories.get(&cap.factory_key) else {
+            return;
+        };
+        let chunk_id = fac
+            .roles
+            .chunk_arg_idx
+            .and_then(|aidx| match cap.factory_args.get(aidx) {
+                Some(Val::Table(t)) => Some(t.borrow().id),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let should_snap = match self.snapshot_target_chunk {
+            Some(target_cid) => chunk_id == target_cid,
+            None => !self.bootstrap_chunks.contains(&chunk_id),
+        };
+        if !should_snap {
+            return;
+        }
+        let mut to_snap: Vec<Rc<RefCell<LuaTable>>> = Vec::new();
+        for c in 0..4 {
+            if let Some(aidx) = fac.roles.int_col_arg_idx[c] {
+                if let Some(Val::Table(tbl)) = cap.factory_args.get(aidx) {
+                    to_snap.push(tbl.clone());
+                }
+            }
+        }
+        for tbl in to_snap {
+            let tid = tbl.borrow().id;
+            if self.probe_snapshotted_ids.insert(tid) {
+                self.probe_col_snapshots
+                    .push((tbl.clone(), tbl.borrow().snapshot()));
+            }
+        }
+    }
+
     fn get_or_build_proto_rt(
         &mut self,
         ev: &Evaluator,
@@ -559,7 +607,12 @@ impl<'a> BootstrapVm<'a> {
             }
         });
         let chunk_id = chunk_tbl.as_ref().map(|t| t.borrow().id).unwrap_or(0);
-        if self.probe_snapshot_cols && !self.bootstrap_chunks.contains(&chunk_id) {
+        let should_snap = self.probe_snapshot_cols
+            && match self.snapshot_target_chunk {
+                Some(target_cid) => chunk_id == target_cid,
+                None => !self.bootstrap_chunks.contains(&chunk_id),
+            };
+        if should_snap {
             for tbl_opt in &int_col_tables {
                 if let Some(tbl) = tbl_opt {
                     let tid = tbl.borrow().id;
@@ -587,6 +640,16 @@ impl<'a> BootstrapVm<'a> {
                     fac.dispatchers.keys().copied().next().unwrap_or(0)
                 }
             });
+        if std::env::var("LURAPH_DBG_C2_ERR").is_ok() && pid == 168 {
+            eprintln!("[DBG PID168 RT] init_disp_arg_idx={:?} raw_arg={:?} init_disp={} entry_pc={:?} fac={} disps={:?}", roles.init_disp_arg_idx, roles.init_disp_arg_idx.and_then(|i| cap.factory_args.get(i)), init_disp, roles.entry_pc_arg_idx.and_then(|i| cap.factory_args.get(i)), fac.factory_key, fac.dispatchers.keys().collect::<Vec<_>>());
+            for c in 0..4 {
+                let vals: Vec<i64> = (780..=795).map(|p| cols[c].get(p).copied().unwrap_or(-999)).collect();
+                eprintln!("[DBG PID168 INITCOL{}] len={} vals780..795={:?}", c, cols[c].len(), vals);
+            }
+            let mut rv: Vec<(String, String)> = roles.var_roles.iter().map(|(k,v)| (k.clone(), format!("{:?}", v))).collect();
+            rv.sort();
+            eprintln!("[DBG PID168 ROLES] {:?}", rv);
+        }
         let stack_size = roles
             .stack_size_arg_idx
             .and_then(|aidx| cap.factory_args.get(aidx)?.as_i64())
@@ -718,7 +781,7 @@ impl<'a> BootstrapVm<'a> {
     }
 
     fn close_frame_upvals(&self, frame: &mut VmFrame) {
-        if frame.open_upvals.is_empty() {
+        if frame.open_upvals.is_empty() && frame.vararg_upvals.is_empty() {
             return;
         }
         let slots = self
@@ -733,6 +796,21 @@ impl<'a> BootstrapVm<'a> {
             cb.raw_set_int(slots.closed_field, val);
             cb.raw_set_int(slots.storage_field, Val::Table(cell.clone()));
             cb.raw_set_int(slots.index_field, Val::Num(slots.closed_field as f64));
+        }
+        // Snapshot contiguous `VarargRange` upvalue windows without collapsing them to a single slot.
+        for (slot, len, cell) in frame.vararg_upvals.drain(..) {
+            if len == 0 {
+                continue;
+            }
+            let copy_id = cell.borrow().id.wrapping_mul(1315423911).wrapping_add(slot as u64);
+            let mut copy_tbl = LuaTable::with_nil_array(copy_id, len as usize);
+            for off in 0..len {
+                let v = regs_ref.raw_get_int((slot + off) as i64);
+                copy_tbl.raw_set_int((off + 1) as i64, v);
+            }
+            let mut cb = cell.borrow_mut();
+            cb.raw_set_int(slots.storage_field, Val::Table(Rc::new(RefCell::new(copy_tbl))));
+            cb.raw_set_int(slots.index_field, Val::Num(1.0));
         }
     }
 
@@ -808,6 +886,7 @@ impl<'a> BootstrapVm<'a> {
             upvals,
             varargs: args,
             open_upvals: FxHashMap::default(),
+            vararg_upvals: Vec::new(),
             for_stack: Vec::new(),
             pending_call: None,
         });
@@ -929,6 +1008,55 @@ impl<'a> BootstrapVm<'a> {
                         self.recent_pcs.pop_front();
                     }
                     self.recent_pcs.push_back((pid, disp_id, pc, raw_op));
+                    if std::env::var("LURAPH_DBG_C2_ERR").is_ok() {
+                        if let Ok(fac) = self.factory_by_idx(fac_idx) {
+                            let dcnt = disp.handlers.len();
+                            let mut cand: Vec<u32> = disp.handlers.keys().copied().collect();
+                            cand.sort_unstable();
+                            eprintln!("[DBG UNLIFT] pid={} fk={} stack={} handlers={}/{} disps={} disp={} dcnt={} raw={} pc={} keys={:?} cand_head={:?} cand_tail={:?}", pid, fac.factory_key, fac.roles.is_stack_vm, fac.lifted_handlers, fac.total_handlers, fac.dispatchers.len(), disp_id, dcnt, raw_op, pc, keys, &cand[..cand.len().min(8)], &cand[cand.len().saturating_sub(8)..]);
+                            for probe in [53u32, 58, 19, 49, 13, 5] {
+                                if let Some(sh) = disp.handlers.get(&probe) {
+                                    eprintln!("[DBG UNLIFT H{}] {:?}", probe, sh);
+                                }
+                            }
+                            eprintln!("[DBG UNLIFT PCS] {:?}", self.recent_pcs.iter().rev().take(8).collect::<Vec<_>>());
+                            {
+                                let mut lines = String::new();
+                                for (rp, rd, rpc, rop) in self.recent_pcs.iter().rev().take(40) {
+                                    let rfac = self.factory_by_idx(fac_idx).ok();
+                                    let rsem = rfac.and_then(|f2| f2.dispatchers.get(rd)).and_then(|d2| d2.handlers.get(rop)).map(|s2| format!("{:?}", s2)).unwrap_or_else(|| "?".into());
+                                    lines.push_str(&format!("\n  (p{} d={} pc={} op={}) {}", rp, rd, rpc, rop, &rsem[..rsem.len().min(180)]));
+                                }
+                                eprintln!("[DBG UNLIFT TRACE]{}", lines);
+                            }
+                            for (did, dd) in &fac.dispatchers {
+                                for probe in [75u32, 11, 12, 13, 53, 56, 58] {
+                                    if let Some(sh) = dd.handlers.get(&probe) {
+                                        eprintln!("[DBG UNLIFT D{} H{}] {:?}", did, probe, sh);
+                                    }
+                                }
+                            }
+                            eprintln!("[DBG UNLIFT ROLES] key_l2={:?} keys_arg={:?} int_cols={:?} const_cols={:?} entry={:?} init_disp={:?}", fac.roles.key_l2_arg_idx, fac.roles.keys_arg_idx, fac.roles.int_col_arg_idx, fac.roles.const_col_arg_idx, fac.roles.entry_pc_arg_idx, fac.roles.init_disp_arg_idx);
+                            let mut specials = Vec::new();
+                            for (op, sh) in &disp.handlers {
+                                let ss = format!("{:?}", sh);
+                                if !ss.starts_with("Generic {") {
+                                    specials.push(format!("{}:{}", op, ss.chars().take(160).collect::<String>()));
+                                }
+                            }
+                            eprintln!("[DBG UNLIFT SPECIALS] {:?}", specials);
+                            for (did, dd) in &fac.dispatchers {
+                                let mut kk: Vec<u32> = dd.handlers.keys().copied().collect();
+                                kk.sort_unstable();
+                                eprintln!("[DBG UNLIFT DISP] id={} op_col={} n={} keys={:?}", did, dd.op_col, kk.len(), kk);
+                            }
+                            let rtb = rt.borrow();
+                            for wp in 780..=795usize {
+                                let vals: Vec<i64> = (0..4).map(|c| rtb.cols.get(c).and_then(|v| v.get(wp)).copied().unwrap_or(-999)).collect();
+                                eprintln!("[DBG UNLIFT WIN] pc={} cols={:?}", wp, vals);
+                            }
+                        }
+                    }
                     return Err(EvalError::Runtime(format!(
                         "proto#{} disp={} pc={}: unlifted opcode {}",
                         pid, disp_id, pc, raw_op
@@ -1019,6 +1147,9 @@ impl<'a> BootstrapVm<'a> {
                             as usize;
                         (d, p)
                     };
+                    if std::env::var("LURAPH_DBG_C2_ERR").is_ok() && self.top_frame().map(|f| f.proto_id).ok() == Some(168) {
+                        eprintln!("[DBG PID168 SWITCH] pc={} old_disp={} -> new_disp={} new_pc={}", pc, disp_id, nd, np);
+                    }
                     let f = self.top_frame_mut()?;
                     f.disp_id = nd;
                     f.pc = np;
@@ -1038,6 +1169,8 @@ impl<'a> BootstrapVm<'a> {
                     self.observed_dyn_keys.entry((pid, pc)).or_insert(keys);
                     if self.xorshift_done.insert((pid, pc)) {
                         let mut rtb = rt.borrow_mut();
+                        let before789 = rtb.cols.get(3).and_then(|c| c.get(789)).copied();
+                        let dbg_xs = std::env::var("LURAPH_DBG_C2_ERR").is_ok() && pid == 168;
                         let (s, e) = apply_xorshift29(
                             &mut rtb.cols,
                             pc,
@@ -1053,7 +1186,12 @@ impl<'a> BootstrapVm<'a> {
                             keys,
                         )
                         .map_err(EvalError::Runtime)?;
+                        if dbg_xs {
+                            let after789 = rtb.cols.get(3).and_then(|c| c.get(789)).copied();
+                            eprintln!("[DBG XS] pid={} pc={} start_col={:?} start_add={:?} len_col={:?} len_off={:?} seed_off={:?} seed={:?} shifts={:?} nop=({:?},{:?}) keys={:?} s={} e={} before789={:?} after789={:?}", pid, pc, start_col, start_add, len_col, len_off, seed_off, seed_source, col_shifts, nop_col, nop_val, keys, s, e, before789, after789);
+                        }
                         sync_cols_to_tables(&rtb.cols, &rtb.int_col_tables, s, e);
+                        sync_cols_to_tables(&rtb.cols, &rtb.int_col_tables, pc, pc + 1);
                     }
                     self.top_frame_mut()?.pc = ((pc as i64) + 1 + *pc_extra_advance as i64).max(0) as usize;
                 }
@@ -1510,6 +1648,21 @@ impl<'a> BootstrapVm<'a> {
                 return Err(EvalError::StackOverflow);
             }
         }
+        if std::env::var("LURAPH_DBG_C2_ERR").is_ok() && pid == 112 {
+            if let Some(cap) = ev.captured_protos.get(pid) {
+                let fa: Vec<String> = cap.factory_args.iter().map(|v| match v { Val::Table(t) => { let tb=t.borrow(); format!("T{}[arr={},ent={}]", tb.id, tb.array.len(), tb.entries.len()) }, Val::Num(n) => format!("N{}", *n as i64), other => other.type_name().to_string() }).collect();
+                eprintln!("[DBG FB112] fk={} fa=[{}]", cap.factory_key, fa.join(", "));
+                if let Some(fac) = self.lifted_factories.get(&cap.factory_key) {
+                    eprintln!("[DBG FB112_FAC] stack={} handlers={} lifted={} disps={}", fac.roles.is_stack_vm, fac.total_handlers, fac.lifted_handlers, fac.dispatchers.len());
+                }
+            }
+            let uv: Vec<String> = c.upvals.iter().take(24).map(|(n,cell)| {
+                let v=cell.borrow().clone();
+                format!("{}={}", n, match v { Val::Table(t)=>{let tb=t.borrow(); format!("T{}[arr={},ent={}]",tb.id,tb.array.len(),tb.entries.len())}, Val::Num(x)=>format!("N{}",x as i64), other=>other.type_name().to_string() })
+            }).collect();
+            eprintln!("[DBG FB112_UV] {}", uv.join(" "));
+        }
+        self.snapshot_proto_cols_if_needed(ev, pid);
         if let Some(cap) = ev.captured_protos.get_mut(pid) {
             cap.was_invoked = true;
             let fk = cap.factory_key.clone();
@@ -2696,11 +2849,19 @@ impl<'a> BootstrapVm<'a> {
             let tb = tbl.borrow();
             let ex = tb.raw_get_int(idx as i64);
             let pk = if matches!(ex, Val::Nil) && chunk_id != 0 {
-                if let Val::Table(id_tbl) = tb.raw_get_int(-1) {
-                    id_tbl.borrow().raw_get_int(idx as i64).as_i64().map(|cid| {
-                        let tag = tb.raw_get_int(-2).to_table_key();
-                        (chunk_id, cid, tag)
-                    })
+                let m1 = tb.raw_get_int(-1);
+                let m2 = tb.raw_get_int(-2);
+                let cid_from = |v: &Val| -> Option<i64> {
+                    if let Val::Table(t) = v {
+                        t.borrow().raw_get_int(idx as i64).as_i64()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(cid) = cid_from(&m1) {
+                    Some((chunk_id, cid, m2.to_table_key()))
+                } else if let Some(cid) = cid_from(&m2) {
+                    Some((chunk_id, cid, m1.to_table_key()))
                 } else {
                     None
                 }
@@ -3116,6 +3277,23 @@ impl<'a> BootstrapVm<'a> {
                 out.extend(unpack_pack_table(&pack, 1));
                 Ok(out)
             }
+            TmplReturnVals::RangePlusPack {
+                base,
+                fixed_count,
+                pack_reg,
+            } => {
+                let b = self.eval_tmpl_i64(ev, rt, pc, base).unwrap_or(0);
+                let fc = self.eval_tmpl_i64(ev, rt, pc, fixed_count).unwrap_or(0).clamp(0, 256);
+                let pr = self.eval_tmpl_i64(ev, rt, pc, pack_reg).unwrap_or(0);
+                let regs = self.top_frame()?.regs.borrow();
+                let mut out = Vec::with_capacity((fc as usize) + 4);
+                for i in 0..fc {
+                    out.push(regs.raw_get_int(b + i));
+                }
+                let pack = regs.raw_get_int(pr);
+                out.extend(unpack_pack_table(&pack, 1));
+                Ok(out)
+            }
         }
     }
 
@@ -3420,14 +3598,25 @@ impl<'a> BootstrapVm<'a> {
                         Err(EvalError::Runtime("attempt to get length of userdata".into()))
                     }
                 }
-                Val::Num(n) => Err(EvalError::Runtime(format!(
-                    "attempt to get length of number ({})",
-                    n
-                ))),
-                _ => Err(EvalError::Runtime(format!(
-                    "attempt to get length of {}",
-                    val.type_name()
-                ))),
+                Val::Num(n) => {
+                    if std::env::var("LURAPH_DBG_HTTP").is_ok() {
+                        let top = self.cur_coro().ok().and_then(|co| co.frames.last().map(|f| (f.proto_id, f.disp_id, f.pc)));
+                        eprintln!("[DBG LEN_NUM] n={} top={:?} recent={:?}", n, top, self.recent_pcs.iter().rev().take(10).collect::<Vec<_>>());
+                    }
+                    Err(EvalError::Runtime(format!(
+                        "attempt to get length of number ({})",
+                        n
+                    )))
+                }
+                _ => {
+                    if std::env::var("LURAPH_DBG_C2_ERR").is_ok() {
+                        eprintln!("[DBG LEN_NIL_VM] val={:?}", val);
+                    }
+                    Err(EvalError::Runtime(format!(
+                        "attempt to get length of {}",
+                        val.type_name()
+                    )))
+                }
             },
             IrUnOp::BitNot => {
                 let n = to_u32(val.as_num().ok_or_else(|| EvalError::Runtime("bnot".into()))?);
@@ -3753,13 +3942,19 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::NewClosure {
                 dst_col,
                 proto_col,
+                proto_in_reg,
                 desc_col,
                 is_args_table,
                 kinds,
                 pc_off,
             } => {
                 let dst = Self::read_int_col(rt, pc, *dst_col, *pc_off).max(0);
-                let proto_val = self.decode_raw_const(ev, rt, pc, *proto_col, *pc_off)?;
+                let proto_val = if *proto_in_reg {
+                    let preg = Self::read_int_col(rt, pc, *proto_col, *pc_off).max(0);
+                    self.top_frame()?.regs.borrow().raw_get_int(preg)
+                } else {
+                    self.decode_raw_const(ev, rt, pc, *proto_col, *pc_off)?
+                };
                 let desc_val = self.decode_raw_const(ev, rt, pc, *desc_col, *pc_off)?;
                 let inst_val = self.instantiate_closure(
                     ev,
@@ -3783,7 +3978,7 @@ impl<'a> BootstrapVm<'a> {
                     .map(|fac| fac.roles.upval_cell_slots)
                     .unwrap_or_default();
                 let f = self.top_frame_mut()?;
-                if f.open_upvals.is_empty() {
+                if f.open_upvals.is_empty() && f.vararg_upvals.is_empty() {
                     return Ok(());
                 }
                 let regs_ref = f.regs.borrow();
@@ -3795,12 +3990,43 @@ impl<'a> BootstrapVm<'a> {
                         cb.raw_set_int(slots.storage_field, Val::Table(cell.clone()));
                         cb.raw_set_int(slots.index_field, Val::Num(slots.closed_field as f64));
                     }
+                    let mut i = 0;
+                    while i < f.vararg_upvals.len() {
+                        let (slot, len, _) = &f.vararg_upvals[i];
+                        if r >= *slot && r < slot.saturating_add(*len) {
+                            let (slot, len, cell) = f.vararg_upvals.swap_remove(i);
+                            if len > 0 {
+                                let copy_id =
+                                    cell.borrow().id.wrapping_mul(1315423911).wrapping_add(slot as u64);
+                                let mut copy_tbl = LuaTable::with_nil_array(copy_id, len as usize);
+                                for off in 0..len {
+                                    let v = regs_ref.raw_get_int((slot + off) as i64);
+                                    copy_tbl.raw_set_int((off + 1) as i64, v);
+                                }
+                                let mut cb = cell.borrow_mut();
+                                cb.raw_set_int(
+                                    slots.storage_field,
+                                    Val::Table(Rc::new(RefCell::new(copy_tbl))),
+                                );
+                                cb.raw_set_int(slots.index_field, Val::Num(1.0));
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
                 }
                 Ok(())
             }
             TmplOp::SetKey { key_idx, val } => {
                 let v = self.eval_tmpl_val(ev, rt, pc, val)?;
                 let kv = v.as_num().map(to_u32).unwrap_or(0);
+                let dbg_pid = std::env::var("LURAPH_DBG_PID")
+                    .ok()
+                    .and_then(|x| x.parse::<u32>().ok());
+                let fpid = self.top_frame().map(|f| f.proto_id).unwrap_or(0);
+                if dbg_pid == Some(fpid as u32) {
+                    eprintln!("[DBG RUNTIME KEY] pid={} pc={} k={} new={} (val={:?})", fpid, pc, key_idx, kv, v);
+                }
                 if let Some(slot) = self.top_frame_mut()?.keys.get_mut(*key_idx as usize) {
                     *slot = Some(kv);
                 }
@@ -4022,6 +4248,20 @@ impl<'a> BootstrapVm<'a> {
                         ct.raw_set_int(slots.storage_field, Val::Table(regs_rc));
                         ct.raw_set_int(slots.index_field, Val::Num(slot as f64));
                         let cell_rc = Rc::new(RefCell::new(ct));
+                        if std::env::var("LURAPH_DBG_C2_ERR").is_ok() {
+                            let tf = self.top_frame()?;
+                            let rb = tf.regs.borrow();
+                            let mut near = Vec::new();
+                            for off in 0..32i64 {
+                                let v = rb.raw_get_int(slot as i64 + off);
+                                near.push(match v {
+                                    Val::Num(n) => format!("{}", n),
+                                    Val::Nil => "_".into(),
+                                    other => other.type_name().into(),
+                                });
+                            }
+                            dbg_cell_log(cid, format!("OPEN p#{} d={} pc={} r={} kind={} slots=({},{},{}) near=[{}]", tf.proto_id, tf.disp_id, tf.pc, slot, kind, slots.index_field, slots.storage_field, slots.closed_field, near.join(",")));
+                        }
                         self.top_frame_mut()?
                             .open_upvals
                             .insert(slot, cell_rc.clone());
@@ -4038,8 +4278,38 @@ impl<'a> BootstrapVm<'a> {
                 } else if kind == kinds.kind_copy {
                     // CopyReg: `K[i] = R[slot]` (direct value copy, NOT an upval cell!)
                     self.top_frame()?.regs.borrow().raw_get_int(slot as i64)
+                } else if kind == kinds.kind_vararg {
+                    // VarargRange: contiguous register window `R[slot..slot+len-1]`.
+                    // Do NOT place into `open_upvals`, because scalar closing overwrites
+                    // `storage_field = cell` and `index_field = closed_field`, losing elements 1..len-1.
+                    let len = db
+                        .raw_get_int((base + kinds.len_off) as i64)
+                        .as_i64()
+                        .unwrap_or(0)
+                        .clamp(0, 65_536) as u32;
+                    let cid = ev.next_id();
+                    let regs_rc = self.top_frame()?.regs.clone();
+                    let mut ct = LuaTable::new(cid);
+                    ct.raw_set_int(slots.storage_field, Val::Table(regs_rc));
+                    ct.raw_set_int(slots.index_field, Val::Num(slot as f64));
+                    let cell_rc = Rc::new(RefCell::new(ct));
+                    if std::env::var("LURAPH_DBG_C2_ERR").is_ok() {
+                        let tf = self.top_frame()?;
+                        eprintln!(
+                            "[DBG VARARG_UV] p#{} d={} pc={} r={} len={} kinds=({},{},{},{}) offs=({},{},{})",
+                            tf.proto_id, tf.disp_id, tf.pc, slot, len,
+                            kinds.kind_open, kinds.kind_copy, kinds.kind_parent, kinds.kind_vararg,
+                            kinds.kind_off, kinds.slot_off, kinds.len_off,
+                        );
+                    }
+                    if len > 0 {
+                        self.top_frame_mut()?
+                            .vararg_upvals
+                            .push((slot, len, cell_rc.clone()));
+                    }
+                    Val::Table(cell_rc)
                 } else {
-                    // Vararg / fallback: open cell
+                    // Fallback: single-slot open cell
                     let existing = self.top_frame()?.open_upvals.get(&slot).cloned();
                     let cell = if let Some(c) = existing {
                         c
@@ -4176,6 +4446,20 @@ impl<'a> BootstrapVm<'a> {
             tbl.borrow_mut().restore_owned(snap);
         }
         self.probe_snapshotted_ids.clear();
+        let bchunks = &self.bootstrap_chunks;
+        let mut evicted_pids: FxHashSet<ProtoId> = FxHashSet::default();
+        self.proto_cache.retain(|&pid, rt| {
+            let cid = rt.borrow().chunk_id;
+            if bchunks.contains(&cid) {
+                true
+            } else {
+                evicted_pids.insert(pid);
+                false
+            }
+        });
+        if !evicted_pids.is_empty() {
+            self.xorshift_done.retain(|(pid, _)| !evicted_pids.contains(pid));
+        }
     }
 
     /// Probe-run a captured user-chunk prototype (Stage-2.5 chunk #2) with a bounded step budget.
@@ -4569,7 +4853,7 @@ impl<'a> BootstrapVm<'a> {
             )
         };
         ev.max_steps = ev.steps.saturating_add(40_000_000).min(saved_ev_max);
-        self.max_vm_steps = self.vm_steps.saturating_add(2_000_000).min(saved_vm_max);
+        self.max_vm_steps = self.vm_steps.saturating_add(250_000);
         let res = ev.index_get_hosted(
             Val::Table(const_table.clone()),
             Val::Num(pc as f64),
@@ -4632,10 +4916,72 @@ impl<'a> EvalHost for BootstrapVm<'a> {
         // flow and must keep their frames intact.
         if res.is_err() && !matches!(res, Err(EvalError::Yield(_))) {
             static DBG_VM_ERR_CALL: OnceLock<bool> = OnceLock::new();
+            static DBG_VM_ERR_TC_CNT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            static DBG_VM_ERR_RU_CNT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
             if *DBG_VM_ERR_CALL.get_or_init(|| std::env::var("LURAPH_DBG_VM_ERR").is_ok()) {
                 if let Some(co) = self.coros.get(&saved_active) {
                     let fr: Vec<String> = co.frames.iter().rev().take(12).map(|f| format!("p#{} d={} pc={}", f.proto_id, f.disp_id, f.pc)).collect();
-                    eprintln!("[DBG VMERR] err={:?} frames=[{}]", res.as_ref().err(), fr.join(", "));
+                    let err_str = format!("{:?}", res.as_ref().err());
+                    eprintln!("[DBG VMERR] err={} frames=[{}]", err_str, fr.join(", "));
+                    let want_det = if err_str.contains("readu32") {
+                        DBG_VM_ERR_RU_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+                    } else if err_str.contains("table.create") {
+                        DBG_VM_ERR_TC_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2
+                    } else {
+                        false
+                    };
+                    if want_det
+                    {
+                        if let Some(top) = co.frames.last() {
+                            let (op_dbg, cols_at_pc) = {
+                                let rt = top.rt.borrow();
+                                let c = [
+                                    rt.cols[0].get(top.pc).copied().unwrap_or(-1),
+                                    rt.cols[1].get(top.pc).copied().unwrap_or(-1),
+                                    rt.cols[2].get(top.pc).copied().unwrap_or(-1),
+                                    rt.cols[3].get(top.pc).copied().unwrap_or(-1),
+                                ];
+                                let h = self
+                                    .factory_vec
+                                    .get(top.factory_idx)
+                                    .and_then(|fac| fac.dispatchers.get(&top.disp_id))
+                                    .map(|d| {
+                                        let opv = c[d.op_col as usize] as u32;
+                                        format!("op={} h={:?}", opv, d.get_handler(opv))
+                                    })
+                                    .unwrap_or_default();
+                                (h, c)
+                            };
+                            let regs_b = top.regs.borrow();
+                            let r_summary: Vec<String> = [3i64, 4, 5, 6, 9, 10, 13, 16, 17, 29, 30, 31, 109, 110, 111, 112, 113]
+                                .iter()
+                                .map(|&k| {
+                                    let v = regs_b.raw_get_int(k);
+                                    let vs = match v {
+                                        Val::Nil => "nil".to_string(),
+                                        Val::Num(n) => format!("{}", n),
+                                        Val::Bool(b) => format!("{}", b),
+                                        Val::Buf(id, ref brc) => format!("Buf(id={},len={})", id, brc.borrow().len()),
+                                        Val::Table(ref trc) => format!("Tbl(id={})", trc.borrow().id),
+                                        Val::Str(ref s) => format!("Str({}B)", s.len()),
+                                        Val::Builtin(b) => format!("B({:?})", b),
+                                        _ => "other".to_string(),
+                                    };
+                                    format!("r{}={}", k, vs)
+                                })
+                                .collect();
+                            let rpcs: Vec<(usize, u32, usize, u32)> = self.recent_pcs.iter().rev().take(24).copied().collect();
+                            eprintln!(
+                                "  [DBG VMERR DET] cols={:?} {} regs=[{}] rpcs={:?}",
+                                cols_at_pc,
+                                op_dbg,
+                                r_summary.join(" "),
+                                rpcs
+                            );
+                        }
+                    }
                 }
             }
             self.active_coro = saved_active;
@@ -4722,6 +5068,10 @@ impl<'a> EvalHost for BootstrapVm<'a> {
 
     fn probe_proxy(&self) -> Option<Val> {
         self.env.probe_proxy_val.clone()
+    }
+
+    fn allow_loadstring(&self) -> bool {
+        self.allow_loadstring
     }
 
     fn get_global(&mut self, _ev: &mut Evaluator, name: &str) -> Option<Val> {
@@ -4889,8 +5239,17 @@ pub fn unpack_user_chunk_detailed<'a>(
         Err(e) => Err(e),
     };
 
+    if std::env::var("LURAPH_DBG_HTTP").is_ok() {
+        match &exec_res {
+            Ok(v) => eprintln!("[DBG HTTP] bootstrap exec_res=Ok({})", v.len()),
+            Err(e) => eprintln!("[DBG HTTP] bootstrap exec_res=Err({:?})", e),
+        }
+    }
     match exec_res {
         Err(EvalError::UserEntryReached(user_pid)) => {
+            if std::env::var("LURAPH_DBG_HTTP").is_ok() {
+                eprintln!("[DBG HTTP] UserEntryReached pid={} precheck={} closure={} chunk_id={:?}", user_pid, vm.env.precheck_succeeded, matches!(vm.user_root_captured.as_ref().map(|x| &x.1), Some(Val::Closure(_))), vm.user_root_captured.as_ref().and_then(|x| x.2));
+            }
             let (mut pid, mut closure_val, mut user_chunk_id, mut user_root_args) = vm
                 .user_root_captured
                 .clone()
@@ -4905,23 +5264,48 @@ pub fn unpack_user_chunk_detailed<'a>(
             if vm.env.precheck_succeeded {
                 if let (Val::Closure(c2), Some(c2_id)) = (closure_val.clone(), user_chunk_id) {
                     vm.env.enable_executor_globals(&mut session.evaluator);
+                    vm.env.enable_permissive_globals(&mut session.evaluator);
                     let mut c2_snap = Vec::new();
                     let mut c2_buf_snap: Vec<(Rc<RefCell<Vec<u8>>>, Vec<u8>)> = Vec::new();
+                    let mut snapped_tbl_ids: HashSet<u64> = HashSet::new();
                     if let Some(cap) = session.evaluator.captured_protos.get(pid) {
                         if let Some(fac) = lifted_factories.get(&cap.factory_key) {
+                            let mut snap_tbl = |tbl: &Rc<RefCell<LuaTable>>| {
+                                let tid = tbl.borrow().id;
+                                if snapped_tbl_ids.insert(tid) {
+                                    c2_snap.push((tbl.clone(), tbl.borrow().snapshot()));
+                                }
+                            };
                             for c in 0..4 {
                                 if let Some(aidx) = fac.roles.int_col_arg_idx[c] {
                                     if let Some(Val::Table(tbl)) = cap.factory_args.get(aidx) {
-                                        c2_snap.push((tbl.clone(), tbl.borrow().snapshot()));
+                                        snap_tbl(tbl);
+                                    }
+                                }
+                                if let Some(aidx) = fac.roles.const_col_arg_idx[c] {
+                                    if let Some(Val::Table(tbl)) = cap.factory_args.get(aidx) {
+                                        snap_tbl(tbl);
+                                        for neg in [-1i64, -2] {
+                                            if let Val::Table(sub) = tbl.borrow().raw_get_int(neg) {
+                                                snap_tbl(&sub);
+                                            }
+                                        }
                                     }
                                 }
                             }
                             if let Some(cidx) = fac.roles.chunk_arg_idx {
                                 if let Some(Val::Table(ct)) = cap.factory_args.get(cidx) {
+                                    snap_tbl(ct);
                                     let ctb = ct.borrow();
                                     for v in ctb.array.iter().chain(ctb.entries.iter().map(|(_, _, v)| v)) {
-                                        if let Val::Buf(_, brc) = v {
-                                            c2_buf_snap.push((brc.clone(), brc.borrow().clone()));
+                                        match v {
+                                            Val::Buf(_, brc) => {
+                                                c2_buf_snap.push((brc.clone(), brc.borrow().clone()));
+                                            }
+                                            Val::Table(sub) => {
+                                                snap_tbl(sub);
+                                            }
+                                            _ => {}
                                         }
                                     }
                                 }
@@ -4931,6 +5315,17 @@ pub fn unpack_user_chunk_detailed<'a>(
                     bootstrap_chunk_ids.insert(c2_id);
                     vm.bootstrap_chunks.insert(c2_id);
                     vm.user_root_captured = None;
+                    // Allow Chunk #2 to call its runtime-generated nested helper chunks; do NOT treat
+                    // those helpers as a replacement user root. The real source module remains c2.
+                    vm.enforce_user_halt = false;
+                    vm.allow_loadstring = true;
+                    vm.probe_snapshot_cols = true;
+                    vm.snapshot_target_chunk = Some(c2_id);
+                    vm.probe_col_snapshots.clear();
+                    vm.probe_snapshotted_ids.clear();
+                    for &tid in &snapped_tbl_ids {
+                        vm.probe_snapshotted_ids.insert(tid);
+                    }
                     let cap_before_c2 = session.evaluator.captured_protos.len();
                     let saved_vm_max = vm.max_vm_steps;
                     vm.max_vm_steps = vm.vm_steps.saturating_add(6_000_000);
@@ -4971,6 +5366,8 @@ pub fn unpack_user_chunk_detailed<'a>(
                         r2 = vm.run_vm_until(&mut session.evaluator, saved_base);
                     }
                     vm.max_vm_steps = saved_vm_max;
+                    vm.enforce_user_halt = true;
+                    vm.allow_loadstring = false;
                     if std::env::var("LURAPH_DBG_HTTP").is_ok() {
                         let cap_after_c2 = session.evaluator.captured_protos.len();
                         let r_glob = vm.env.env_table.borrow().raw_get_str(b"r");
@@ -4987,20 +5384,283 @@ pub fn unpack_user_chunk_detailed<'a>(
                             vm.observed_jump_regs.len(),
                             vm.vm_steps,
                         );
+                        if std::env::var("LURAPH_DBG_C2_ERR").is_ok() {
+                            let top_info = vm.cur_coro().ok().and_then(|co| {
+                                let fr: Vec<String> = co.frames.iter().rev().take(10).map(|f| format!("p#{} d={} pc={}", f.proto_id, f.disp_id, f.pc)).collect();
+                                let f = co.frames.last()?;
+                                Some((fr, f.proto_id, f.disp_id, f.pc, f.factory_idx, f.regs.clone()))
+                            });
+                            if let Some((fr, fpid, fdid, fpc, fidx, fregs)) = top_info {
+                                eprintln!("[DBG C2ERR] frames=[{}] nil_lookups={:?}", fr.join(", "), vm.recent_nil_lookups);
+                                eprintln!("[DBG C2ERR] recent_pcs={:?}", vm.recent_pcs.iter().rev().take(24).collect::<Vec<_>>());
+                                if let Ok(rt) = vm.proto_rt(fpid) {
+                                    let (ic, sem) = {
+                                        let rtb = rt.borrow();
+                                        let ic = [
+                                            rtb.cols.first().and_then(|c| c.get(fpc)).copied().unwrap_or(-1),
+                                            rtb.cols.get(1).and_then(|c| c.get(fpc)).copied().unwrap_or(-1),
+                                            rtb.cols.get(2).and_then(|c| c.get(fpc)).copied().unwrap_or(-1),
+                                            rtb.cols.get(3).and_then(|c| c.get(fpc)).copied().unwrap_or(-1),
+                                        ];
+                                        let sem = vm.factory_vec.get(fidx)
+                                            .and_then(|fac| fac.dispatchers.get(&fdid))
+                                            .and_then(|d| rtb.cols.get(d.op_col as usize).and_then(|c| c.get(fpc)).and_then(|op| d.handlers.get(&(*op as u32))))
+                                            .map(|s| format!("{:?}", s))
+                                            .unwrap_or_else(|| "NONE".into());
+                                        (ic, sem)
+                                    };
+                                    let mut cc = Vec::new();
+                                    for c_idx in 0u8..4u8 {
+                                        let dv = vm.decode_raw_const(&mut session.evaluator, &rt, fpc, c_idx, 0).unwrap_or(Val::Nil);
+                                        cc.push(match dv {
+                                            Val::Str(b) => format!("{:?}", String::from_utf8_lossy(&b[..b.len().min(32)])),
+                                            Val::Num(n) => format!("{}", n),
+                                            Val::Bool(b) => format!("{}", b),
+                                            Val::Nil => "_".into(),
+                                            other => other.type_name().into(),
+                                        });
+                                    }
+                                    let rb = fregs.borrow();
+                                    let mut rvals = Vec::new();
+                                    for (ci, &ri) in ic.iter().enumerate() {
+                                        if ri >= 0 && ri < 260 {
+                                        let rv = rb.raw_get_int(ri);
+                                        let rs = match rv {
+                                            Val::Str(b) => format!("{:?}", String::from_utf8_lossy(&b[..b.len().min(32)])),
+                                            Val::Num(n) => format!("{}", n),
+                                            Val::Bool(b) => format!("{}", b),
+                                            Val::Nil => "nil".into(),
+                                            Val::Userdata(_, ty, _) => format!("UD:{}", ty),
+                                            Val::HostFn(_, n) => format!("H:{}", n),
+                                            Val::Builtin(b) => format!("B:{:?}", b),
+                                            Val::Closure(ref c) => format!("C#{}(tag={:?},up={})", c.id, c.tag, c.upvals.len()),
+                                            Val::Table(ref t) => {
+                                                let tb = t.borrow();
+                                                let arr_s: Vec<String> = tb.array.iter().take(20).map(|v| match v {
+                                                    Val::Num(n) => format!("{}", n),
+                                                    Val::Nil => "nil".into(),
+                                                    Val::Str(b) => format!("{:?}", String::from_utf8_lossy(&b[..b.len().min(16)])),
+                                                    other => other.type_name().into(),
+                                                }).collect();
+                                                format!("tbl(id={},arr={} [{}],ent={})", tb.id, tb.array.len(), arr_s.join(","), tb.entries.len())
+                                            }
+                                            other => other.type_name().into(),
+                                        };
+                                        rvals.push(format!("r{}(c{})={}", ri, ci, rs));
+                                    }
+                                }
+                                eprintln!("[DBG C2ERR] top p#{} d={} pc={} ic={:?} cc=[{}] regs=[{}] sem={}", fpid, fdid, fpc, ic, cc.join(","), rvals.join(","), sem);
+                                // Also dump the window of instructions around fpc and caller frames.
+                                if let Some(fac) = vm.factory_vec.get(fidx) {
+                                    if let Some(disp) = fac.dispatchers.get(&fdid) {
+                                        let rtb = rt.borrow();
+                                        let lo = fpc.saturating_sub(10);
+                                        let hi = (fpc + 10).min(rtb.cols[disp.op_col as usize].len());
+                                        for wp in lo..hi {
+                                            let op = rtb.cols[disp.op_col as usize].get(wp).copied().unwrap_or(-1) as u32;
+                                            let wic = [
+                                                rtb.cols.first().and_then(|c| c.get(wp)).copied().unwrap_or(-1),
+                                                rtb.cols.get(1).and_then(|c| c.get(wp)).copied().unwrap_or(-1),
+                                                rtb.cols.get(2).and_then(|c| c.get(wp)).copied().unwrap_or(-1),
+                                                rtb.cols.get(3).and_then(|c| c.get(wp)).copied().unwrap_or(-1),
+                                            ];
+                                            let wsem = disp.handlers.get(&op).map(|s| format!("{:?}", s)).unwrap_or_else(|| "NONE".into());
+                                            eprintln!("  [WIN p#{} d={} pc={} op={}] ic={:?} sem={}", fpid, fdid, wp, op, wic, wsem.chars().take(220).collect::<String>());
+                                        }
+                                    }
+                                }
+                                if let Ok(co) = vm.cur_coro() {
+                                    for cf in co.frames.iter().rev().take(4) {
+                                        eprintln!("  [FRAME p#{} d={} pc={} keys={:?}]", cf.proto_id, cf.disp_id, cf.pc, cf.keys);
+                                    }
+                                }
+                                if let Some(cap39) = session.evaluator.captured_protos.get(39) {
+                                    eprintln!("  [CAP39] kind={:?} fk={} args={} upval_args={:?}", cap39.kind, cap39.factory_key, cap39.factory_args.len(), cap39.upval_args.as_ref().map(|v| v.len()));
+                                    for (i, a) in cap39.factory_args.iter().enumerate() {
+                                        eprintln!("    [CAP39 fa[{}]] = {:?}", i, a);
+                                    }
+                                    if let Some(ua) = &cap39.upval_args {
+                                        for (i, a) in ua.iter().enumerate() {
+                                            eprintln!("    [CAP39 ua[{}]] = {:?}", i, format!("{:?}", a).chars().take(120).collect::<String>());
+                                        }
+                                    }
+                                }
+                                // Check ALL SetList ops across all dispatchers of factory_vec and check p#40 full instructions!
+                                for (fi, fac) in vm.factory_vec.iter().enumerate() {
+                                    for (di, disp) in &fac.dispatchers {
+                                        for (op, sem) in &disp.handlers {
+                                            let ss = format!("{:?}", sem);
+                                            if ss.contains("SetList") {
+                                                eprintln!("  [FAC{} D{} OP={}] {}", fi, di, op, ss);
+                                            }
+                                        }
+                                    }
+                                }
+                                // Check for compiled/AST native error in `p#40` regs
+                                let rb = fregs.borrow();
+                                for ri in 0..40 {
+                                    if let Val::Closure(ref c) = rb.raw_get_int(ri) {
+                                        if matches!(c.tag, Some(ClosureTag::NativeInstance { .. })) {
+                                            eprintln!("  [NAT_R{}] tag={:?} params={:?} vararg={} up={}", ri, c.tag, c.body.params, c.body.is_vararg, c.upvals.len());
+                                            for (ui, u) in c.upvals.iter().enumerate() {
+                                                let uv = u.1.borrow().clone();
+                                                eprintln!("    up[{}] {} = {:?}", ui, u.0, match uv {
+                                                    Val::Table(ref t) => {
+                                                        let tb = t.borrow();
+                                                        let arr_s: Vec<String> = tb.array.iter().take(20).map(|v| format!("{:?}", v).chars().take(40).collect()).collect();
+                                                        let mut ents: Vec<String> = tb.entries.iter().map(|(_, k, v)| format!("{:?}={}", k, match v { Val::Closure(cl) => format!("Cl#{}(up={})", cl.id, cl.upvals.len()), other => format!("{:?}", other).chars().take(30).collect() })).collect();
+                                                        ents.sort();
+                                                        format!("tbl(id={},arr={} [{}],ent={} [{}])", tb.id, tb.array.len(), arr_s.join(","), tb.entries.len(), ents.iter().filter(|s| s.contains("kj") || s.contains("oY") || s.contains("105") || s.contains("52") || s.contains("43") || s.contains("124")).cloned().collect::<Vec<_>>().join(","))
+                                                    }
+                                                    other => format!("{:?}", other).chars().take(120).collect::<String>(),
+                                                });
+                                            }
+                                            if let Some((_, k_cell)) = c.upvals.iter().find(|(n, _)| n == "K" || n == "y") {
+                                                if let Val::Table(kt) = &*k_cell.borrow() {
+                                                    let kb = kt.borrow();
+                                                    for kname in ["kj", "oY"] {
+                                                        if let Val::Closure(kcl) = kb.raw_get_str(kname.as_bytes()) {
+                                                            eprintln!("    [K.{}] params={:?} body={:?}", kname, kcl.body.params, kcl.body.body);
+                                                        }
+                                                    }
+                                                    for kn in [43.0, 124.0, 105.0, 52.0] {
+                                                        let kv = kb.raw_get(&Val::Num(kn));
+                                                        if !matches!(kv, Val::Nil) {
+                                                            eprintln!("    [K[{}]] = {:?}", kn, kv);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some((_, j_cell)) = c.upvals.iter().find(|(n, _)| n == "j" || n == "z") {
+                                                if let Val::Table(jt) = &*j_cell.borrow() {
+                                                    let jb = jt.borrow();
+                                                    eprintln!("    [j] id={} arr={:?} ent={:?}", jb.id, jb.array, jb.entries);
+                                                    for line in dbg_cell_get(jb.id) {
+                                                        eprintln!("    [j LOG] {}", line);
+                                                    }
+                                                }
+                                            }
+                                            // Dump `p#40`'s and `p#41`'s `upvals` and `p#40` bytecode around `NewClosure` / `j`
+                                            if let Ok(co) = vm.cur_coro() {
+                                                for cf in co.frames.iter().rev().take(3) {
+                                                    eprintln!("    [FR p#{} d={} pc={}] upvals={}", cf.proto_id, cf.disp_id, cf.pc, cf.upvals.type_name());
+                                                    if cf.proto_id == 41 {
+                                                        if let Ok(rt41) = vm.proto_rt(41) {
+                                                            let rtb = rt41.borrow();
+                                                            if let Some(fac) = vm.factory_vec.get(cf.factory_idx) {
+                                                                if let Some(disp) = fac.dispatchers.get(&cf.disp_id) {
+                                                                    let lo = cf.pc.saturating_sub(25);
+                                                                    let hi = (cf.pc + 10).min(rtb.cols[disp.op_col as usize].len());
+                                                                    for wp in lo..hi {
+                                                                        let op = rtb.cols[disp.op_col as usize].get(wp).copied().unwrap_or(-1) as u32;
+                                                                        let wic = [
+                                                                            rtb.cols.first().and_then(|c| c.get(wp)).copied().unwrap_or(-1),
+                                                                            rtb.cols.get(1).and_then(|c| c.get(wp)).copied().unwrap_or(-1),
+                                                                            rtb.cols.get(2).and_then(|c| c.get(wp)).copied().unwrap_or(-1),
+                                                                            rtb.cols.get(3).and_then(|c| c.get(wp)).copied().unwrap_or(-1),
+                                                                        ];
+                                                                        let wsem = disp.handlers.get(&op).map(|s| format!("{:?}", s)).unwrap_or_else(|| "NONE".into());
+                                                                        eprintln!("      [41 pc={} op={}] ic={:?} sem={}", wp, op, wic, wsem.chars().take(180).collect::<String>());
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            // Execute NAT_R1 directly via AST interpreter vs bytecode to compare!
+                                            let a0 = rb.raw_get_int(ic[0]);
+                                            let a1 = rb.raw_get_int(ic[1]);
+                                            eprintln!("    [TEST CALL] a0={} a1={:?}", a0.type_name(), a1);
+                                            if let Val::Table(wt) = &a0 {
+                                                eprintln!("    [TEST W before] {:?}", wt.borrow().array);
+                                            }
+                                            let r_bc = session.evaluator.exec_closure_body_hosted(c, vec![a0.clone(), a1.clone()], None);
+                                            eprintln!("    [TEST BC res] {:?}", r_bc);
+                                            // Now force AST interpreter check via exec_block!
+                                        }
+                                    }
+                                }
+                            }
+                            }
+                            if std::env::var("LURAPH_DBG_EXIT_C2").is_ok() {
+                                std::process::exit(0);
+                            }
+                        }
                     }
                     if let Err(EvalError::UserEntryReached(p3)) = r2 {
                         let (npid, ncl, ncid, nargs) = vm
                             .user_root_captured
                             .clone()
                             .unwrap_or((p3, Val::Nil, None, Vec::new()));
+                        if std::env::var("LURAPH_DBG_C2_ERR").is_ok() {
+                            if let Val::Closure(ref c3) = ncl {
+                                eprintln!("[DBG P3] pid={} cid={:?} upvals_len={} nargs={}", npid, ncid, c3.upvals.len(), nargs.len());
+                                // Also print `p#168`'s captured `factory_args` & the caller `p#51`'s `recent_pcs`
+                                if let Some(cap3) = session.evaluator.captured_protos.get(npid) {
+                                    eprintln!("  [P3 CAP] fk={} kind={:?} fa_len={}", cap3.factory_key, cap3.kind, cap3.factory_args.len());
+                                }
+                                if let Ok(co) = vm.cur_coro() {
+                                    for cf in co.frames.iter().rev().take(4) {
+                                        eprintln!("  [P3 CALLER] p#{} d={} pc={}", cf.proto_id, cf.disp_id, cf.pc);
+                                    }
+                                }
+                            }
+                        }
+                        if std::env::var("LURAPH_DBG_ALLOW_C3").is_ok() {
+                            // Diagnostic only: see what `uv4` is called with when `p#168` executes!
+                            if let (Val::Closure(c3), Some(c3_id)) = (ncl.clone(), ncid) {
+                                vm.bootstrap_chunks.insert(c3_id);
+                                vm.user_root_captured = None;
+                                vm.max_vm_steps = vm.vm_steps.saturating_add(500_000);
+                                let sb = vm.cur_coro().map(|co| co.frames.len()).unwrap_or(0);
+                                let r3 = match vm.push_vm_frame(&mut session.evaluator, c3, npid, nargs.clone(), 0) {
+                                    Ok(()) => vm.run_vm_until(&mut session.evaluator, sb),
+                                    Err(e) => Err(e),
+                                };
+                                eprintln!("[DBG C3 RUN] res={:?} r={:?}", r3.as_ref().map(|v| v.len()), vm.env.env_table.borrow().raw_get_str(b"r"));
+                                if let Ok(co) = vm.cur_coro() {
+                                    for cf in co.frames.iter().rev().take(4) {
+                                        eprintln!("  [C3 FR] p#{} d={} pc={} keys={:?}", cf.proto_id, cf.disp_id, cf.pc, cf.keys);
+                                    }
+                                }
+                                eprintln!("  [C3 PCS] {:?}", vm.recent_pcs.iter().rev().take(24).collect::<Vec<_>>());
+                                eprintln!("  [C3 NIL] {:?}", vm.recent_nil_lookups);
+                            }
+                        }
                         pid = npid;
                         closure_val = ncl;
                         user_chunk_id = ncid;
                         user_root_args = nargs;
+                        vm.probe_snapshot_cols = false;
+                        vm.snapshot_target_chunk = None;
+                        vm.probe_col_snapshots.clear();
+                        vm.probe_snapshotted_ids.clear();
                     } else {
                         for (tbl, ts) in &c2_snap {
                             tbl.borrow_mut().restore(ts);
                         }
+                        for (tbl, ts) in vm.probe_col_snapshots.drain(..) {
+                            tbl.borrow_mut().restore(&ts);
+                        }
+                        vm.probe_snapshotted_ids.clear();
+                        vm.probe_snapshot_cols = false;
+                        vm.snapshot_target_chunk = None;
+                        let mut evicted_c2_pids: FxHashSet<ProtoId> = FxHashSet::default();
+                        vm.proto_cache.retain(|&cpid, rt| {
+                            if rt.borrow().chunk_id == c2_id {
+                                evicted_c2_pids.insert(cpid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !evicted_c2_pids.is_empty() {
+                            vm.xorshift_done
+                                .retain(|(cpid, _)| !evicted_c2_pids.contains(cpid));
+                        }
+                        vm.decrypted_consts.retain(|&(cid, _)| cid != c2_id);
+                        vm.const_pool_cache.retain(|&(cid, _, _), _| cid != c2_id);
                         for (brc, orig) in &c2_buf_snap {
                             *brc.borrow_mut() = orig.clone();
                         }
@@ -5190,6 +5850,18 @@ fn sync_cols_to_tables(
     }
 }
 
+fn dbg_cell_log(id: u64, msg: String) {
+    DBG_CELL_LOGS.with(|m| m.borrow_mut().entry(id).or_default().push(msg));
+}
+
+fn dbg_cell_get(id: u64) -> Vec<String> {
+    DBG_CELL_LOGS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default())
+}
+
+thread_local! {
+    static DBG_CELL_LOGS: RefCell<HashMap<u64, Vec<String>>> = RefCell::new(HashMap::new());
+}
+
 fn pack_vals_table(ev: &mut Evaluator, vals: Vec<Val>) -> Val {
     let id = ev.next_id();
     let mut tbl = LuaTable::new(id);
@@ -5305,6 +5977,15 @@ fn tmpl_ret_vals_reads_col(rv: &TmplReturnVals, col: u8) -> bool {
         TmplReturnVals::Pack(v) => tmpl_val_reads_col(v, col),
         TmplReturnVals::FixedPlusPack { fixed, pack_reg } => {
             fixed.iter().any(|v| tmpl_val_reads_col(v, col)) || tmpl_val_reads_col(pack_reg, col)
+        }
+        TmplReturnVals::RangePlusPack {
+            base,
+            fixed_count,
+            pack_reg,
+        } => {
+            tmpl_val_reads_col(base, col)
+                || tmpl_val_reads_col(fixed_count, col)
+                || tmpl_val_reads_col(pack_reg, col)
         }
     }
 }
@@ -6033,6 +6714,63 @@ mod tests {
             }
             Err((other, _)) => panic!("expected TamperDetected, got: {}", other),
             Ok(_) => panic!("unexpected Chunk-2 unpack without external LUAW_DATA key"),
+        }
+    }
+
+    #[test]
+    fn test_xorshift_self_patch_sync_outside_decrypted_slice() {
+        // XorshiftBlockDecrypt at pc=1 decrypts slice [4..7) and patches cols[0][1] = 999 (NOP).
+        // Because pc=1 lies outside [4..7), syncing both [s..e) and [pc..pc+1) is required so
+        // the backing LuaTable reflects the self-patched NOP opcode for subsequent static reads.
+        let mut cols: [Vec<i64>; 4] = [
+            vec![0, 70, 0, 0, 10, 20, 30], // col 0: op at pc=1, slice at 4..7
+            vec![0, 4, 0, 0, 1, 2, 3],     // col 1: start_col = 4
+            vec![0, 3, 0, 0, 4, 5, 6],     // col 2: len_col = 3
+            vec![0, 12345, 0, 0, 7, 8, 9], // col 3: seed
+        ];
+        let tbls: [Option<Rc<RefCell<LuaTable>>>; 4] = std::array::from_fn(|c| {
+            let t = Rc::new(RefCell::new(LuaTable::new(100 + c as u64)));
+            {
+                let mut tb = t.borrow_mut();
+                for (i, &v) in cols[c].iter().enumerate() {
+                    tb.raw_set_int(i as i64, Val::Num(v as f64));
+                }
+            }
+            Some(t)
+        });
+        let res = apply_xorshift29(
+            &mut cols,
+            1,
+            1,
+            0,
+            2,
+            0,
+            0,
+            crate::vm::SeedSource::Col(3),
+            &[(0, 0), (1, 7), (2, 14), (3, 21)],
+            0,
+            999,
+            [None, None, None],
+        );
+        let Ok((s, e)) = res else {
+            panic!("apply_xorshift29 failed: {:?}", res);
+        };
+        assert_eq!((s, e), (4, 7));
+        assert_eq!(cols[0][1], 999, "self-patch must overwrite cols[0][pc] with nop_val");
+
+        // Syncing only [s..e) leaves tbls[0][1] stale at 70; syncing [pc..pc+1) fixes it.
+        sync_cols_to_tables(&cols, &tbls, s, e);
+        if let Some(ref t0) = tbls[0] {
+            assert_eq!(t0.borrow().raw_get_int(1).as_i64(), Some(70));
+        }
+        sync_cols_to_tables(&cols, &tbls, 1, 2);
+        if let Some(ref t0) = tbls[0] {
+            assert_eq!(
+                t0.borrow().raw_get_int(1).as_i64(),
+                Some(999),
+                "sync_cols_to_tables(pc..pc+1) must propagate self-patched NOP into LuaTable"
+            );
+            assert_eq!(t0.borrow().raw_get_int(4).as_i64(), Some(cols[0][4]));
         }
     }
 }
