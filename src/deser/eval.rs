@@ -104,6 +104,14 @@ pub trait EvalHost {
 
     fn get_global(&mut self, ev: &mut Evaluator, name: &str) -> Option<Val>;
 
+    /// Optional global write hook (default `false` preserves strict Stage-2 sandbox halting).
+    fn set_global(&mut self, _ev: &mut Evaluator, _name: &str, _val: Val) -> bool {
+        false
+    }
+
+    /// Optional callback invoked when `loadstring(src)` is permitted by `allow_loadstring()`.
+    fn on_loadstring(&mut self, _src: &[u8]) {}
+
     /// Optional permissive-probe proxy value. When set (dynamic closure-discovery probe),
     /// indexing/calling missing nil values resolves to this callable/indexable proxy instead
     /// of aborting the probe run.
@@ -289,6 +297,10 @@ impl Evaluator {
         let id = self.next_obj_id;
         self.next_obj_id += 1;
         id
+    }
+
+    pub fn get_builtin_global(&self, name: &str) -> Option<Val> {
+        self.globals.get(name).cloned()
     }
 
     pub fn new_table_val(&mut self) -> Val {
@@ -960,6 +972,7 @@ impl Evaluator {
                 // Evaluate target bases/keys and RHS values before writing (exact Lua multi-assign swap!)
                 enum ResolvedTarget {
                     Local(Rc<RefCell<Val>>),
+                    Global(String),
                     Index(Val, Val),
                 }
                 let mut resolved = Vec::with_capacity(targets.len());
@@ -968,6 +981,8 @@ impl Evaluator {
                         Expr::Ident(name) => {
                             if let Some(cell) = frame.get_slot(name) {
                                 resolved.push(ResolvedTarget::Local(cell));
+                            } else if host.is_some() {
+                                resolved.push(ResolvedTarget::Global(name.clone()));
                             } else {
                                 return Err(EvalError::EnvAccessAttempt(format!(
                                     "assign to global '{}'",
@@ -995,6 +1010,17 @@ impl Evaluator {
                     let v = vals.get(i).cloned().unwrap_or(Val::Nil);
                     match tgt {
                         ResolvedTarget::Local(cell) => *cell.borrow_mut() = v,
+                        ResolvedTarget::Global(name) => {
+                            let handled = host
+                                .as_deref_mut()
+                                .map_or(false, |h| h.set_global(self, &name, v));
+                            if !handled {
+                                return Err(EvalError::EnvAccessAttempt(format!(
+                                    "assign to global '{}'",
+                                    name
+                                )));
+                            }
+                        }
                         ResolvedTarget::Index(b, k) => {
                             self.index_set_hosted(b, k, v, host.as_deref_mut())?
                         }

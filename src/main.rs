@@ -41,6 +41,8 @@ struct CliArgs {
     no_unpack: bool,
     no_precheck: bool,
     script_key: Option<String>,
+    smc_patch: bool,
+    smc_handler: Option<PathBuf>,
     jobs: usize,
     stats: bool,
     progress: bool,
@@ -48,7 +50,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: luraph_deobf <input.lua|dir> [-o <out_file|out_dir>] [--dump-stage2] [--dump-disasm] [--dump-ir] [--keep-bootstrap] [--no-unpack] [--no-precheck] [--script-key KEY] [--jobs N] [--stats] [--progress]"
+        "Usage: luraph_deobf <input.lua|dir> [-o <out_file|out_dir>] [--dump-stage2] [--dump-disasm] [--dump-ir] [--keep-bootstrap] [--no-unpack] [--no-precheck] [--script-key KEY] [--smc-patch] [--smc-handler FILE] [--jobs N] [--stats] [--progress]"
     );
 }
 
@@ -68,6 +70,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut no_unpack = false;
     let mut no_precheck = false;
     let mut script_key: Option<String> = None;
+    let mut smc_patch = false;
+    let mut smc_handler: Option<PathBuf> = None;
     let mut jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -96,6 +100,14 @@ fn parse_args() -> Result<CliArgs, String> {
                     return Err("missing key after --script-key".into());
                 }
                 script_key = Some(args[i].clone());
+            }
+            "--smc-patch" => smc_patch = true,
+            "--smc-handler" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing file path after --smc-handler".into());
+                }
+                smc_handler = Some(PathBuf::from(&args[i]));
             }
             "-j" | "--jobs" => {
                 i += 1;
@@ -134,6 +146,8 @@ fn parse_args() -> Result<CliArgs, String> {
         no_unpack,
         no_precheck,
         script_key,
+        smc_patch,
+        smc_handler,
         jobs,
         stats,
         progress: progress_flag,
@@ -571,13 +585,43 @@ fn process_one(idx: usize, path: &Path, cli: &CliArgs, is_dir_mode: bool) -> Fil
         stdout_payload: None,
     };
 
-    let bytes = match fs::read(path) {
+    let raw_bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
             res.diag = format!("read error: {}", e);
             res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             return res;
         }
+    };
+    let smc_handler_bytes = match cli.smc_handler {
+        Some(ref hp) => match fs::read(hp) {
+            Ok(hb) => Some(hb),
+            Err(e) => {
+                res.diag = format!("smc handler read error: {}", e);
+                res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                return res;
+            }
+        },
+        None => None,
+    };
+    let bytes = if smc_handler_bytes.is_some()
+        || raw_bytes
+            .windows(10)
+            .take(200_000)
+            .any(|w| w == b"local smc=")
+    {
+        match luraph_deobf::smc_patch::patch_junkie_smc(&raw_bytes, smc_handler_bytes.as_deref()) {
+            Ok(patched) if patched.had_smc => patched.patched_source,
+            Ok(_) => raw_bytes,
+            Err(e) if smc_handler_bytes.is_some() => {
+                res.diag = format!("SMC patch error: {}", e);
+                res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                return res;
+            }
+            Err(_) => raw_bytes,
+        }
+    } else {
+        raw_bytes
     };
     luraph_deobf::vm_exec::roblox_env::set_builtin_game_id(builtin_profile_game_id(&fname, &bytes));
     let allow_precheck = !cli.no_precheck && env::var("LURAPH_NO_PRECHECK").is_err();
@@ -985,6 +1029,84 @@ fn main() {
     };
     if cli.progress {
         progress::enable();
+    }
+    if cli.smc_patch {
+        if !cli.input.is_file() {
+            eprintln!("error: --smc-patch requires a single input file");
+            std::process::exit(1);
+        }
+        let t0 = Instant::now();
+        progress::emit(10, "Reading Junkie payload & handler");
+        let payload_bytes = match fs::read(&cli.input) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error reading '{}': {}", cli.input.display(), e);
+                std::process::exit(1);
+            }
+        };
+        let handler_bytes = match cli.smc_handler {
+            Some(ref hp) => match fs::read(hp) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("error reading handler '{}': {}", hp.display(), e);
+                    std::process::exit(1);
+                }
+            },
+            None => None,
+        };
+        progress::emit(30, "Decoding & inlining SMC handlers");
+        let patched = match luraph_deobf::smc_patch::patch_junkie_smc(
+            &payload_bytes,
+            handler_bytes.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ERROR SMC_PATCH {}: {}", cli.input.display(), e);
+                std::process::exit(1);
+            }
+        };
+        progress::emit(90, "Writing SMC-patched Lua");
+        if let Some(ref out_path) = cli.output {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        eprintln!("error creating dir '{}': {}", parent.display(), e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if let Err(e) = fs::write(out_path, &patched.patched_source) {
+                eprintln!("error writing '{}': {}", out_path.display(), e);
+                std::process::exit(1);
+            }
+        } else {
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            if let Err(e) = stdout.write_all(&patched.patched_source) {
+                eprintln!("stdout write error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        progress::emit(100, "Complete");
+        if cli.stats {
+            let fname = cli
+                .input
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| cli.input.display().to_string());
+            eprintln!(
+                "SMC_PATCH {:<36} had_smc={} handlers={} calls={} aliases={} decoded_handler={} bytes={} reparse=OK {}ms",
+                fname,
+                if patched.had_smc { "Y" } else { "N" },
+                patched.handler_count,
+                patched.calls_patched,
+                patched.aliases.len(),
+                patched.decoded_handler_bytes,
+                patched.patched_source.len(),
+                t0.elapsed().as_millis()
+            );
+        }
+        return;
     }
     let start = Instant::now();
     let is_dir_mode = cli.input.is_dir();

@@ -123,8 +123,7 @@ pub fn optimize_func_with(
         return;
     }
     // Collect open-captured registers before any dead closure ops can be removed
-    let (captured_open_read, captured_open_mut) =
-        collect_captured_open_regs(func, mutated_upvals);
+    let (captured_open_read, _) = collect_captured_open_regs(func, mutated_upvals);
 
     // Pass 1: Strip pure VM scaffolding ops
     for bb in &mut func.blocks {
@@ -157,9 +156,9 @@ pub fn optimize_func_with(
     for _ in 0..5 {
         let mut changed = false;
         changed |= fuse_method_calls(func);
-        changed |= forward_dataflow_prop(func, &captured_open_mut);
+        changed |= forward_dataflow_prop(func, mutated_upvals);
         changed |= fuse_method_calls(func);
-        changed |= thread_constant_branches(func, &captured_open_mut);
+        changed |= thread_constant_branches(func, mutated_upvals);
         changed |= simplify_cfg(func);
         changed |= backward_liveness_dse(func, &captured_open_read);
         changed |= eliminate_dead_local_tables(func, &captured_open_read);
@@ -178,6 +177,30 @@ pub fn optimize_func_with(
     }
 }
 
+fn collect_closure_mut_open_regs(
+    proto_id: ProtoId,
+    upvals: &[UpvalCaptureSpec],
+    mutated_upvals: Option<&HashMap<ProtoId, HashSet<u32>>>,
+    out: &mut HashSet<u32>,
+) {
+    let child_mut = mutated_upvals.and_then(|m| m.get(&proto_id));
+    for (slot_idx, uv) in upvals.iter().enumerate() {
+        if let UpvalCaptureSpec::OpenReg(r) = uv {
+            let is_mutated = match child_mut {
+                None if mutated_upvals.is_none() => true,
+                None => false,
+                Some(set) => {
+                    let s1 = (slot_idx as u32) + 1;
+                    set.contains(&s1)
+                }
+            };
+            if is_mutated {
+                out.insert(*r);
+            }
+        }
+    }
+}
+
 fn collect_captured_open_regs(
     func: &IrFunc,
     mutated_upvals: Option<&HashMap<ProtoId, HashSet<u32>>>,
@@ -190,27 +213,77 @@ fn collect_captured_open_regs(
                 proto_id, upvals, ..
             } = op
             {
-                let child_mut = mutated_upvals.and_then(|m| m.get(proto_id));
-                for (slot_idx, uv) in upvals.iter().enumerate() {
+                for uv in upvals {
                     if let UpvalCaptureSpec::OpenReg(r) = uv {
                         read_regs.insert(*r);
-                        let is_mutated = match child_mut {
-                            None if mutated_upvals.is_none() => true,
-                            None => false,
-                            Some(set) => {
-                                let s1 = (slot_idx as u32) + 1;
-                                set.contains(&s1)
-                            }
-                        };
-                        if is_mutated {
-                            mut_regs.insert(*r);
-                        }
                     }
                 }
+                collect_closure_mut_open_regs(*proto_id, upvals, mutated_upvals, &mut mut_regs);
             }
         }
     }
     (read_regs, mut_regs)
+}
+
+/// Flow-sensitive forward reachability of registers that have been captured as a mutated
+/// `OpenReg(r)` by at least one `NewClosure` along some path from `func.entry` to block `b`.
+/// A call executed before any such `NewClosure` can reach it cannot mutate `r` via open upvalues.
+fn compute_active_open_mut(
+    func: &IrFunc,
+    mutated_upvals: Option<&HashMap<ProtoId, HashSet<u32>>>,
+) -> Vec<HashSet<u32>> {
+    let n = func.blocks.len();
+    let mut block_gen: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+    let mut any_gen = false;
+    for bb in &func.blocks {
+        for (_, op) in &bb.ops {
+            if let IrOp::NewClosure {
+                proto_id, upvals, ..
+            } = op
+            {
+                let before = block_gen[bb.id].len();
+                collect_closure_mut_open_regs(
+                    *proto_id,
+                    upvals,
+                    mutated_upvals,
+                    &mut block_gen[bb.id],
+                );
+                if block_gen[bb.id].len() > before {
+                    any_gen = true;
+                }
+            }
+        }
+    }
+    let mut in_sets: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+    if !any_gen {
+        return in_sets;
+    }
+    let (rpo, preds) = compute_rpo_and_preds(func);
+    let mut out_sets: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+    loop {
+        let mut changed = false;
+        for &b in &rpo {
+            let prev_in_len = in_sets[b].len();
+            for &p in &preds[b] {
+                if !out_sets[p].is_empty() {
+                    let p_regs: Vec<u32> = out_sets[p].iter().copied().collect();
+                    in_sets[b].extend(p_regs);
+                }
+            }
+            let prev_out_len = out_sets[b].len();
+            if in_sets[b].len() > prev_in_len || prev_out_len < in_sets[b].len() + block_gen[b].len() {
+                out_sets[b].extend(in_sets[b].iter().copied());
+                out_sets[b].extend(block_gen[b].iter().copied());
+                if out_sets[b].len() > prev_out_len {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    in_sets
 }
 
 fn func_has_dyn_reg(func: &IrFunc) -> bool {
@@ -759,6 +832,7 @@ fn val_refs_reg(v: &IrVal, r: u32) -> bool {
 enum KnownVal {
     Const(ConstVal),
     Copy(u32),
+    Truthy,
 }
 
 fn const_val_eq(a: &ConstVal, b: &ConstVal) -> bool {
@@ -780,7 +854,38 @@ fn known_eq(a: &KnownVal, b: &KnownVal) -> bool {
     match (a, b) {
         (KnownVal::Const(x), KnownVal::Const(y)) => const_val_eq(x, y),
         (KnownVal::Copy(x), KnownVal::Copy(y)) => x == y,
+        (KnownVal::Truthy, KnownVal::Truthy) => true,
         _ => false,
+    }
+}
+
+fn const_truthiness(c: &ConstVal) -> Option<bool> {
+    match c {
+        ConstVal::Nil | ConstVal::Bool(false) => Some(false),
+        ConstVal::Bool(true)
+        | ConstVal::Num(_)
+        | ConstVal::Str(_)
+        | ConstVal::ProtoRef(_) => Some(true),
+        _ => None,
+    }
+}
+
+fn resolve_truthiness(val: &IrVal, env: &HashMap<u32, KnownVal>) -> Option<bool> {
+    match val {
+        IrVal::Const(c) => const_truthiness(c),
+        IrVal::Reg(r) => {
+            let mut cur = *r;
+            for _ in 0..8 {
+                match env.get(&cur) {
+                    Some(KnownVal::Const(c)) => return const_truthiness(c),
+                    Some(KnownVal::Truthy) => return Some(true),
+                    Some(KnownVal::Copy(s)) if *s != cur => cur = *s,
+                    _ => return None,
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -1005,7 +1110,8 @@ fn transfer_op(
     op: &IrOp,
     env: &mut HashMap<u32, KnownVal>,
     gmut: &GlobalMutationInfo,
-    captured_open: &HashSet<u32>,
+    active_open: &mut HashSet<u32>,
+    mutated_upvals: Option<&HashMap<ProtoId, HashSet<u32>>>,
 ) {
     match op {
         IrOp::Move { dst, src } => {
@@ -1086,8 +1192,15 @@ fn transfer_op(
                 IrVal::Reg(r) => resolve_known(*r, env).unwrap_or_else(|| IrVal::Reg(*r)),
                 other => other.clone(),
             };
+            let known_not = if *uop == IrUnOp::Not {
+                resolve_truthiness(&vv, env).map(|t| ConstVal::Bool(!t))
+            } else {
+                None
+            };
             invalidate_reg(env, d);
-            if let IrVal::Const(a) = &vv {
+            if let Some(c) = known_not {
+                env.insert(d, KnownVal::Const(c));
+            } else if let IrVal::Const(a) = &vv {
                 if let Some(c) = fold_const_unop(*uop, a) {
                     env.insert(d, KnownVal::Const(c));
                 }
@@ -1108,7 +1221,7 @@ fn transfer_op(
                 }
             }
             if !is_pure_builtin(*builtin) {
-                invalidate_captured_open(env, captured_open);
+                invalidate_captured_open(env, active_open);
             }
         }
         IrOp::NewClosure {
@@ -1120,14 +1233,22 @@ fn transfer_op(
             invalidate_reg(env, d);
             // Only zero-upvalue closures can safely propagate as a bare hoisted `ProtoRef`;
             // closures capturing upvalues must stay at their `NewClosure` site so codegen
-            // binds their lexical captures!
+            // binds their lexical captures, while still recording guaranteed Luau truthiness.
             if upvals.is_empty() {
                 env.insert(d, KnownVal::Const(ConstVal::ProtoRef(*proto_id)));
+            } else {
+                env.insert(d, KnownVal::Truthy);
+                collect_closure_mut_open_regs(*proto_id, upvals, mutated_upvals, active_open);
             }
+        }
+        IrOp::NewTable { dst, .. } => {
+            let d = *dst;
+            invalidate_reg(env, d);
+            env.insert(d, KnownVal::Truthy);
         }
         IrOp::Call { .. } | IrOp::MethodCall { .. } => {
             for_each_op_written_reg(op, |w| invalidate_reg(env, w));
-            invalidate_captured_open(env, captured_open);
+            invalidate_captured_open(env, active_open);
         }
         IrOp::MoveDyn { .. } => {
             env.clear();
@@ -1139,8 +1260,17 @@ fn transfer_op(
 }
 
 fn invalidate_reg(env: &mut HashMap<u32, KnownVal>, r: u32) {
+    let was_truthy = matches!(env.get(&r), Some(KnownVal::Truthy));
     env.remove(&r);
-    env.retain(|_, v| !matches!(v, KnownVal::Copy(s) if *s == r));
+    if was_truthy {
+        for v in env.values_mut() {
+            if matches!(v, KnownVal::Copy(s) if *s == r) {
+                *v = KnownVal::Truthy;
+            }
+        }
+    } else {
+        env.retain(|_, v| !matches!(v, KnownVal::Copy(s) if *s == r));
+    }
 }
 
 /// Loop terminators write their loop variables at the end of the block (on the back-edge).
@@ -1208,7 +1338,8 @@ fn intersect_preds(
 fn compute_forward_states(
     func: &IrFunc,
     gmut: &GlobalMutationInfo,
-    captured_open: &HashSet<u32>,
+    active_open_in: &[HashSet<u32>],
+    mutated_upvals: Option<&HashMap<ProtoId, HashSet<u32>>>,
 ) -> (Vec<HashMap<u32, KnownVal>>, Vec<HashMap<u32, KnownVal>>) {
     let n = func.blocks.len();
     let (rpo, preds) = compute_rpo_and_preds(func);
@@ -1224,7 +1355,7 @@ fn compute_forward_states(
     let entry_seed = build_entry_nil_seed(func);
 
     let mut converged = false;
-    for _pass in 0..8 {
+    for _pass in 0..16 {
         let mut any_changed = false;
         for &b in &rpo {
             let new_in = if b == func.entry {
@@ -1256,8 +1387,9 @@ fn compute_forward_states(
             in_states[b] = filtered_in.clone();
 
             let mut cur = filtered_in;
+            let mut active = active_open_in[b].clone();
             for (_, op) in &func.blocks[b].ops {
-                transfer_op(op, &mut cur, gmut, captured_open);
+                transfer_op(op, &mut cur, gmut, &mut active, mutated_upvals);
             }
             kill_term_writes(&func.blocks[b].term, &mut cur);
             let changed = match &out_states[b] {
@@ -1284,8 +1416,9 @@ fn compute_forward_states(
         let mut fallback_out = vec![HashMap::new(); n];
         for &b in &rpo {
             let mut cur = empty_in[b].clone();
+            let mut active = active_open_in[b].clone();
             for (_, op) in &func.blocks[b].ops {
-                transfer_op(op, &mut cur, gmut, captured_open);
+                transfer_op(op, &mut cur, gmut, &mut active, mutated_upvals);
             }
             kill_term_writes(&func.blocks[b].term, &mut cur);
             fallback_out[b] = cur;
@@ -1345,19 +1478,24 @@ fn build_entry_nil_seed(func: &IrFunc) -> HashMap<u32, KnownVal> {
     seed
 }
 
-fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> bool {
+fn forward_dataflow_prop(
+    func: &mut IrFunc,
+    mutated_upvals: Option<&HashMap<ProtoId, HashSet<u32>>>,
+) -> bool {
     let gmut = collect_global_mutations(func);
     let has_dyn = func_has_dyn_reg(func);
+    let active_open_in = compute_active_open_mut(func, mutated_upvals);
     let (in_states, _) = if has_dyn {
         (vec![HashMap::new(); func.blocks.len()], Vec::new())
     } else {
-        compute_forward_states(func, &gmut, captured_open)
+        compute_forward_states(func, &gmut, &active_open_in, mutated_upvals)
     };
 
     let mut changed = false;
 
     for b in 0..func.blocks.len() {
         let mut env = in_states[b].clone();
+        let mut active = active_open_in[b].clone();
         let bb = &mut func.blocks[b];
 
         for (_, op) in &mut bb.ops {
@@ -1461,6 +1599,14 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
                 }),
                 IrOp::UnOp {
                     dst,
+                    op: IrUnOp::Not,
+                    val,
+                } => resolve_truthiness(val, &env).map(|t| IrOp::Move {
+                    dst: *dst,
+                    src: IrVal::Const(ConstVal::Bool(!t)),
+                }),
+                IrOp::UnOp {
+                    dst,
                     op: uop,
                     val: IrVal::Const(a),
                 } => fold_const_unop(*uop, a).map(|c| IrOp::Move {
@@ -1499,7 +1645,7 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
                 changed = true;
             }
 
-            transfer_op(op, &mut env, &gmut, captured_open);
+            transfer_op(op, &mut env, &gmut, &mut active, mutated_upvals);
         }
 
         // Remove any newly introduced Nops or self-moves `Move { dst: r, src: Reg(r) }`
@@ -1520,7 +1666,12 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
             else_bb,
         } = &bb.term
         {
-            if let Some(res) = fold_const_cond(cond) {
+            let folded = fold_const_cond(cond).or_else(|| match cond {
+                IrCond::Truthy(v) => resolve_truthiness(v, &env),
+                IrCond::Falsy(v) => resolve_truthiness(v, &env).map(|t| !t),
+                _ => None,
+            });
+            if let Some(res) = folded {
                 let tgt = if res { *then_bb } else { *else_bb };
                 bb.term = Terminator::Jump(tgt);
                 term_changed = true;
@@ -1538,7 +1689,10 @@ fn forward_dataflow_prop(func: &mut IrFunc, captured_open: &HashSet<u32>) -> boo
 /// If block `A` jumps to a pure dispatch block `H` (`H.ops.len() <= 6`, all pure ops) and
 /// `A`'s known end-state statically resolves `H`'s terminator to a concrete successor `T`,
 /// retarget `A`'s edge directly to `T`!
-fn thread_constant_branches(func: &mut IrFunc, captured_open: &HashSet<u32>) -> bool {
+fn thread_constant_branches(
+    func: &mut IrFunc,
+    mutated_upvals: Option<&HashMap<ProtoId, HashSet<u32>>>,
+) -> bool {
     if func_has_dyn_reg(func) || func.blocks.len() < 2 {
         return false;
     }
@@ -1564,13 +1718,15 @@ fn thread_constant_branches(func: &mut IrFunc, captured_open: &HashSet<u32>) -> 
         return false;
     }
     let gmut = collect_global_mutations(func);
-    let (_, out_states) = compute_forward_states(func, &gmut, captured_open);
+    let active_open_in = compute_active_open_mut(func, mutated_upvals);
+    let (_, out_states) = compute_forward_states(func, &gmut, &active_open_in, mutated_upvals);
 
     let eval_dispatch = |start_bb: BlockId,
                          base_env: &HashMap<u32, KnownVal>|
      -> Option<BlockId> {
         let mut cur_bb = start_bb;
         let mut env = base_env.clone();
+        let mut empty_active = HashSet::new();
         let mut threaded = None;
         for _hop in 0..4 {
             if cur_bb >= func.blocks.len() || !is_pure_dispatch[cur_bb] {
@@ -1578,7 +1734,7 @@ fn thread_constant_branches(func: &mut IrFunc, captured_open: &HashSet<u32>) -> 
             }
             let h = &func.blocks[cur_bb];
             for (_, op) in &h.ops {
-                transfer_op(op, &mut env, &gmut, captured_open);
+                transfer_op(op, &mut env, &gmut, &mut empty_active, mutated_upvals);
             }
             let next_tgt = match &h.term {
                 Terminator::CondJump {
@@ -1596,7 +1752,11 @@ fn thread_constant_branches(func: &mut IrFunc, captured_open: &HashSet<u32>) -> 
                             subst_val(rhs, &env);
                         }
                     }
-                    let res = fold_const_cond(&c)?;
+                    let res = fold_const_cond(&c).or_else(|| match &c {
+                        IrCond::Truthy(v) => resolve_truthiness(v, &env),
+                        IrCond::Falsy(v) => resolve_truthiness(v, &env).map(|t| !t),
+                        _ => None,
+                    })?;
                     if res { *then_bb } else { *else_bb }
                 }
                 Terminator::IndirectJump { reg, targets } => {
@@ -3147,5 +3307,148 @@ fn rewrite_term_reads<F: Fn(u32) -> u32>(term: &mut Terminator, f: &F) {
         }
         Terminator::IndirectJump { reg, .. } => *reg = f(*reg),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BasicBlock, IrFunc};
+
+    #[test]
+    fn flow_sensitive_open_upval_folds_truthy_closure_double_not() {
+        // bb0: r13 = NewClosure(proto=10, upvals=[CopyReg(1)]); Call(r13); CondJump(r11 -> bb1, bb2)
+        // bb1: r10 = not r13; r10 = not r10; CondJump(r10 -> bb3, bb4)
+        // bb2: r14 = NewClosure(proto=20, upvals=[OpenReg(13)]); Return(Empty)
+        // bb3: Return(Fixed([Const(1)]))
+        // bb4: Return(Fixed([Const(2)]))
+        // Even though bb2 captures OpenReg(13) as a mutated upvalue, bb2 cannot reach bb0/bb1,
+        // so r13 stays KnownVal::Truthy at bb1 and `not (not r13)` folds bb1 -> Jump(bb3).
+        let mut func = IrFunc {
+            proto_id: 1,
+            name: "test".into(),
+            num_params: 0,
+            is_vararg: false,
+            num_upvals: 0,
+            is_bootstrap: false,
+            is_native_jit: false,
+            entry: 0,
+            total_instrs_lifted: 0,
+            unlifted_instrs: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    start_pc: 0,
+                    disp_id: 0,
+                    ops: vec![
+                        (
+                            0,
+                            IrOp::NewClosure {
+                                dst: 13,
+                                proto_id: 10,
+                                upvals: vec![UpvalCaptureSpec::CopyReg(1)],
+                            },
+                        ),
+                        (
+                            1,
+                            IrOp::Call {
+                                func: IrVal::Reg(13),
+                                args: CallArgs::Fixed(vec![]),
+                                rets: CallRets::Single(11),
+                            },
+                        ),
+                    ],
+                    term: Terminator::CondJump {
+                        cond: IrCond::Truthy(IrVal::Reg(11)),
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    start_pc: 10,
+                    disp_id: 0,
+                    ops: vec![
+                        (
+                            10,
+                            IrOp::UnOp {
+                                dst: 10,
+                                op: IrUnOp::Not,
+                                val: IrVal::Reg(13),
+                            },
+                        ),
+                        (
+                            11,
+                            IrOp::UnOp {
+                                dst: 10,
+                                op: IrUnOp::Not,
+                                val: IrVal::Reg(10),
+                            },
+                        ),
+                    ],
+                    term: Terminator::CondJump {
+                        cond: IrCond::Truthy(IrVal::Reg(10)),
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    start_pc: 20,
+                    disp_id: 0,
+                    ops: vec![(
+                        20,
+                        IrOp::NewClosure {
+                            dst: 14,
+                            proto_id: 20,
+                            upvals: vec![UpvalCaptureSpec::OpenReg(13)],
+                        },
+                    )],
+                    term: Terminator::Return(ReturnVals::Empty),
+                },
+                BasicBlock {
+                    id: 3,
+                    start_pc: 30,
+                    disp_id: 0,
+                    ops: vec![],
+                    term: Terminator::Return(ReturnVals::Fixed(vec![IrVal::Const(ConstVal::Num(
+                        1.0,
+                    ))])),
+                },
+                BasicBlock {
+                    id: 4,
+                    start_pc: 40,
+                    disp_id: 0,
+                    ops: vec![],
+                    term: Terminator::Return(ReturnVals::Fixed(vec![IrVal::Const(ConstVal::Num(
+                        2.0,
+                    ))])),
+                },
+            ],
+        };
+        let mut mutated: HashMap<ProtoId, HashSet<u32>> = HashMap::new();
+        let mut s20 = HashSet::new();
+        s20.insert(1);
+        mutated.insert(20, s20);
+
+        optimize_func_with(&mut func, Some(&mutated));
+
+        // bb4 (`return 2`) must be unreachable and pruned; only `return 1` survives on the true path.
+        let has_ret2 = func.blocks.iter().any(|bb| {
+            matches!(
+                &bb.term,
+                Terminator::Return(ReturnVals::Fixed(vs))
+                    if matches!(vs.first(), Some(IrVal::Const(ConstVal::Num(n))) if *n == 2.0)
+            )
+        });
+        assert!(!has_ret2, "opaque-false dead edge to return 2 should be pruned");
+        let has_ret1 = func.blocks.iter().any(|bb| {
+            matches!(
+                &bb.term,
+                Terminator::Return(ReturnVals::Fixed(vs))
+                    if matches!(vs.first(), Some(IrVal::Const(ConstVal::Num(n))) if *n == 1.0)
+            )
+        });
+        assert!(has_ret1, "taken true edge to return 1 must remain");
     }
 }

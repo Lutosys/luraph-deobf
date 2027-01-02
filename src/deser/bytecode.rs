@@ -2201,10 +2201,15 @@ fn run_bc_loop<'h>(
                 if let Some(Some(cell)) = resolved_upvals.get(i) {
                     *cell.borrow_mut() = v;
                 } else {
-                    return Err(EvalError::EnvAccessAttempt(format!(
-                        "assign to global '{}'",
-                        cf.free_names[i]
-                    )));
+                    let handled = host
+                        .as_deref_mut()
+                        .map_or(false, |h| h.set_global(ev, &cf.free_names[i], v));
+                    if !handled {
+                        return Err(EvalError::EnvAccessAttempt(format!(
+                            "assign to global '{}'",
+                            cf.free_names[i]
+                        )));
+                    }
                 }
                 pc += 1;
             }

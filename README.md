@@ -4,6 +4,7 @@ Pure-Rust static deobfuscator and devirtualizer for **Luraph Obfuscator v15.2** 
 
 ## Features
 
+- **Junkie v3 SMC Patcher (`src/smc_patch.rs`)**: Pure-Rust decoder and static state-machine unroller for Junkie v3 offloaded SMC handler tables (`--smc-patch` / `--smc-handler`), inlining all `smc[k](...)` calls back into standalone Luraph v15.2 Luau with built-in Luau reparse verification.
 - **Stage 1 (`src/stage1/`)**: Strict Luau lexer/parser and custom LZMA unpacker for Stage-1 compressed payloads, standalone VM detection, and uncompressed Stage-2 scripts.
 - **Stage 2 (`src/deser/`)**: Sandboxed pure-data Luau deserializer extracting VM proto tables, constant pools, upvalue wiring, and `LPH_JIT` native functions.
 - **Stage 2.5 (`src/vm_exec/`)**: Stackless Chunk-1 bootstrap unpacker with a deterministic Roblox/Luau environment (`Path2D`, `Instance`, `Enum`, `Vector3`, `CFrame`, `UDim2`, `Random`, `SharedTable`, `utf8.nfcnormalize`/`nfdnormalize`, `coroutine`, `pcall`/`xpcall`). Library calls stay offline by default (`ALLOW_PRECHECK_HTTP=false`). The CLI supports `api.jnkie.com` precheck and Chunk #2 continuation using `--script-key <KEY>` / `LURAPH_SCRIPT_KEY` (default `"KEYLESS"`), disabled via `--no-precheck` / `LURAPH_NO_PRECHECK=1`.
@@ -74,6 +75,8 @@ Deobfuscate an entire directory of `.lua` / `.luau` scripts in parallel:
 | `--no-unpack` | Skip Stage-2.5 Chunk-2 unpacking and lift Chunk #1 directly. |
 | `--script-key <KEY>` | Script key for `api.jnkie.com` loaders (defaults to `KEYLESS`; also reads `LURAPH_SCRIPT_KEY`). |
 | `--no-precheck` | Disable remote `api.jnkie.com` precheck requests (offline mode; also reads `LURAPH_NO_PRECHECK=1`). |
+| `--smc-patch` | Decode a Junkie v3 SMC handler table and emit the standalone SMC-patched Luraph v15.2 script without running full devirtualization. |
+| `--smc-handler <FILE>` | Provide the decoded Junkie v3 handler chunk (`handler.lua`) alongside a Junkie v3 payload (`code.lua`) for `--smc-patch` or full deobfuscation. |
 | `--progress` | Emit machine-readable `@@PROGRESS <pct> <stage>` lines on stderr. |
 | `--dump-stage2` | Print the Stage-1 LZMA-unpacked Stage-2 Luau VM wrapper to stdout and exit (single-file mode without `-o`), or write a `<stem>.stage2.luau` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |
 | `--dump-disasm` | Print lifted pre-optimization IR basic blocks and instructions to stdout and exit (single-file mode without `-o`), or write a `<stem>.disasm.txt` sidecar alongside the deobfuscated `.luau` output when `-o` is provided. |
@@ -110,5 +113,6 @@ src/
 ├── structurer/        # Dominators, natural loops, region structurer & cleanup
 ├── codegen/           # Precedence-aware Luau emitter & static ISA reports
 ├── roblox_api.rs      # Roblox class/member/event metadata tables
-└── roblox_enums.rs    # Roblox Enum item lookup tables
+├── roblox_enums.rs    # Roblox Enum item lookup tables
+└── smc_patch.rs       # Junkie v3 SMC handler decoder & static state-machine inliner
 ```

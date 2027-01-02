@@ -32,6 +32,91 @@ const MAX_VM_STEPS: u64 = u64::MAX;
 const SELF_WIPE_THRESHOLD: u32 = 256;
 const SELF_WIPE_ERR_PREFIX: &str = "anti-dump self-destruct trap: ";
 
+fn dbg_in_step_range(step: u64) -> bool {
+    static DBG_STEP_RANGE: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    match *DBG_STEP_RANGE.get_or_init(|| {
+        std::env::var("LURAPH_DBG_STEP_RANGE").ok().and_then(|s| {
+            let (a, b) = s.split_once("..")?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+    }) {
+        Some((lo, hi)) => step >= lo && step <= hi,
+        None => false,
+    }
+}
+
+fn dbg_val_short(v: &Val) -> String {
+    match v {
+        Val::Nil => "nil".into(),
+        Val::Bool(b) => format!("bool({})", b),
+        Val::Num(n) => format!("num({})", n),
+        Val::Str(s) => format!(
+            "str({:?})",
+            String::from_utf8_lossy(&s[..s.len().min(48)])
+        ),
+        Val::Userdata(id, ty, _) => format!("ud({}#{})", ty, id),
+        Val::HostFn(id, n) => format!("hostfn({}#{})", n, id),
+        Val::Builtin(b) => format!("builtin({:?})", b),
+        Val::Roblox(r) => format!("rbx({:?})", r),
+        Val::Table(t) => format!("tbl(#{}, arr={})", t.borrow().id, t.borrow().array.len()),
+        Val::Closure(c) => format!("clos(#{})", c.id),
+        other => other.type_name().to_string(),
+    }
+}
+
+/// Roblox `BindableFunction:Invoke` crosses the Luau/Reflection Variant boundary:
+/// tables are deep-copied (without metatables), buffers are cloned by value,
+/// Lua functions are dropped (`nil`), and Instance/primitive values keep identity/value.
+fn deep_copy_bindable_val(
+    ev: &mut Evaluator,
+    val: &Val,
+    ancestors: &mut Vec<u64>,
+    depth: usize,
+) -> Val {
+    match val {
+        Val::Table(t) => {
+            let tid = t.borrow().id;
+            if depth >= 64 || ancestors.contains(&tid) {
+                return Val::Nil;
+            }
+            ancestors.push(tid);
+            let (arr_snap, ent_snap): (Vec<Val>, Vec<(Val, Val)>) = {
+                let tb = t.borrow();
+                let a = tb.array.clone();
+                let e = tb
+                    .entries
+                    .iter()
+                    .filter(|(_, _, v)| !matches!(v, Val::Nil))
+                    .map(|(_, k, v)| (k.clone(), v.clone()))
+                    .collect();
+                (a, e)
+            };
+            let new_id = ev.next_id();
+            let mut new_tbl = LuaTable::new(new_id);
+            for (idx, v) in arr_snap.iter().enumerate() {
+                if !matches!(v, Val::Nil) {
+                    let cv = deep_copy_bindable_val(ev, v, ancestors, depth + 1);
+                    if !matches!(cv, Val::Nil) {
+                        let _ = new_tbl.raw_set(Val::Num((idx + 1) as f64), cv);
+                    }
+                }
+            }
+            for (k, v) in &ent_snap {
+                let ck = deep_copy_bindable_val(ev, k, ancestors, depth + 1);
+                let cv = deep_copy_bindable_val(ev, v, ancestors, depth + 1);
+                if !matches!(ck, Val::Nil) && !matches!(cv, Val::Nil) {
+                    let _ = new_tbl.raw_set(ck, cv);
+                }
+            }
+            ancestors.pop();
+            Val::Table(Rc::new(RefCell::new(new_tbl)))
+        }
+        Val::Buf(_, b) => Val::Buf(ev.next_id(), Rc::new(RefCell::new(b.borrow().clone()))),
+        Val::Closure(_) | Val::Builtin(_) | Val::HostFn(_, _) => Val::Nil,
+        other => other.clone(),
+    }
+}
+
 fn is_sandbox_halt_err(err: &EvalError) -> bool {
     match err {
         EvalError::UserEntryReached(_) | EvalError::StepLimitExceeded => true,
@@ -845,6 +930,72 @@ impl<'a> BootstrapVm<'a> {
             }
         }
 
+        static DBG_POISON: OnceLock<Option<i64>> = OnceLock::new();
+        if let Some(poison) = *DBG_POISON
+            .get_or_init(|| std::env::var("LURAPH_DBG_POISON").ok().and_then(|s| s.parse().ok()))
+        {
+            if args.first().and_then(|v| v.as_i64()) == Some(poison) {
+                let caller = self
+                    .coros
+                    .get(&self.active_coro)
+                    .and_then(|co| co.frames.last())
+                    .map(|f| (f.proto_id, f.disp_id, f.pc));
+                eprintln!(
+                    "[DBG POISON] val={} callee=p#{} caller={:?} steps={}",
+                    poison, pid, caller, self.vm_steps
+                );
+            }
+        }
+        static DBG_CALL_PIDS: OnceLock<Vec<usize>> = OnceLock::new();
+        let dbg_pids = DBG_CALL_PIDS.get_or_init(|| {
+            std::env::var("LURAPH_DBG_CALL_PIDS")
+                .ok()
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|t| t.trim().parse::<usize>().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if dbg_pids.contains(&pid) {
+            let caller = self
+                .coros
+                .get(&self.active_coro)
+                .and_then(|co| co.frames.last())
+                .map(|f| (f.proto_id, f.disp_id, f.pc));
+            let arg_desc: Vec<String> = args
+                .iter()
+                .map(|v| match v {
+                    Val::Nil => "nil".into(),
+                    Val::Bool(b) => format!("bool({})", b),
+                    Val::Num(n) => format!("num({})", n),
+                    Val::Str(s) => format!(
+                        "str(len={}, {:?})",
+                        s.len(),
+                        String::from_utf8_lossy(&s[..s.len().min(32)])
+                    ),
+                    Val::Buf(_, b) => {
+                        let bb = b.borrow();
+                        let hex: String = bb
+                            .iter()
+                            .take(16)
+                            .map(|x| format!("{:02x}", x))
+                            .collect();
+                        format!("buf(len={}, head={})", bb.len(), hex)
+                    }
+                    Val::Table(t) => format!("tbl(arr={})", t.borrow().array.len()),
+                    other => other.type_name().to_string(),
+                })
+                .collect();
+            eprintln!(
+                "[DBG CALL] p#{} caller={:?} steps={} args=[{}]",
+                pid,
+                caller,
+                self.vm_steps,
+                arg_desc.join(", ")
+            );
+        }
+
         // Exact Luau stack overflow check:
         // Entering a Luraph VM closure pushes 1 Lua frame AND immediately calls `table.create(stack_size)` (+1 C call)!
         {
@@ -1131,6 +1282,19 @@ impl<'a> BootstrapVm<'a> {
                 self.recent_pcs.pop_front();
             }
             self.recent_pcs.push_back((pid, disp_id, pc, opcode));
+            if dbg_in_step_range(self.vm_steps) {
+                let rtb = rt.borrow();
+                let c0 = rtb.cols[0].get(pc).copied().unwrap_or(0);
+                let c1 = rtb.cols[1].get(pc).copied().unwrap_or(0);
+                let c2 = rtb.cols[2].get(pc).copied().unwrap_or(0);
+                let c3 = rtb.cols[3].get(pc).copied().unwrap_or(0);
+                let sem_s = format!("{:?}", sem);
+                let cut: String = sem_s.chars().take(160).collect();
+                eprintln!(
+                    "[DBG STEP] {} p#{} d={} pc={} op={} cols=[{},{},{},{}] {}",
+                    self.vm_steps, pid, disp_id, pc, opcode, c0, c1, c2, c3, cut
+                );
+            }
             match sem {
                 VmHandlerSemantics::Nop => {
                     self.top_frame_mut()?.pc = pc + 1;
@@ -1708,7 +1872,20 @@ impl<'a> BootstrapVm<'a> {
                 }
             },
             Val::Builtin(bid) => {
+                let dbg = dbg_in_step_range(self.vm_steps);
+                let arg_str = if dbg {
+                    format!("{:?}", args.iter().map(dbg_val_short).collect::<Vec<_>>())
+                } else {
+                    String::new()
+                };
                 if let Some(res) = self.handle_builtin_hook(ev, bid, args.clone()) {
+                    if dbg {
+                        let rs = match &res {
+                            Ok(vs) => format!("Ok({:?})", vs.iter().map(dbg_val_short).collect::<Vec<_>>()),
+                            Err(e) => format!("Err({:?})", e),
+                        };
+                        eprintln!("[DBG BUILTIN] step={} {:?}({}) => {}", self.vm_steps, bid, arg_str, rs);
+                    }
                     return res;
                 }
                 if is_buffer_write_builtin(bid) {
@@ -1744,7 +1921,19 @@ impl<'a> BootstrapVm<'a> {
                 }
                 res
             }
-            Val::HostFn(id, name) => self.handle_host_fn(ev, id, name, args),
+            Val::HostFn(id, name) => {
+                let dbg = dbg_in_step_range(self.vm_steps);
+                let arg_str = if dbg { format!("{:?}", args.iter().map(dbg_val_short).collect::<Vec<_>>()) } else { String::new() };
+                let r = self.handle_host_fn(ev, id, name, args);
+                if dbg {
+                    let res_str = match &r {
+                        Ok(vs) => format!("Ok({:?})", vs.iter().map(dbg_val_short).collect::<Vec<_>>()),
+                        Err(e) => format!("Err({:?})", e),
+                    };
+                    eprintln!("[DBG HOSTFN] step={} {}({}) => {}", self.vm_steps, name, arg_str, res_str);
+                }
+                r
+            }
             Val::Thread(id, _) => self.resume_coro_wrapped(ev, id, args),
             other => ev.call_val_hosted(other, args, Some(self)),
         }
@@ -2015,6 +2204,9 @@ impl<'a> BootstrapVm<'a> {
                 ),
             ]),
             Err(EvalError::Runtime(msg)) => {
+                if dbg_in_step_range(self.vm_steps) {
+                    eprintln!("[DBG PCALL_ERR] step={} is_c={} msg={}", self.vm_steps, is_c_callee, msg);
+                }
                 let clean = if is_c_callee {
                     msg.strip_prefix("[string \"luraph\"]:1: ")
                         .unwrap_or(&msg)
@@ -2548,6 +2740,57 @@ impl<'a> BootstrapVm<'a> {
                 let new_val = res.into_iter().next().unwrap_or(Val::Nil);
                 let _ = st.borrow_mut().raw_set(key, new_val);
                 Ok(Vec::new())
+            }
+            HostFnKind::BindableInvoke => {
+                let Some(Val::Userdata(inst_id, "Instance", _)) = args.first().cloned() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function Invoke".into(),
+                    ));
+                };
+                if std::env::var("LURAPH_DBG_HTTP").is_ok() {
+                    eprintln!("[DBG HTTP] BindableInvoke inst={} nargs={}", inst_id, args.len().saturating_sub(1));
+                }
+                let cb = self.env.bindable_callbacks.get(&inst_id).cloned();
+                match cb {
+                    Some(f) if !matches!(f, Val::Nil) => {
+                        let mut ancestors = Vec::new();
+                        let copied_args: Vec<Val> = args[1..]
+                            .iter()
+                            .map(|v| deep_copy_bindable_val(ev, v, &mut ancestors, 0))
+                            .collect();
+                        let r = self.call_value_sync(ev, f, copied_args).map(|vs| {
+                            let mut ret_ancestors = Vec::new();
+                            vs.iter()
+                                .map(|v| deep_copy_bindable_val(ev, v, &mut ret_ancestors, 0))
+                                .collect::<Vec<Val>>()
+                        });
+                        if std::env::var("LURAPH_DBG_HTTP").is_ok() {
+                            if let Ok(ref vs) = r {
+                                let desc: Vec<String> = vs
+                                    .iter()
+                                    .map(|v| match v {
+                                        Val::Table(t) => {
+                                            let tb = t.borrow();
+                                            let items: Vec<String> = tb
+                                                .array
+                                                .iter()
+                                                .take(12)
+                                                .map(|x| format!("{:?}", x))
+                                                .collect();
+                                            format!("tbl(arr={}, [{}])", tb.array.len(), items.join(", "))
+                                        }
+                                        other => format!("{:?}", other),
+                                    })
+                                    .collect();
+                                eprintln!("[DBG HTTP] BindableInvoke res=Ok({}) vals=[{}]", vs.len(), desc.join("; "));
+                            } else {
+                                eprintln!("[DBG HTTP] BindableInvoke res={:?}", r.as_ref().map(|v| v.len()));
+                            }
+                        }
+                        r
+                    }
+                    _ => Ok(Vec::new()),
+                }
             }
             HostFnKind::DebugTraceback => Ok(vec![Val::str_from(b"[string \"luraph\"]:1\n".to_vec())]),
             HostFnKind::TaskSpawn => {
@@ -3911,6 +4154,9 @@ impl<'a> BootstrapVm<'a> {
             TmplOp::SetUpval { idx, is_cell, val } => {
                 let i = self.eval_tmpl_u32(ev, rt, pc, idx);
                 let v = self.eval_tmpl_val(ev, rt, pc, val)?;
+                if dbg_in_step_range(self.vm_steps) {
+                    eprintln!("[DBG SETUPVAL] step={} idx={} val={}", self.vm_steps, i, dbg_val_short(&v));
+                }
                 self.write_upval_slot(i, *is_cell, v)
             }
             TmplOp::GetUpvalTable {
@@ -5032,7 +5278,17 @@ impl<'a> EvalHost for BootstrapVm<'a> {
         tbl: Rc<RefCell<LuaTable>>,
         key: Val,
     ) -> Result<Val, EvalError> {
-        self.env.index_userdata(ev, id, ty, tbl, key)
+        let dbg = dbg_in_step_range(self.vm_steps);
+        let ks = if dbg { dbg_val_short(&key) } else { String::new() };
+        let r = self.env.index_userdata(ev, id, ty, tbl, key);
+        if dbg {
+            let rs = match &r {
+                Ok(v) => dbg_val_short(v),
+                Err(e) => format!("Err({:?})", e),
+            };
+            eprintln!("[DBG UD_GET] step={} {}#{}.{} => {}", self.vm_steps, ty, id, ks, rs);
+        }
+        r
     }
 
     fn newindex_userdata(
@@ -5044,6 +5300,9 @@ impl<'a> EvalHost for BootstrapVm<'a> {
         key: Val,
         val: Val,
     ) -> Result<(), EvalError> {
+        if dbg_in_step_range(self.vm_steps) {
+            eprintln!("[DBG UD_SET] step={} {}#{}.{} = {}", self.vm_steps, ty, id, dbg_val_short(&key), dbg_val_short(&val));
+        }
         self.env.newindex_userdata(id, ty, tbl, key, val)
     }
 
@@ -5241,8 +5500,8 @@ pub fn unpack_user_chunk_detailed<'a>(
 
     if std::env::var("LURAPH_DBG_HTTP").is_ok() {
         match &exec_res {
-            Ok(v) => eprintln!("[DBG HTTP] bootstrap exec_res=Ok({})", v.len()),
-            Err(e) => eprintln!("[DBG HTTP] bootstrap exec_res=Err({:?})", e),
+            Ok(v) => eprintln!("[DBG HTTP] bootstrap exec_res=Ok({}) output_log={:?}", v.len(), vm.env.output_log),
+            Err(e) => eprintln!("[DBG HTTP] bootstrap exec_res=Err({:?}) output_log={:?}", e, vm.env.output_log),
         }
     }
     match exec_res {
@@ -5263,6 +5522,15 @@ pub fn unpack_user_chunk_detailed<'a>(
             // snapshots for clean Stage-4 lifting while retaining newly captured protos and jump hints.
             if vm.env.precheck_succeeded {
                 if let (Val::Closure(c2), Some(c2_id)) = (closure_val.clone(), user_chunk_id) {
+                    if user_root_args.len() == 2 {
+                        let tok = std::env::var("LURAPH_DELIVERY_TOKEN")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| vm.env.fetch_delivery_v3_token());
+                        if let Some(t) = tok {
+                            user_root_args.push(Val::str_from(t.into_bytes()));
+                        }
+                    }
                     vm.env.enable_executor_globals(&mut session.evaluator);
                     vm.env.enable_permissive_globals(&mut session.evaluator);
                     let mut c2_snap = Vec::new();
@@ -6772,5 +7040,56 @@ mod tests {
             );
             assert_eq!(t0.borrow().raw_get_int(4).as_i64(), Some(cols[0][4]));
         }
+    }
+
+    #[test]
+    fn test_bindable_deep_copy_isolation_and_cycle_guard() {
+        let mut ev = Evaluator::new(1000);
+        let inner = Rc::new(RefCell::new(LuaTable::new(ev.next_id())));
+        let _ = inner
+            .borrow_mut()
+            .raw_set(Val::str_from(b"k".to_vec()), Val::Num(42.0));
+        let mt = Rc::new(RefCell::new(LuaTable::new(ev.next_id())));
+        inner.borrow_mut().metatable = Some(mt);
+
+        let outer = Rc::new(RefCell::new(LuaTable::new(ev.next_id())));
+        let buf = Val::Buf(ev.next_id(), Rc::new(RefCell::new(vec![1u8, 2, 3])));
+        let _ = outer
+            .borrow_mut()
+            .raw_set(Val::str_from(b"nested".to_vec()), Val::Table(inner.clone()));
+        let _ = outer
+            .borrow_mut()
+            .raw_set(Val::str_from(b"buf".to_vec()), buf.clone());
+        let _ = outer.borrow_mut().raw_set(
+            Val::str_from(b"fn".to_vec()),
+            Val::Builtin(crate::deser::value::BuiltinId::Type),
+        );
+        let _ = outer
+            .borrow_mut()
+            .raw_set(Val::str_from(b"self_cycle".to_vec()), Val::Table(outer.clone()));
+
+        let mut anc = Vec::new();
+        let copied = deep_copy_bindable_val(&mut ev, &Val::Table(outer.clone()), &mut anc, 0);
+        let Val::Table(ref ct) = copied else {
+            panic!("expected copied table");
+        };
+        // Mutating original nested table and buffer must not affect the Bindable deep copy.
+        let _ = inner
+            .borrow_mut()
+            .raw_set(Val::str_from(b"k".to_vec()), Val::Num(99.0));
+        if let Val::Buf(_, ref b) = buf {
+            b.borrow_mut()[0] = 9;
+        }
+        let Val::Table(ref c_nested) = ct.borrow().raw_get_str(b"nested") else {
+            panic!("expected copied nested table");
+        };
+        assert!(matches!(c_nested.borrow().raw_get_str(b"k"), Val::Num(n) if n == 42.0));
+        assert!(c_nested.borrow().metatable.is_none());
+        let Val::Buf(_, ref c_buf) = ct.borrow().raw_get_str(b"buf") else {
+            panic!("expected cloned buffer");
+        };
+        assert_eq!(c_buf.borrow().as_slice(), &[1u8, 2, 3]);
+        assert!(matches!(ct.borrow().raw_get_str(b"fn"), Val::Nil));
+        assert!(matches!(ct.borrow().raw_get_str(b"self_cycle"), Val::Nil));
     }
 }

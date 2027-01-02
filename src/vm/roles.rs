@@ -586,7 +586,9 @@ pub fn analyze_vm_roles(
             return;
         }
         if let Some(&pidx) = live_l1_vars.get(c) {
-            if !var_roles.contains_key(c) && !int_cols.iter().any(|(n, _)| n == c) {
+            if !var_roles.contains_key(c)
+                && !int_cols.iter().any(|(n, pi)| n == c || *pi == pidx)
+            {
                 int_cols.push((c.to_string(), pidx));
             }
         }
@@ -629,12 +631,20 @@ pub fn analyze_vm_roles(
     int_cols.sort_by_key(|(_, pi)| *pi);
 
     let int_col_set: HashSet<String> = int_cols.iter().map(|(n, _)| n.clone()).collect();
+    let int_col_pidxs: HashSet<usize> = int_cols.iter().map(|(_, p)| *p).collect();
     let mut int_col_arg_idx = [None; 4];
     let mut int_col_names = [None, None, None, None];
     for (slot, (name, pidx)) in int_cols.iter().take(4).enumerate() {
         int_col_arg_idx[slot] = Some(*pidx);
         int_col_names[slot] = Some(name.clone());
         var_roles.insert(name.clone(), VmRole::IntCol(slot as u8));
+        // Propagate the same IntCol role to any live L1 parameter/alias sharing `pidx`
+        // (e.g. `local bLy = d; ... P[wIg[izJ]] = d`).
+        for (vn, &vpi) in &live_l1_vars {
+            if vpi == *pidx && !var_roles.contains_key(vn) {
+                var_roles.insert(vn.clone(), VmRole::IntCol(slot as u8));
+            }
+        }
     }
 
     // Identify the 4 ConstCols: live L1 params indexed by `[pc]` (or `[pc+k]`) NOT in IntCols or already assigned!
@@ -642,8 +652,9 @@ pub fn analyze_vm_roles(
     for c in &scan.indexed_by_pc {
         if let Some(&pidx) = live_l1_vars.get(c) {
             if !int_col_set.contains(c)
+                && !int_col_pidxs.contains(&pidx)
                 && !var_roles.contains_key(c)
-                && !const_cols.iter().any(|(n, _)| n == c)
+                && !const_cols.iter().any(|(n, pi)| n == c || *pi == pidx)
                 && Some(pidx) != chunk_arg_idx
                 && Some(pidx) != cap.keys_param
                 && Some(pidx) != cap.stack_size_param
@@ -662,6 +673,11 @@ pub fn analyze_vm_roles(
         const_col_arg_idx[slot] = Some(*pidx);
         const_col_names[slot] = Some(name.clone());
         var_roles.insert(name.clone(), VmRole::ConstCol(slot as u8));
+        for (vn, &vpi) in &live_l1_vars {
+            if vpi == *pidx && !var_roles.contains_key(vn) {
+                var_roles.insert(vn.clone(), VmRole::ConstCol(slot as u8));
+            }
+        }
     }
 
     // Detect Stack-VM stack pointer role: the most frequently used bare identifier indexing
@@ -987,7 +1003,41 @@ fn scan_dispatchers_for_roles(
                         scan.pc_var = Some(p);
                     }
                 }
-                let head_rhs = match body.first() {
+                // Check for optional per-iteration PC alias at loop head:
+                //   `local izJ = C; local Z_, q_ = (bLy)[izJ]; ...`
+                let mut pc_alias_opt: Option<(String, String)> = None;
+                if body.len() >= 2 {
+                    if let Stmt::Local { names, values } = &body[0] {
+                        if names.len() == 1 && values.len() == 1 {
+                            if let Some(src_pc) = values[0].as_ident() {
+                                let matches_pc = scan
+                                    .pc_var
+                                    .as_deref()
+                                    .map_or(true, |pv| pv == src_pc);
+                                if matches_pc {
+                                    let second_rhs = match &body[1] {
+                                        Stmt::Local { values, .. }
+                                        | Stmt::Assign { values, .. } => values.first(),
+                                        _ => None,
+                                    };
+                                    if let Some(Expr::Index { key, .. }) =
+                                        second_rhs.map(|e| e.strip_parens())
+                                    {
+                                        if key.as_ident() == Some(names[0].as_str()) {
+                                            pc_alias_opt =
+                                                Some((names[0].clone(), src_pc.to_string()));
+                                            if scan.pc_var.is_none() {
+                                                scan.pc_var = Some(src_pc.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let op_stmt_idx = if pc_alias_opt.is_some() { 1 } else { 0 };
+                let head_rhs = match body.get(op_stmt_idx) {
                     Some(Stmt::Local { values, .. }) | Some(Stmt::Assign { values, .. }) => {
                         values.first()
                     }
@@ -998,6 +1048,11 @@ fn scan_dispatchers_for_roles(
                         if !scan.op_cols_seen.contains(&col_name.to_string()) {
                             scan.op_cols_seen.push(col_name.to_string());
                         }
+                        if live_l1_vars.contains_key(col_name)
+                            && !scan.indexed_by_pc.contains(&col_name.to_string())
+                        {
+                            scan.indexed_by_pc.push(col_name.to_string());
+                        }
                     }
                     if scan.pc_var.is_none() {
                         if let Some(k) = key.as_ident() {
@@ -1005,17 +1060,25 @@ fn scan_dispatchers_for_roles(
                         }
                     }
                 }
-                let pcv = scan.pc_var.clone().unwrap_or_default();
+                let mut pc_aliases: HashSet<String> = HashSet::new();
+                if let Some(ref pcv) = scan.pc_var {
+                    pc_aliases.insert(pcv.clone());
+                }
                 let mut shadowed = HashSet::new();
-                // The first `local op = col[pc]` declares `op` as shadowed inside the loop body!
-                if let Some(Stmt::Local { names, .. }) = body.first() {
+                if let Some((ref alias_name, _)) = pc_alias_opt {
+                    pc_aliases.insert(alias_name.clone());
+                    shadowed.insert(alias_name.clone());
+                }
+                // The `local op = col[pc]` stmt declares `op` (and any sibling scratch locals) as shadowed inside the loop body!
+                if let Some(Stmt::Local { names, .. }) = body.get(op_stmt_idx) {
                     for n in names {
                         shadowed.insert(n.clone());
                     }
                 }
+                let scan_start = (op_stmt_idx + 1).min(body.len());
                 collect_col_accesses_scoped(
-                    &body[1..],
-                    &pcv,
+                    &body[scan_start..],
+                    &pc_aliases,
                     &reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1056,19 +1119,21 @@ fn extract_pc_inc_var(stmt: &Stmt) -> Option<String> {
     }
 }
 
-fn is_pc_or_pc_plus_const(expr: &Expr, pc_var: &str) -> bool {
-    if pc_var.is_empty() {
+fn is_pc_or_pc_plus_const(expr: &Expr, pc_aliases: &HashSet<String>) -> bool {
+    if pc_aliases.is_empty() {
         return false;
     }
     match expr.strip_parens() {
-        Expr::Ident(id) => id == pc_var,
+        Expr::Ident(id) => pc_aliases.contains(id),
         Expr::BinOp {
             op: BinOp::Add,
             left,
             right,
         } => {
-            (left.as_ident() == Some(pc_var) && right.as_i64().is_some())
-                || (right.as_ident() == Some(pc_var) && left.as_i64().is_some())
+            (left.as_ident().map_or(false, |id| pc_aliases.contains(id))
+                && right.as_i64().is_some())
+                || (right.as_ident().map_or(false, |id| pc_aliases.contains(id))
+                    && left.as_i64().is_some())
         }
         _ => false,
     }
@@ -1076,7 +1141,7 @@ fn is_pc_or_pc_plus_const(expr: &Expr, pc_var: &str) -> bool {
 
 fn collect_col_accesses_scoped(
     stmts: &[Stmt],
-    pc_var: &str,
+    pc_aliases: &HashSet<String>,
     reg_file: &str,
     live_l1_vars: &HashMap<String, usize>,
     live_l2_vars: &HashMap<String, usize>,
@@ -1085,6 +1150,7 @@ fn collect_col_accesses_scoped(
     scan: &mut DispScan,
 ) {
     let mut local_shadow = shadowed.clone();
+    let mut local_pc_aliases = pc_aliases.clone();
 
     // Detect `disp = col[pc]; pc = col[pc] + 1; break`
     if stmts.len() >= 3 && matches!(stmts.last(), Some(Stmt::Break)) {
@@ -1093,7 +1159,9 @@ fn collect_col_accesses_scoped(
                 if let (Some(d), Expr::Index { key, .. }) =
                     (targets[0].as_ident(), values[0].strip_parens())
                 {
-                    if key.as_ident() == Some(pc_var)
+                    if key
+                        .as_ident()
+                        .map_or(false, |id| local_pc_aliases.contains(id))
                         && !local_shadow.contains(d)
                         && scan.disp_var.is_none()
                     {
@@ -1111,7 +1179,7 @@ fn collect_col_accesses_scoped(
                 for v in values {
                     collect_expr_cols_scoped(
                         v,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1120,8 +1188,18 @@ fn collect_col_accesses_scoped(
                         scan,
                     );
                 }
-                for n in names {
+                let prev_pc = local_pc_aliases.clone();
+                for (i, n) in names.iter().enumerate() {
                     local_shadow.insert(n.clone());
+                    let is_pc_copy = values
+                        .get(i)
+                        .and_then(|v| v.as_ident())
+                        .map_or(false, |src| prev_pc.contains(src));
+                    if is_pc_copy {
+                        local_pc_aliases.insert(n.clone());
+                    } else {
+                        local_pc_aliases.remove(n);
+                    }
                 }
             }
             Stmt::Assign { targets, values } => {
@@ -1135,7 +1213,7 @@ fn collect_col_accesses_scoped(
                     }
                     collect_expr_cols_scoped(
                         t,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1147,7 +1225,7 @@ fn collect_col_accesses_scoped(
                 for v in values {
                     collect_expr_cols_scoped(
                         v,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1161,7 +1239,7 @@ fn collect_col_accesses_scoped(
                 for v in values {
                     collect_expr_cols_scoped(
                         v,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1174,7 +1252,7 @@ fn collect_col_accesses_scoped(
             Stmt::CompoundAssign { target, value, .. } => {
                 collect_expr_cols_scoped(
                     target,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1184,7 +1262,7 @@ fn collect_col_accesses_scoped(
                 );
                 collect_expr_cols_scoped(
                     value,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1196,7 +1274,7 @@ fn collect_col_accesses_scoped(
             Stmt::Call(e) => {
                 collect_expr_cols_scoped(
                     e,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1213,7 +1291,7 @@ fn collect_col_accesses_scoped(
             } => {
                 collect_expr_cols_scoped(
                     cond,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1223,7 +1301,7 @@ fn collect_col_accesses_scoped(
                 );
                 collect_col_accesses_scoped(
                     then_body,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1234,7 +1312,7 @@ fn collect_col_accesses_scoped(
                 for (c, b) in elseifs {
                     collect_expr_cols_scoped(
                         c,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1244,7 +1322,7 @@ fn collect_col_accesses_scoped(
                     );
                     collect_col_accesses_scoped(
                         b,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1256,7 +1334,7 @@ fn collect_col_accesses_scoped(
                 if let Some(eb) = else_body {
                     collect_col_accesses_scoped(
                         eb,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1269,7 +1347,7 @@ fn collect_col_accesses_scoped(
             Stmt::While { cond, body } | Stmt::Repeat { body, cond } => {
                 collect_expr_cols_scoped(
                     cond,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1279,7 +1357,7 @@ fn collect_col_accesses_scoped(
                 );
                 collect_col_accesses_scoped(
                     body,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1297,7 +1375,7 @@ fn collect_col_accesses_scoped(
             } => {
                 collect_expr_cols_scoped(
                     start,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1307,7 +1385,7 @@ fn collect_col_accesses_scoped(
                 );
                 collect_expr_cols_scoped(
                     end,
-                    pc_var,
+                    &local_pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1318,7 +1396,7 @@ fn collect_col_accesses_scoped(
                 if let Some(s) = step {
                     collect_expr_cols_scoped(
                         s,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1329,9 +1407,11 @@ fn collect_col_accesses_scoped(
                 }
                 let mut fsh = local_shadow.clone();
                 fsh.insert(var.clone());
+                let mut fpc = local_pc_aliases.clone();
+                fpc.remove(var);
                 collect_col_accesses_scoped(
                     body,
-                    pc_var,
+                    &fpc,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1344,7 +1424,7 @@ fn collect_col_accesses_scoped(
                 for it in iters {
                     collect_expr_cols_scoped(
                         it,
-                        pc_var,
+                        &local_pc_aliases,
                         reg_file,
                         live_l1_vars,
                         live_l2_vars,
@@ -1354,12 +1434,14 @@ fn collect_col_accesses_scoped(
                     );
                 }
                 let mut fsh = local_shadow.clone();
+                let mut fpc = local_pc_aliases.clone();
                 for v in vars {
                     fsh.insert(v.clone());
+                    fpc.remove(v);
                 }
                 collect_col_accesses_scoped(
                     body,
-                    pc_var,
+                    &fpc,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1370,7 +1452,7 @@ fn collect_col_accesses_scoped(
             }
             Stmt::Do(b) => collect_col_accesses_scoped(
                 b,
-                pc_var,
+                &local_pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1385,7 +1467,7 @@ fn collect_col_accesses_scoped(
 
 fn collect_expr_cols_scoped(
     e: &Expr,
-    pc_var: &str,
+    pc_aliases: &HashSet<String>,
     reg_file: &str,
     live_l1_vars: &HashMap<String, usize>,
     live_l2_vars: &HashMap<String, usize>,
@@ -1398,7 +1480,7 @@ fn collect_expr_cols_scoped(
             if let Some(b) = base.as_ident() {
                 if !shadowed.contains(b) {
                     if live_l1_vars.contains_key(b) {
-                        if is_pc_or_pc_plus_const(key, pc_var) {
+                        if is_pc_or_pc_plus_const(key, pc_aliases) {
                             if !scan.indexed_by_pc.contains(&b.to_string()) {
                                 scan.indexed_by_pc.push(b.to_string());
                             }
@@ -1417,7 +1499,7 @@ fn collect_expr_cols_scoped(
                             if let Some(cn) = cb.as_ident() {
                                 if !shadowed.contains(cn)
                                     && live_l1_vars.contains_key(cn)
-                                    && is_pc_or_pc_plus_const(ck, pc_var)
+                                    && is_pc_or_pc_plus_const(ck, pc_aliases)
                                 {
                                     scan.reg_index_cols.insert(cn.to_string());
                                 }
@@ -1428,7 +1510,7 @@ fn collect_expr_cols_scoped(
             }
             collect_expr_cols_scoped(
                 base,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1438,7 +1520,7 @@ fn collect_expr_cols_scoped(
             );
             collect_expr_cols_scoped(
                 key,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1468,7 +1550,7 @@ fn collect_expr_cols_scoped(
             }
             collect_expr_cols_scoped(
                 func,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1479,7 +1561,7 @@ fn collect_expr_cols_scoped(
             for a in args {
                 collect_expr_cols_scoped(
                     a,
-                    pc_var,
+                    pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1492,7 +1574,7 @@ fn collect_expr_cols_scoped(
         Expr::BinOp { left, right, .. } => {
             collect_expr_cols_scoped(
                 left,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1502,7 +1584,7 @@ fn collect_expr_cols_scoped(
             );
             collect_expr_cols_scoped(
                 right,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1514,7 +1596,7 @@ fn collect_expr_cols_scoped(
         Expr::UnOp { expr, .. } | Expr::Paren(expr) | Expr::Field { base: expr, .. } => {
             collect_expr_cols_scoped(
                 expr,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1526,7 +1608,7 @@ fn collect_expr_cols_scoped(
         Expr::MethodCall { base, args, .. } => {
             collect_expr_cols_scoped(
                 base,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1537,7 +1619,7 @@ fn collect_expr_cols_scoped(
             for a in args {
                 collect_expr_cols_scoped(
                     a,
-                    pc_var,
+                    pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1555,7 +1637,7 @@ fn collect_expr_cols_scoped(
         } => {
             collect_expr_cols_scoped(
                 cond,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1565,7 +1647,7 @@ fn collect_expr_cols_scoped(
             );
             collect_expr_cols_scoped(
                 then_expr,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1576,7 +1658,7 @@ fn collect_expr_cols_scoped(
             for (c, t) in elseifs {
                 collect_expr_cols_scoped(
                     c,
-                    pc_var,
+                    pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1586,7 +1668,7 @@ fn collect_expr_cols_scoped(
                 );
                 collect_expr_cols_scoped(
                     t,
-                    pc_var,
+                    pc_aliases,
                     reg_file,
                     live_l1_vars,
                     live_l2_vars,
@@ -1597,7 +1679,7 @@ fn collect_expr_cols_scoped(
             }
             collect_expr_cols_scoped(
                 else_expr,
-                pc_var,
+                pc_aliases,
                 reg_file,
                 live_l1_vars,
                 live_l2_vars,
@@ -1612,7 +1694,7 @@ fn collect_expr_cols_scoped(
                     TableField::KeyVal(k, v) => {
                         collect_expr_cols_scoped(
                             k,
-                            pc_var,
+                            pc_aliases,
                             reg_file,
                             live_l1_vars,
                             live_l2_vars,
@@ -1622,7 +1704,7 @@ fn collect_expr_cols_scoped(
                         );
                         collect_expr_cols_scoped(
                             v,
-                            pc_var,
+                            pc_aliases,
                             reg_file,
                             live_l1_vars,
                             live_l2_vars,
@@ -1634,7 +1716,7 @@ fn collect_expr_cols_scoped(
                     TableField::NameVal(_, v) | TableField::ArrayVal(v) => {
                         collect_expr_cols_scoped(
                             v,
-                            pc_var,
+                            pc_aliases,
                             reg_file,
                             live_l1_vars,
                             live_l2_vars,

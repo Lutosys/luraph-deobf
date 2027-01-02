@@ -175,8 +175,24 @@ fn extract_single_dispatcher(
         .iter()
         .find_map(crate::stage1::infinite_vm_loop_body)?;
 
-    // First stmt: `local op = col[pc]` OR `op = col[pc]` (reusing an outer scratch variable!)
-    let (op_var, op_col) = match while_body.first()? {
+    // Optional leading per-iteration PC alias: `local izJ = C; local op = col[izJ]; ...`
+    let mut initial_rewrites: HashMap<String, String> = HashMap::new();
+    let mut op_stmt_idx = 0usize;
+    if while_body.len() >= 2 {
+        if let Stmt::Local { names, values } = &while_body[0] {
+            if names.len() == 1 && values.len() == 1 {
+                if let Some(src_pc) = values[0].as_ident() {
+                    if roles.var_roles.get(src_pc) == Some(&VmRole::Pc) {
+                        initial_rewrites.insert(names[0].clone(), src_pc.to_string());
+                        op_stmt_idx = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Opcode fetch stmt: `local op = col[pc]` OR `op = col[pc]` (reusing an outer scratch variable!)
+    let (op_var, op_col) = match while_body.get(op_stmt_idx)? {
         Stmt::Local { names, values } => {
             let op_var = names.first()?.clone();
             let col_name = match values.first()?.strip_parens() {
@@ -204,12 +220,15 @@ fn extract_single_dispatcher(
         _ => return None,
     };
 
+    let body_start = op_stmt_idx + 1;
     if std::env::var("LURAPH_DBG_DISP151").is_ok() && disp_id == 151 {
         eprintln!("[DBG DISP151] op_var={} op_col={} first4={:#?}", op_var, op_col, &while_body[..while_body.len().min(4)]);
     }
     // Determine max opcode bound from all numeric comparisons on `op_var`
     let mut max_op: i64 = -1;
-    find_max_op_const(&while_body[1..], &op_var, &mut max_op);
+    if body_start < while_body.len() {
+        find_max_op_const(&while_body[body_start..], &op_var, &mut max_op);
+    }
 
     // Strip the final `pc += 1` / `pc = pc + 1` statement ONLY if it actually updates `Pc`
     // (never strip a trailing `return` in a zero-switch direct-exit dispatcher!)
@@ -233,9 +252,9 @@ fn extract_single_dispatcher(
     let mut default_handler = None;
     if max_op < 0 {
         // Zero-switch single-action dispatcher (e.g. direct `CloseUpvals + Return` loop):
-        // keep trailing aliases from `while_body[0]` (like `local z, z, _ = I[x], Q, V`) if any!
+        // keep trailing aliases from `while_body[op_stmt_idx]` (like `local z, z, _ = I[x], Q, V`) if any!
         let mut direct_stmts: Vec<Stmt> = Vec::new();
-        if let Some(Stmt::Local { names, values }) = while_body.first() {
+        if let Some(Stmt::Local { names, values }) = while_body.get(op_stmt_idx) {
             if names.len() > 1 {
                 direct_stmts.push(Stmt::Local {
                     names: names[1..].to_vec(),
@@ -243,8 +262,11 @@ fn extract_single_dispatcher(
                 });
             }
         }
-        if body_end > 1 {
-            direct_stmts.extend_from_slice(&while_body[1..body_end]);
+        if body_end > body_start {
+            direct_stmts.extend_from_slice(&while_body[body_start..body_end]);
+        }
+        if !initial_rewrites.is_empty() {
+            direct_stmts = rewrite_stmts(&direct_stmts, &initial_rewrites);
         }
         default_handler = Some(HandlerAst {
             disp_id,
@@ -253,19 +275,18 @@ fn extract_single_dispatcher(
         });
     } else {
         let hi_bound = (max_op + 2).min(4096);
-        let body_slice = if body_end > 1 {
-            &while_body[1..body_end]
+        let body_slice = if body_end > body_start {
+            &while_body[body_start..body_end]
         } else {
             &[]
         };
-        let empty_save: HashMap<String, String> = HashMap::new();
         let root_rng = OpRange::new(0, hi_bound);
         walk_op_tree(
             disp_id,
             &op_var,
             body_slice,
             &root_rng,
-            &empty_save,
+            &initial_rewrites,
             &mut handlers,
         );
     }
@@ -828,7 +849,7 @@ fn emit_leaf_range(
     let clean_stmts: Vec<Stmt> = if rewrites.is_empty() {
         stmts.to_vec()
     } else {
-        stmts.iter().map(|s| rewrite_stmt_idents(s, rewrites)).collect()
+        rewrite_stmts(stmts, rewrites)
     };
     let cap_hi = if rng.lo == rng.hi {
         rng.hi
@@ -852,10 +873,29 @@ fn emit_leaf_range(
     }
 }
 
+fn rewrite_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<Stmt> {
+    if map.is_empty() {
+        return stmts.to_vec();
+    }
+    let mut cur_map = map.clone();
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        out.push(rewrite_stmt_idents(s, &cur_map));
+        if let Stmt::Local { names, .. } = s {
+            for n in names {
+                cur_map.remove(n);
+            }
+        } else if let Stmt::LocalFunc { name, .. } = s {
+            cur_map.remove(name);
+        }
+    }
+    out
+}
+
 fn rewrite_stmt_idents(s: &Stmt, map: &HashMap<String, String>) -> Stmt {
     match s {
         Stmt::Local { names, values } => {
-            // Respect shadowing: remove newly declared local names from subsequent map (not needed inside values)
+            // Respect shadowing: RHS sees `map`, subsequent stmts in `rewrite_stmts` drop `names`.
             Stmt::Local {
                 names: names.clone(),
                 values: values.iter().map(|e| rewrite_expr_idents(e, map)).collect(),
@@ -871,13 +911,13 @@ fn rewrite_stmt_idents(s: &Stmt, map: &HashMap<String, String>) -> Stmt {
             value: rewrite_expr_idents(value, map),
         },
         Stmt::Call(e) => Stmt::Call(rewrite_expr_idents(e, map)),
-        Stmt::Do(b) => Stmt::Do(b.iter().map(|x| rewrite_stmt_idents(x, map)).collect()),
+        Stmt::Do(b) => Stmt::Do(rewrite_stmts(b, map)),
         Stmt::While { cond, body } => Stmt::While {
             cond: rewrite_expr_idents(cond, map),
-            body: body.iter().map(|x| rewrite_stmt_idents(x, map)).collect(),
+            body: rewrite_stmts(body, map),
         },
         Stmt::Repeat { body, cond } => Stmt::Repeat {
-            body: body.iter().map(|x| rewrite_stmt_idents(x, map)).collect(),
+            body: rewrite_stmts(body, map),
             cond: rewrite_expr_idents(cond, map),
         },
         Stmt::If {
@@ -887,19 +927,12 @@ fn rewrite_stmt_idents(s: &Stmt, map: &HashMap<String, String>) -> Stmt {
             else_body,
         } => Stmt::If {
             cond: rewrite_expr_idents(cond, map),
-            then_body: then_body.iter().map(|x| rewrite_stmt_idents(x, map)).collect(),
+            then_body: rewrite_stmts(then_body, map),
             elseifs: elseifs
                 .iter()
-                .map(|(c, b)| {
-                    (
-                        rewrite_expr_idents(c, map),
-                        b.iter().map(|x| rewrite_stmt_idents(x, map)).collect(),
-                    )
-                })
+                .map(|(c, b)| (rewrite_expr_idents(c, map), rewrite_stmts(b, map)))
                 .collect(),
-            else_body: else_body
-                .as_ref()
-                .map(|b| b.iter().map(|x| rewrite_stmt_idents(x, map)).collect()),
+            else_body: else_body.as_ref().map(|b| rewrite_stmts(b, map)),
         },
         Stmt::ForNum {
             var,
@@ -915,7 +948,7 @@ fn rewrite_stmt_idents(s: &Stmt, map: &HashMap<String, String>) -> Stmt {
                 start: rewrite_expr_idents(start, map),
                 end: rewrite_expr_idents(end, map),
                 step: step.as_ref().map(|e| rewrite_expr_idents(e, map)),
-                body: body.iter().map(|x| rewrite_stmt_idents(x, &m2)).collect(),
+                body: rewrite_stmts(body, &m2),
             }
         }
         Stmt::ForGen { vars, iters, body } => {
@@ -926,7 +959,7 @@ fn rewrite_stmt_idents(s: &Stmt, map: &HashMap<String, String>) -> Stmt {
             Stmt::ForGen {
                 vars: vars.clone(),
                 iters: iters.iter().map(|e| rewrite_expr_idents(e, map)).collect(),
-                body: body.iter().map(|x| rewrite_stmt_idents(x, &m2)).collect(),
+                body: rewrite_stmts(body, &m2),
             }
         }
         Stmt::Return(vals) => {

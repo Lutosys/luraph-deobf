@@ -370,7 +370,7 @@ pub fn structure_func_with_reserved(
         active_loops: HashSet::new(),
         visit_counts: vec![0usize; n_blocks],
         total_visits: 0,
-        max_total_visits: (n_blocks.saturating_mul(4)).clamp(256, 100_000),
+        max_total_visits: (n_blocks.saturating_mul(16)).clamp(512, 500_000),
     };
 
     let mut body = Vec::new();
@@ -434,7 +434,7 @@ struct RegionStructurer<'a, 'p> {
     max_total_visits: usize,
 }
 
-const MAX_STRUCT_DEPTH: usize = 48;
+const MAX_STRUCT_DEPTH: usize = 192;
 
 impl<'a, 'p> RegionStructurer<'a, 'p> {
     fn is_in_loop(&self, b: BlockId, loop_ctx: Option<LoopCtx>) -> bool {
@@ -452,13 +452,18 @@ impl<'a, 'p> RegionStructurer<'a, 'p> {
         if b >= self.func.blocks.len() {
             return false;
         }
-        if self.lowered[b].stmts.len() > 3 {
-            return false;
+        let n_stmts = self.lowered[b].stmts.len();
+        match self.func.blocks[b].term {
+            Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable => {
+                n_stmts <= 4
+            }
+            Terminator::Jump(t) if t == b => n_stmts <= 3,
+            Terminator::Jump(t) if t < self.func.blocks.len() && n_stmts <= 14 => {
+                matches!(self.func.blocks[t].term, Terminator::Jump(t2) if t2 == t)
+                    && self.lowered[t].stmts.len() <= 3
+            }
+            _ => false,
         }
-        matches!(
-            self.func.blocks[b].term,
-            Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable
-        )
     }
 
     fn is_trivial_trampoline(&self, b: BlockId, stop_bb: Option<BlockId>) -> bool {
@@ -466,6 +471,86 @@ impl<'a, 'p> RegionStructurer<'a, 'p> {
             return false;
         }
         matches!(self.func.blocks[b].term, Terminator::Jump(t) if Some(t) == stop_bb)
+    }
+
+    /// Returns `Some(block_count)` if every path starting at `start_bb` (within a bounded
+    /// 48-block subgraph) exits the current sequential flow via `Return`/`TailCall`/`Unreachable`,
+    /// an infinite loop, or an enclosing `break`/`continue` without reaching `other_bb`,
+    /// `stop_bb`, or an already-emitted non-trivial block (which would stop early and fall through).
+    fn branch_diverges_without_reaching(
+        &self,
+        start_bb: BlockId,
+        other_bb: BlockId,
+        stop_bb: Option<BlockId>,
+        loop_ctx: Option<LoopCtx>,
+        emitted: &HashSet<BlockId>,
+    ) -> Option<usize> {
+        if start_bb == other_bb || Some(start_bb) == stop_bb || start_bb >= self.func.blocks.len() {
+            return None;
+        }
+        if let Some(lctx) = loop_ctx {
+            if start_bb == lctx.continue_bb || lctx.break_bb == Some(start_bb) {
+                return Some(1);
+            }
+        }
+        let mut seen: HashSet<BlockId> = HashSet::new();
+        let mut stack: Vec<BlockId> = vec![start_bb];
+        while let Some(b) = stack.pop() {
+            if b == other_bb || Some(b) == stop_bb || b >= self.func.blocks.len() {
+                return None;
+            }
+            if let Some(lctx) = loop_ctx {
+                if b == lctx.continue_bb
+                    || lctx.break_bb == Some(b)
+                    || !self.is_in_loop(b, Some(lctx))
+                {
+                    continue;
+                }
+            }
+            if !seen.insert(b) {
+                continue;
+            }
+            if seen.len() > 48 {
+                return None;
+            }
+            if emitted.contains(&b) {
+                return None;
+            }
+            if self.visit_counts[b] >= 1 && !self.is_trivial_tail(b) {
+                return None;
+            }
+            if let Some(lp) = self.dom.loops.get(&b) {
+                let is_reemittable_self_loop = lp.body.len() == 1
+                    && matches!(self.func.blocks[b].term, Terminator::Jump(t) if t == b)
+                    && self.visit_counts[b] < 512;
+                if self.active_loops.contains(&b)
+                    || (self.visit_counts[b] >= 1 && !is_reemittable_self_loop)
+                {
+                    return None;
+                }
+            }
+            match &self.func.blocks[b].term {
+                Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable => {}
+                Terminator::Jump(t) => stack.push(*t),
+                Terminator::CondJump {
+                    then_bb, else_bb, ..
+                } => {
+                    stack.push(*then_bb);
+                    stack.push(*else_bb);
+                }
+                Terminator::ForNumStep {
+                    body_bb, exit_bb, ..
+                }
+                | Terminator::ForGenStep {
+                    body_bb, exit_bb, ..
+                } => {
+                    stack.push(*body_bb);
+                    stack.push(*exit_bb);
+                }
+                Terminator::IndirectJump { .. } => return None,
+            }
+        }
+        Some(seen.len())
     }
 
     fn emit_region(
@@ -546,7 +631,12 @@ impl<'a, 'p> RegionStructurer<'a, 'p> {
 
             // Check if `cur` is the header of a Natural Loop not currently active!
             if let Some(lp) = self.dom.loops.get(&cur) {
-                if !self.active_loops.contains(&cur) && self.visit_counts[cur] == 0 {
+                let allow_reemit_self_loop = lp.body.len() == 1
+                    && matches!(self.func.blocks[cur].term, Terminator::Jump(t) if t == cur)
+                    && self.visit_counts[cur] < 512;
+                if !self.active_loops.contains(&cur)
+                    && (self.visit_counts[cur] == 0 || allow_reemit_self_loop)
+                {
                     self.active_loops.insert(cur);
                     let next_after_loop = self.emit_natural_loop(lp.clone(), stop_bb, depth + 1, out);
                     self.active_loops.remove(&cur);
@@ -562,7 +652,7 @@ impl<'a, 'p> RegionStructurer<'a, 'p> {
 
             // Prevent both intra-region cycles AND exponential cross-branch duplication!
             let visit_cap = if self.is_trivial_tail(cur) {
-                6
+                512
             } else if self.is_trivial_trampoline(cur, stop_bb) {
                 4
             } else {
@@ -606,6 +696,99 @@ impl<'a, 'p> RegionStructurer<'a, 'p> {
                         .clone()
                         .unwrap_or_else(|| self.lower.lower_cond_expr(&cond));
                     let merge = self.choose_merge(cur, then_bb, else_bb, stop_bb, loop_ctx);
+
+                    // Tail-flatten diverging guard clauses (`if bad then ... return/loop end; <rest>`)
+                    // when `merge` is None, or when `merge` itself is one of the branch targets AND
+                    // is a trivial tail (e.g. shared `warn("IA-E04"); return` or trap self-loop) while
+                    // the other branch is a non-trivial continuation (never hijacking `a or false` merges).
+                    let tail_guard = if merge.is_none() {
+                        let then_div = self.branch_diverges_without_reaching(
+                            then_bb, else_bb, stop_bb, loop_ctx, emitted,
+                        );
+                        let else_div = self.branch_diverges_without_reaching(
+                            else_bb, then_bb, stop_bb, loop_ctx, emitted,
+                        );
+                        match (then_div, else_div) {
+                            (Some(_), None) => Some((then_bb, else_bb, false)),
+                            (None, Some(_)) => Some((else_bb, then_bb, true)),
+                            (Some(tn), Some(en)) if tn <= 4 && en <= 4 => None,
+                            (Some(tn), Some(en)) => {
+                                if en < tn {
+                                    Some((else_bb, then_bb, true))
+                                } else {
+                                    Some((then_bb, else_bb, false))
+                                }
+                            }
+                            (None, None) => None,
+                        }
+                    } else if let Some(m) = merge {
+                        if then_bb == m
+                            && else_bb != m
+                            && !emitted.contains(&else_bb)
+                            && self.visit_counts[else_bb] == 0
+                            && self.is_trivial_tail(m)
+                            && !self.is_trivial_trampoline(else_bb, Some(m))
+                        {
+                            Some((m, else_bb, false))
+                        } else if else_bb == m
+                            && then_bb != m
+                            && !emitted.contains(&then_bb)
+                            && self.visit_counts[then_bb] == 0
+                            && self.is_trivial_tail(m)
+                            && !self.is_trivial_trampoline(then_bb, Some(m))
+                        {
+                            Some((m, then_bb, true))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some((guard_bb, cont_bb, invert_cond)) = tail_guard {
+                        let mut guard_stmts = Vec::new();
+                        let mut guard_emitted = emitted.clone();
+                        self.emit_branch_edge(
+                            guard_bb,
+                            stop_bb,
+                            loop_ctx,
+                            &mut guard_emitted,
+                            depth + 1,
+                            &mut guard_stmts,
+                        );
+                        if !guard_stmts.is_empty() {
+                            let gcond = if invert_cond {
+                                invert_out_expr(cond_expr)
+                            } else {
+                                cond_expr
+                            };
+                            push_clean_if(gcond, guard_stmts, Vec::new(), out);
+                            cur = cont_bb;
+                            continue;
+                        }
+                        let mut cont_stmts = Vec::new();
+                        let mut cont_emitted = emitted.clone();
+                        self.emit_branch_edge(
+                            cont_bb,
+                            merge.or(stop_bb),
+                            loop_ctx,
+                            &mut cont_emitted,
+                            depth + 1,
+                            &mut cont_stmts,
+                        );
+                        if invert_cond {
+                            push_clean_if(cond_expr, cont_stmts, guard_stmts, out);
+                        } else {
+                            push_clean_if(cond_expr, guard_stmts, cont_stmts, out);
+                        }
+                        match merge {
+                            Some(m) if Some(m) != stop_bb => {
+                                cur = m;
+                                continue;
+                            }
+                            _ => return,
+                        }
+                    }
 
                     let mut then_stmts = Vec::new();
                     let mut else_stmts = Vec::new();
@@ -1642,4 +1825,136 @@ pub fn is_vm_bootstrap_func(func: &IrFunc, root_proto_id: ProtoId) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BasicBlock, ConstVal, IrCond, IrFunc, IrOp, ReturnVals};
+
+    #[test]
+    fn tail_guard_preserves_or_false_merge() {
+        // Represents `v = t.Toggle; if not v then v = false end; out.Value = v; return 1`
+        // where `merge` (bb2) has > 4 stmts or continues into a return block (not a trivial tail).
+        // `tail_guard` must NOT invert this into `if v then out.Value = v; return 1 end; v = false`.
+        let func = IrFunc {
+            proto_id: 1,
+            name: "test_or_false".into(),
+            num_params: 2,
+            is_vararg: false,
+            num_upvals: 0,
+            is_bootstrap: false,
+            is_native_jit: false,
+            entry: 0,
+            total_instrs_lifted: 0,
+            unlifted_instrs: 0,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    start_pc: 0,
+                    disp_id: 0,
+                    ops: vec![(
+                        0,
+                        IrOp::GetTable {
+                            dst: 3,
+                            tbl: IrVal::Reg(1),
+                            key: IrVal::Const(ConstVal::Str(b"Toggle".to_vec())),
+                        },
+                    )],
+                    term: Terminator::CondJump {
+                        cond: IrCond::Truthy(IrVal::Reg(3)),
+                        then_bb: 2,
+                        else_bb: 1,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    start_pc: 1,
+                    disp_id: 0,
+                    ops: vec![(
+                        1,
+                        IrOp::Move {
+                            dst: 3,
+                            src: IrVal::Const(ConstVal::Bool(false)),
+                        },
+                    )],
+                    term: Terminator::Jump(2),
+                },
+                BasicBlock {
+                    id: 2,
+                    start_pc: 2,
+                    disp_id: 0,
+                    ops: vec![
+                        (
+                            2,
+                            IrOp::SetTable {
+                                tbl: IrVal::Reg(2),
+                                key: IrVal::Const(ConstVal::Str(b"Value".to_vec())),
+                                val: IrVal::Reg(3),
+                            },
+                        ),
+                        (
+                            3,
+                            IrOp::SetTable {
+                                tbl: IrVal::Reg(2),
+                                key: IrVal::Const(ConstVal::Str(b"A".to_vec())),
+                                val: IrVal::Const(ConstVal::Num(1.0)),
+                            },
+                        ),
+                        (
+                            4,
+                            IrOp::SetTable {
+                                tbl: IrVal::Reg(2),
+                                key: IrVal::Const(ConstVal::Str(b"B".to_vec())),
+                                val: IrVal::Const(ConstVal::Num(2.0)),
+                            },
+                        ),
+                        (
+                            5,
+                            IrOp::SetTable {
+                                tbl: IrVal::Reg(2),
+                                key: IrVal::Const(ConstVal::Str(b"C".to_vec())),
+                                val: IrVal::Const(ConstVal::Num(3.0)),
+                            },
+                        ),
+                        (
+                            6,
+                            IrOp::SetTable {
+                                tbl: IrVal::Reg(2),
+                                key: IrVal::Const(ConstVal::Str(b"D".to_vec())),
+                                val: IrVal::Const(ConstVal::Num(4.0)),
+                            },
+                        ),
+                    ],
+                    term: Terminator::Return(ReturnVals::Fixed(vec![IrVal::Const(ConstVal::Num(
+                        1.0,
+                    ))])),
+                },
+            ],
+        };
+
+        let sf = structure_func(&func, HashMap::new(), None);
+        // The last statement at top level must be `return 1`, NOT `v = false` after an early return!
+        assert!(
+            matches!(sf.body.last(), Some(OutStmt::Return(_))),
+            "expected top-level body to end with Return, got: {:?}",
+            sf.body.last()
+        );
+        // Must contain an `if` (or `v or false` fallback) BEFORE `return 1`, not a return inside the `if`.
+        let has_return_inside_if = sf.body.iter().any(|s| match s {
+            OutStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                then_body.iter().any(|x| matches!(x, OutStmt::Return(_)))
+                    || else_body.iter().any(|x| matches!(x, OutStmt::Return(_)))
+            }
+            _ => false,
+        });
+        assert!(
+            !has_return_inside_if,
+            "or-false merge must not hijack continuation into an early-return if branch"
+        );
+    }
 }

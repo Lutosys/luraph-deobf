@@ -33,10 +33,17 @@ pub enum TableKey {
 /// Matches an infinite VM dispatcher loop: either `while true do ... end` or `repeat ... until false`.
 pub fn infinite_vm_loop_body(stmt: &Stmt) -> Option<&[Stmt]> {
     match stmt {
-        Stmt::While { cond, body } if matches!(cond.strip_parens(), Expr::Bool(true)) => {
+        Stmt::While { cond, body }
+            if matches!(
+                cond.strip_parens(),
+                Expr::Bool(true) | Expr::Num(_) | Expr::Str(_)
+            ) =>
+        {
             Some(body.as_slice())
         }
-        Stmt::Repeat { body, cond } if matches!(cond.strip_parens(), Expr::Bool(false)) => {
+        Stmt::Repeat { body, cond }
+            if matches!(cond.strip_parens(), Expr::Bool(false) | Expr::Nil) =>
+        {
             Some(body.as_slice())
         }
         _ => None,

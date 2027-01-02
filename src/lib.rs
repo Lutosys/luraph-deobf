@@ -9,6 +9,7 @@ pub mod opt;
 pub mod progress;
 pub mod roblox_api;
 pub mod roblox_enums;
+pub mod smc_patch;
 pub mod stage1;
 pub mod structurer;
 pub mod vm;

@@ -923,6 +923,10 @@ fn strip_junkie_wrapper(src: String) -> String {
         for &line in &lines[root_start..] {
             out_lines.push(line.to_string());
         }
+    } else if root_is_junkie && root_start < lines.len() {
+        if let Some(user_root) = extract_junkie_v3_inline_root(&lines[root_start..]) {
+            out_lines.extend(user_root);
+        }
     }
     // Trim excessive blank lines at EOF while keeping a final newline.
     while out_lines.last().map_or(false, |l| l.trim().is_empty()) {
@@ -931,6 +935,321 @@ fn strip_junkie_wrapper(src: String) -> String {
     let mut res = out_lines.join("\n");
     res.push('\n');
     res
+}
+
+/// Extract an embedded Junkie v3 top-level user script from a Junkie-wrapped root chunk.
+/// Junkie v3 places the user payload inline inside the auth wrapper's innermost guard scope
+/// (after the final `J2_*` check and before trailing `UserSettings():HasTag` / `J2_*` checks),
+/// with optional inline `pcall(_LPH_RT[N](key, "<buf_0x...>", ...))` checkpoint blocks.
+/// Pure-auth Junkie v2 roots return `None` so existing v2 stripping stays unchanged.
+fn extract_junkie_v3_inline_root(root_lines: &[&str]) -> Option<Vec<String>> {
+    let leading_tabs = |s: &str| -> usize { s.bytes().take_while(|&b| b == b'\t').count() };
+    let is_junkie_marker = |s: &str| -> bool {
+        s.contains("J2_")
+            || s.contains("JNKIE")
+            || s.contains("jnkie.com")
+            || s.contains("love.lua")
+            || s.contains("GetTutorialState")
+            || s.contains("HasTag")
+            || s.contains("_LPH_INTCOL")
+            || s.contains("_LPH_CHUNK")
+            || s.contains("SCRIPT_KEY")
+            || s.contains("EXECUTING")
+    };
+    let is_strong_user_anchor = |s: &str| -> bool {
+        if is_junkie_marker(s)
+            || s.contains("GetMemoryUsageMbForTag")
+            || s.contains("PerformanceStats")
+        {
+            return false;
+        }
+        s.contains("CreateWindow")
+            || s.contains("EditOpenButton")
+            || s.contains("AddTab")
+            || s.contains("AddToggle")
+            || s.contains("AddButton")
+            || s.contains("ScreenGui")
+            || s.contains("HumanoidRootPart")
+            || s.contains("CharacterAdded")
+            || s.contains("FireServer")
+            || s.contains("InvokeServer")
+            || s.contains("ViewportSize")
+            || s.contains("HomeTab")
+            || s.contains("MainTab")
+            || s.contains("BlatantTab")
+            || s.contains("SettingsTab")
+    };
+
+    let anchor_idx = root_lines.iter().position(|l| is_strong_user_anchor(l))?;
+
+    // Walk backward from the first user-payload anchor to determine the enclosing user block's
+    // indentation (`base_tabs`) and the preceding Junkie auth guard boundary.
+    let mut min_tabs = leading_tabs(root_lines[anchor_idx]);
+    let mut junkie_before: Option<usize> = None;
+    let mut i = anchor_idx;
+    while i > 0 {
+        i -= 1;
+        let line = root_lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_junkie_marker(line) {
+            junkie_before = Some(i);
+            break;
+        }
+        let t = leading_tabs(line);
+        if t < min_tabs {
+            min_tabs = t;
+        }
+    }
+    let base_tabs = min_tabs;
+
+    // Advance from the preceding Junkie marker past its enclosing `end` at `base_tabs`.
+    let mut user_start = match junkie_before {
+        Some(j) => {
+            let mut k = j + 1;
+            while k < anchor_idx {
+                let line = root_lines[k];
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && leading_tabs(line) <= base_tabs {
+                    if trimmed == "end" {
+                        k += 1;
+                    }
+                    break;
+                }
+                k += 1;
+            }
+            k
+        }
+        None => 0,
+    };
+    while user_start < root_lines.len() && root_lines[user_start].trim().is_empty() {
+        user_start += 1;
+    }
+    if user_start >= root_lines.len() || leading_tabs(root_lines[user_start]) < base_tabs {
+        return None;
+    }
+
+    let is_epilogue_usersettings = |idx: usize| -> bool {
+        let t = root_lines[idx].trim();
+        if !(t.ends_with("= UserSettings") || t.contains("UserSettings()")) {
+            return false;
+        }
+        let lim = (idx + 12).min(root_lines.len());
+        root_lines[idx..lim].iter().any(|l| {
+            let lt = leading_tabs(l);
+            (l.trim().is_empty() || lt >= base_tabs)
+                && (l.contains("HasTag") || l.contains("GetTutorialState"))
+        })
+    };
+
+    // Walk forward through the user block at `>= base_tabs` until the scope closes (`tabs < base_tabs`)
+    // or a trailing Junkie epilogue (`UserSettings():HasTag`, `J2_*`, `_LPH_INTCOL`, etc.) starts.
+    let mut user_end = user_start;
+    let mut last_top_stmt_start = user_start;
+    for idx in user_start..root_lines.len() {
+        let line = root_lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let t = leading_tabs(line);
+        if t < base_tabs {
+            break;
+        }
+        if t == base_tabs {
+            if is_junkie_marker(line) || is_epilogue_usersettings(idx) {
+                break;
+            }
+            if !matches!(trimmed, "end" | "else" | "}") && !trimmed.starts_with("elseif ") {
+                last_top_stmt_start = idx;
+            }
+        } else if is_junkie_marker(line) {
+            user_end = last_top_stmt_start;
+            break;
+        }
+        user_end = idx + 1;
+    }
+    while user_end > user_start && root_lines[user_end - 1].trim().is_empty() {
+        user_end -= 1;
+    }
+    if user_end <= user_start {
+        return None;
+    }
+
+    // Dedent the extracted user root block by `base_tabs`.
+    let dedented: Vec<String> = root_lines[user_start..user_end]
+        .iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                let strip = leading_tabs(line).min(base_tabs);
+                line[strip..].to_string()
+            }
+        })
+        .collect();
+
+    // Strip any inline Junkie v3 `pcall(_LPH_RT[N](key, "<buf_0x...>", byte_tbl, len))` checkpoints.
+    let cleaned = strip_inline_junkie_rt_blocks(&dedented);
+    let non_empty = cleaned.iter().filter(|l| !l.trim().is_empty()).count();
+    if non_empty < 30 {
+        return None;
+    }
+
+    // Only emit the extracted user root if it reparses cleanly as standalone Luau.
+    let candidate = cleaned.join("\n");
+    if crate::luau::parser::parse(candidate.as_bytes()).is_err() {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn strip_inline_junkie_rt_blocks(lines: &[String]) -> Vec<String> {
+    fn is_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+    fn parse_rt_load(s: &str) -> Option<&str> {
+        if s.starts_with('\t') {
+            return None;
+        }
+        let t = s.trim();
+        let (lhs, rhs) = t.split_once(" = _LPH_RT[")?;
+        let digits = rhs.strip_suffix(']')?;
+        if is_ident(lhs) && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            Some(lhs)
+        } else {
+            None
+        }
+    }
+    let has_hex24_field = |s: &str| -> bool {
+        let mut rest = s;
+        while let Some(pos) = rest.find("._") {
+            let after = &rest[pos + 2..];
+            let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            if hex_len >= 24 {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    };
+
+    let mut drop_mask = vec![false; lines.len()];
+    let mut i = 0usize;
+    while i < lines.len() {
+        if let Some(rt_var) = parse_rt_load(&lines[i]) {
+            let buf_lim = (i + 6).min(lines.len());
+            let has_buf = lines[i + 1..buf_lim]
+                .iter()
+                .any(|l| l.contains("\"<buf_0x"));
+            if has_buf {
+                // Walk backward up to 55 lines for the key-assembly sequence (`obj._<24hex>`).
+                let min_back = i.saturating_sub(55);
+                let mut block_start = i;
+                let mut j = i;
+                while j > min_back {
+                    j -= 1;
+                    let line = &lines[j];
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if line.starts_with('\t')
+                        || t == "end"
+                        || t.starts_with("if ")
+                        || t.starts_with("for ")
+                        || t.starts_with("while ")
+                        || t.contains("function(")
+                        || t.starts_with("return ")
+                    {
+                        break;
+                    }
+                    if has_hex24_field(t) {
+                        block_start = j;
+                    }
+                }
+                // Include an immediately preceding `<var> = pcall` assignment if present.
+                let mut pcall_var: Option<String> = None;
+                let mut p = block_start;
+                while p > 0 {
+                    p -= 1;
+                    let t = lines[p].trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if !lines[p].starts_with('\t') {
+                        if let Some(lhs) = t.strip_suffix(" = pcall") {
+                            if is_ident(lhs) {
+                                block_start = p;
+                                pcall_var = Some(lhs.to_string());
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                // Walk forward past the byte table, `<rt_var>(..., "<buf_0x...", ...)`, and `pcall(<rt_var>)`.
+                let max_fwd = (i + 90).min(lines.len());
+                let mut call_idx: Option<usize> = None;
+                for k in (i + 1)..max_fwd {
+                    let line = &lines[k];
+                    if !line.starts_with('\t')
+                        && line.contains("\"<buf_0x")
+                        && line.contains(&format!("{rt_var}("))
+                    {
+                        call_idx = Some(k);
+                        break;
+                    }
+                }
+                if let Some(ci) = call_idx {
+                    let mut block_end = ci;
+                    for k in (ci + 1)..max_fwd {
+                        let t = lines[k].trim();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if !lines[k].starts_with('\t') {
+                            let direct_pcall = t == format!("pcall({rt_var})");
+                            let indirect_pcall = pcall_var
+                                .as_deref()
+                                .map_or(false, |pv| t == format!("{pv}({rt_var})"));
+                            if direct_pcall || indirect_pcall {
+                                block_end = k;
+                            }
+                        }
+                        break;
+                    }
+                    for slot in &mut drop_mask[block_start..=block_end] {
+                        *slot = true;
+                    }
+                    i = block_end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if drop_mask[idx] {
+            continue;
+        }
+        if line.trim().is_empty()
+            && (out.is_empty() || out.last().map_or(false, |prev| prev.trim().is_empty()))
+        {
+            continue;
+        }
+        out.push(line.clone());
+    }
+    while out.last().map_or(false, |l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out
 }
 
 struct EmitCtx<'a> {
@@ -2625,4 +2944,81 @@ pub fn emit_luau_string(out: &mut String, bytes: &[u8]) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_junkie_wrapper_extracts_v3_inline_root_and_drops_v2_auth_root() {
+        // Junkie v2 pure-auth root: must be completely dropped while keeping user functions.
+        let v2_src = "\
+-- header
+local function fn1()
+\tlocal s = \"JNKIE\"
+\treturn s
+end
+
+local function fn2(arg)
+\treturn arg.GetService(arg, \"Players\")
+end
+
+local k = getgenv().SCRIPT_KEY
+if not k then
+\tloadstring(game:HttpGet(\"https://jnkie.com/sdk/love.lua\"))()
+\treturn
+end
+";
+        let v2_out = strip_junkie_wrapper(v2_src.to_string());
+        assert!(v2_out.contains("local function fn2(arg)"));
+        assert!(!v2_out.contains("JNKIE"));
+        assert!(!v2_out.contains("jnkie.com"));
+        assert!(!v2_out.contains("SCRIPT_KEY"));
+
+        // Junkie v3 inline user root: must extract, dedent, strip inline `_LPH_RT[125]`
+        // checkpoints and trailing `UserSettings():HasTag` / `J2_017`, and reparse cleanly.
+        let mut v3_root = String::new();
+        v3_root.push_str("-- header\n");
+        v3_root.push_str("local function fn1()\n\treturn \"JNKIE\"\nend\n\n");
+        v3_root.push_str("local function fn2(arg)\n\treturn arg.GetService(arg, \"Players\")\nend\n\n");
+        v3_root.push_str("local s = \"JNKIE\"\n");
+        v3_root.push_str("if ok then\n");
+        v3_root.push_str("\tif not packed then\n\t\tv(\"J2_194\")\n\tend\n\n");
+        v3_root.push_str("\tlocal win = lib:CreateWindow({ Title = \"Demo\" })\n");
+        v3_root.push_str("\twin:EditOpenButton({ Title = \"Open\" })\n");
+        for i in 0..32 {
+            v3_root.push_str(&format!("\tlocal x{} = {}\n", i, i));
+        }
+        v3_root.push_str("\tok7 = pcall\n");
+        v3_root.push_str("\tok4 = ok11._01d8f6cda71dba992f52002c\n");
+        v3_root.push_str("\theartbeat = _LPH_RT[125]\n");
+        v3_root.push_str("\tok5 = \"<buf_0x19af9>\"\n");
+        v3_root.push_str("\tresult3 = {\n\t\t1,\n\t\t2,\n\t}\n");
+        v3_root.push_str("\theartbeat = heartbeat(typeName2, \"<buf_0x19af9>\", result3, 268)\n");
+        v3_root.push_str("\tok7(heartbeat)\n");
+        v3_root.push_str("\tlocal tab = win:AddTab({ Title = \"Main\" })\n");
+        v3_root.push_str("\tok4 = UserSettings\n");
+        v3_root.push_str("\tn32 = ok4().HasTag\n");
+        v3_root.push_str("\tv(\"J2_017\")\n");
+        v3_root.push_str("end\n");
+
+        let v3_out = strip_junkie_wrapper(v3_root);
+        assert!(v3_out.contains("local function fn2(arg)"));
+        assert!(v3_out.contains("local win = lib:CreateWindow({ Title = \"Demo\" })"));
+        assert!(v3_out.contains("local tab = win:AddTab({ Title = \"Main\" })"));
+        assert!(
+            v3_out.lines().any(|l| l == "local win = lib:CreateWindow({ Title = \"Demo\" })"),
+            "extracted v3 user root must be dedented to 0 tabs"
+        );
+        assert!(!v3_out.contains("JNKIE"));
+        assert!(!v3_out.contains("J2_"));
+        assert!(!v3_out.contains("_LPH_RT"));
+        assert!(!v3_out.contains("<buf_0x"));
+        assert!(!v3_out.contains("HasTag"));
+        assert!(
+            crate::luau::parser::parse(v3_out.as_bytes()).is_ok(),
+            "stripped v3 output must reparse cleanly as Luau"
+        );
+    }
 }

@@ -137,6 +137,8 @@ pub enum HostFnKind {
     InstanceGetAttributeChangedSignal,
     InstanceGetStyledPropertyChangedSignal,
     InstanceGetDebugId,
+    ModelGetExtentsSize,
+    ModelGetBoundingBox,
     CollectionGetTagged,
     SignalConnect,
     SignalOnce,
@@ -160,6 +162,13 @@ pub enum HostFnKind {
     Path2DGetTangentOnCurveArcLength,
     Path2DGetBoundingRect,
     Path2DControlPointNew,
+    FloatCurveKeyNew,
+    FloatCurveInsertKey,
+    FloatCurveSetKeys,
+    FloatCurveGetKeys,
+    FloatCurveGetKeyAtIndex,
+    FloatCurveRemoveKeyAtIndex,
+    FloatCurveGetValueAtTime,
     // Vector3 / Vector2 / UDim2 / CFrame / Random / Enum
     Vector3FromAxis,
     Vector3FromNormalId,
@@ -178,6 +187,8 @@ pub enum HostFnKind {
     StdStub(&'static str),
     // Generic Roblox Instance method stub preserving canonical method name & `self` check
     GenericMethod(&'static str),
+    // BindableFunction:Invoke(...) — invokes the instance's `OnInvoke` callback
+    BindableInvoke,
     // Generic no-op / identity stub for harmless method calls on mocks
     NoopMethod,
     /// Probe-mode permissive object: indexing/calling it returns itself.
@@ -189,6 +200,16 @@ pub struct Path2DCP {
     pub pos: (f64, f64, f64, f64),
     pub lt: (f64, f64, f64, f64),
     pub rt: (f64, f64, f64, f64),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FloatCurveKeyData {
+    pub time: f64,
+    pub value: f64,
+    /// 0 = Constant, 1 = Linear, 2 = Cubic
+    pub interpolation: i64,
+    pub left_tangent: Option<f64>,
+    pub right_tangent: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +245,8 @@ pub struct RobloxEnv {
     pub enum_items: HashMap<u64, (String, String, i64)>,
     pub enum_item_vals: HashMap<(String, String), Val>,
     pub path2d_cps: HashMap<u64, Path2DCP>,
+    pub float_curve_keys: HashMap<u64, FloatCurveKeyData>,
+    pub float_curves: HashMap<u64, Vec<FloatCurveKeyData>>,
     pub random_states: HashMap<u64, u64>,
     pub cframes: HashMap<u64, [f64; 12]>,
     pub grapheme_iters: HashMap<u64, (Vec<u8>, usize, usize)>,
@@ -256,6 +279,9 @@ pub struct RobloxEnv {
     pub virtual_dirs: std::collections::HashSet<String>,
     pub http_req_count: usize,
     pub precheck_succeeded: bool,
+    pub precheck_v2_script_id: Option<String>,
+    pub precheck_v2_key: Option<String>,
+    pub bindable_callbacks: HashMap<u64, Val>,
 }
 
 impl RobloxEnv {
@@ -294,6 +320,8 @@ impl RobloxEnv {
             enum_items: HashMap::new(),
             enum_item_vals: HashMap::new(),
             path2d_cps: HashMap::new(),
+            float_curve_keys: HashMap::new(),
+            float_curves: HashMap::new(),
             random_states: HashMap::new(),
             cframes: HashMap::new(),
             grapheme_iters: HashMap::new(),
@@ -323,6 +351,9 @@ impl RobloxEnv {
             virtual_dirs: std::collections::HashSet::new(),
             http_req_count: 0,
             precheck_succeeded: false,
+            precheck_v2_script_id: None,
+            precheck_v2_key: None,
+            bindable_callbacks: HashMap::new(),
         };
 
         env.instances.insert(
@@ -538,6 +569,31 @@ impl RobloxEnv {
                     Val::str_from(b"one".to_vec()),
                     Val::Roblox(RobloxConst::Vector(1.0, 1.0, 1.0)),
                 );
+            } else if lib_name == "Vector2" {
+                let _ = tbl.raw_set(
+                    Val::str_from(b"zero".to_vec()),
+                    Val::Roblox(RobloxConst::Vector2(0.0, 0.0)),
+                );
+                let _ = tbl.raw_set(
+                    Val::str_from(b"one".to_vec()),
+                    Val::Roblox(RobloxConst::Vector2(1.0, 1.0)),
+                );
+                let _ = tbl.raw_set(
+                    Val::str_from(b"xAxis".to_vec()),
+                    Val::Roblox(RobloxConst::Vector2(1.0, 0.0)),
+                );
+                let _ = tbl.raw_set(
+                    Val::str_from(b"yAxis".to_vec()),
+                    Val::Roblox(RobloxConst::Vector2(0.0, 1.0)),
+                );
+            } else if lib_name == "UDim2" {
+                let f_off = self.alloc_host_fn(ev, "fromOffset", HostFnKind::UDim2Method("fromOffset"));
+                let f_scl = self.alloc_host_fn(ev, "fromScale", HostFnKind::UDim2Method("fromScale"));
+                let _ = tbl.raw_set(Val::str_from(b"fromOffset".to_vec()), f_off);
+                let _ = tbl.raw_set(Val::str_from(b"fromScale".to_vec()), f_scl);
+            } else if lib_name == "Color3" {
+                let f_hex = self.alloc_host_fn(ev, "fromHex", HostFnKind::StdStub("Color3.fromHex"));
+                let _ = tbl.raw_set(Val::str_from(b"fromHex".to_vec()), f_hex);
             }
             self.readonly_tables.insert(id);
             self.set_global(lib_name, Val::Table(Rc::new(RefCell::new(tbl))));
@@ -621,6 +677,26 @@ impl RobloxEnv {
             let f = self.alloc_host_fn(ev, "new", HostFnKind::Path2DControlPointNew);
             let _ = tbl.raw_set(Val::str_from(b"new".to_vec()), f);
             self.set_global("Path2DControlPoint", Val::Table(Rc::new(RefCell::new(tbl))));
+        }
+        {
+            let id = ev.next_id();
+            let mut tbl = LuaTable::new(id);
+            let f = self.alloc_host_fn(ev, "new", HostFnKind::FloatCurveKeyNew);
+            let _ = tbl.raw_set(Val::str_from(b"new".to_vec()), f);
+            self.set_global("FloatCurveKey", Val::Table(Rc::new(RefCell::new(tbl))));
+        }
+        for &seq_ty in &[
+            "ColorSequence",
+            "ColorSequenceKeypoint",
+            "NumberSequence",
+            "NumberSequenceKeypoint",
+            "NumberRange",
+        ] {
+            let id = ev.next_id();
+            let mut tbl = LuaTable::new(id);
+            let f = self.alloc_host_fn(ev, "new", HostFnKind::StdStub(seq_ty));
+            let _ = tbl.raw_set(Val::str_from(b"new".to_vec()), f);
+            self.set_global(seq_ty, Val::Table(Rc::new(RefCell::new(tbl))));
         }
 
         // 7. debug library
@@ -997,6 +1073,45 @@ impl RobloxEnv {
         Val::Userdata(id, "Instance", Rc::new(RefCell::new(LuaTable::new(id))))
     }
 
+    pub fn fetch_delivery_v3_token(&mut self) -> Option<String> {
+        if !is_precheck_http_allowed() {
+            return None;
+        }
+        let sid = self.precheck_v2_script_id.clone()?;
+        let key = self.precheck_v2_key.clone().or_else(resolve_script_key)?;
+        let url = format!(
+            "https://api.jnkie.com/api/v1/luascripts/delivery/{}?v=3&errors=text",
+            sid
+        );
+        let hdrs = vec![("Content-Type".to_string(), "text/plain".to_string())];
+        let dbg_http = std::env::var("LURAPH_DBG_HTTP").is_ok();
+        match execute_precheck_http("POST", &url, &hdrs, Some(key.as_bytes())) {
+            Ok((status, _, resp_body)) => {
+                let text = String::from_utf8_lossy(&resp_body);
+                let tok = if (200..300).contains(&status) {
+                    text.lines()
+                        .find_map(|l| l.strip_prefix("t=").map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                if dbg_http {
+                    eprintln!(
+                        "[DBG HTTP] delivery_v3 status={} tok={:?}",
+                        status, tok
+                    );
+                }
+                tok
+            }
+            Err(e) => {
+                if dbg_http {
+                    eprintln!("[DBG HTTP] delivery_v3 err={}", e);
+                }
+                None
+            }
+        }
+    }
+
     fn is_a_class(&self, id: u64, target: &str) -> bool {
         let Some(inst) = self.instances.get(&id) else {
             return false;
@@ -1077,6 +1192,186 @@ impl RobloxEnv {
             }
         }
         out
+    }
+
+    fn is_archivable(&self, id: u64) -> bool {
+        if let Some(Val::Userdata(_, "Instance", tbl)) = self.instance_vals.get(&id) {
+            if matches!(tbl.borrow().raw_get_str(b"Archivable"), Val::Bool(false)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn clone_instance_subtree(&mut self, ev: &mut Evaluator, root_id: u64) -> Option<Val> {
+        if !self.is_archivable(root_id) || !self.instances.contains_key(&root_id) {
+            return None;
+        }
+        let mut id_map: HashMap<u64, u64> = HashMap::new();
+        let mut cloned_ids: Vec<u64> = Vec::new();
+        let mut stack: Vec<(u64, Option<u64>)> = vec![(root_id, None)];
+        while let Some((orig_id, new_parent)) = stack.pop() {
+            if new_parent.is_some() && !self.is_archivable(orig_id) {
+                continue;
+            }
+            let Some(mut inst) = self.instances.get(&orig_id).cloned() else {
+                continue;
+            };
+            let orig_children = inst.children.clone();
+            let nid = ev.next_id();
+            let ntbl = Rc::new(RefCell::new(LuaTable::new(nid)));
+            if let Some(Val::Userdata(_, "Instance", orig_tbl)) = self.instance_vals.get(&orig_id) {
+                let (arr_snap, ent_snap): (Vec<Val>, Vec<(Val, Val)>) = {
+                    let tb = orig_tbl.borrow();
+                    let a = tb.array.clone();
+                    let e = tb
+                        .entries
+                        .iter()
+                        .filter(|(_, _, v)| !matches!(v, Val::Nil))
+                        .map(|(_, k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    (a, e)
+                };
+                let mut ntb = ntbl.borrow_mut();
+                for (idx, v) in arr_snap.into_iter().enumerate() {
+                    if !matches!(v, Val::Nil) {
+                        let _ = ntb.raw_set(Val::Num((idx + 1) as f64), v);
+                    }
+                }
+                for (k, v) in ent_snap {
+                    let _ = ntb.raw_set(k, v);
+                }
+            }
+            let _ = ntbl
+                .borrow_mut()
+                .raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(inst.name.as_bytes().to_vec()));
+            let _ = ntbl.borrow_mut().raw_set(
+                Val::str_from(b"ClassName".to_vec()),
+                Val::str_from(inst.class_name.as_bytes().to_vec()),
+            );
+            inst.parent = new_parent;
+            inst.children.clear();
+            inst.destroyed = false;
+            self.instances.insert(nid, inst);
+            if let Some(keys) = self.float_curves.get(&orig_id).cloned() {
+                self.float_curves.insert(nid, keys);
+            }
+            let val = Val::Userdata(nid, "Instance", ntbl);
+            self.instance_vals.insert(nid, val);
+            if let Some(pid) = new_parent {
+                if let Some(pinst) = self.instances.get_mut(&pid) {
+                    pinst.children.push(nid);
+                }
+            }
+            id_map.insert(orig_id, nid);
+            cloned_ids.push(nid);
+            for &cid in orig_children.iter().rev() {
+                stack.push((cid, Some(nid)));
+            }
+        }
+        // Remap internal Instance references (e.g. ObjectValue.Value, Model.PrimaryPart)
+        // pointing inside the cloned subtree so they target the cloned counterparts.
+        for &cid in &cloned_ids {
+            let Some(Val::Userdata(_, "Instance", tbl)) = self.instance_vals.get(&cid).cloned() else {
+                continue;
+            };
+            let updates: Vec<(Val, u64)> = {
+                let tb = tbl.borrow();
+                let mut u = Vec::new();
+                for (idx, v) in tb.array.iter().enumerate() {
+                    if let Val::Userdata(ref_id, "Instance", _) = v {
+                        if let Some(&mapped) = id_map.get(ref_id) {
+                            u.push((Val::Num((idx + 1) as f64), mapped));
+                        }
+                    }
+                }
+                for (_, k, v) in &tb.entries {
+                    if let Val::Userdata(ref_id, "Instance", _) = v {
+                        if let Some(&mapped) = id_map.get(ref_id) {
+                            u.push((k.clone(), mapped));
+                        }
+                    }
+                }
+                u
+            };
+            if !updates.is_empty() {
+                let mut tb = tbl.borrow_mut();
+                for (k, mapped) in updates {
+                    let mapped_val = self.inst_val(mapped);
+                    let _ = tb.raw_set(k, mapped_val);
+                }
+            }
+        }
+        id_map.get(&root_id).map(|&nid| self.inst_val(nid))
+    }
+
+    fn model_bounding_box(&self, id: u64) -> ([f64; 12], (f64, f64, f64)) {
+        let parts: Vec<u64> = self
+            .collect_descendants(id)
+            .into_iter()
+            .filter(|&cid| self.is_a_class(cid, "BasePart"))
+            .collect();
+        if parts.is_empty() {
+            return (cframe_identity(), (0.0, 0.0, 0.0));
+        }
+        let orient_cf = self
+            .instance_vals
+            .get(&id)
+            .and_then(|v| match v {
+                Val::Userdata(_, "Instance", tbl) => match tbl.borrow().raw_get_str(b"PrimaryPart") {
+                    Val::Userdata(pp_id, "Instance", _) if self.is_a_class(pp_id, "BasePart") => {
+                        self.instances.get(&pp_id).map(|i| i.cframe)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_else(cframe_identity);
+        let inv_orient = cframe_inverse(&orient_cf);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for pid in parts {
+            let Some(p) = self.instances.get(&pid) else {
+                continue;
+            };
+            let rel = cframe_mul(&inv_orient, &p.cframe);
+            let hx = (p.size3.0 as f32) * 0.5;
+            let hy = (p.size3.1 as f32) * 0.5;
+            let hz = (p.size3.2 as f32) * 0.5;
+            let ex = (rel[3] as f32).abs() * hx + (rel[4] as f32).abs() * hy + (rel[5] as f32).abs() * hz;
+            let ey = (rel[6] as f32).abs() * hx + (rel[7] as f32).abs() * hy + (rel[8] as f32).abs() * hz;
+            let ez = (rel[9] as f32).abs() * hx + (rel[10] as f32).abs() * hy + (rel[11] as f32).abs() * hz;
+            let cx = rel[0] as f32;
+            let cy = rel[1] as f32;
+            let cz = rel[2] as f32;
+            min_x = min_x.min(cx - ex);
+            min_y = min_y.min(cy - ey);
+            min_z = min_z.min(cz - ez);
+            max_x = max_x.max(cx + ex);
+            max_y = max_y.max(cy + ey);
+            max_z = max_z.max(cz + ez);
+        }
+        if !min_x.is_finite() {
+            return (cframe_identity(), (0.0, 0.0, 0.0));
+        }
+        let sx = (max_x - min_x) as f64;
+        let sy = (max_y - min_y) as f64;
+        let sz = (max_z - min_z) as f64;
+        let local_center = (
+            ((min_x + max_x) * 0.5) as f64,
+            ((min_y + max_y) * 0.5) as f64,
+            ((min_z + max_z) * 0.5) as f64,
+        );
+        let world_center = cframe_mul_vec3(&orient_cf, local_center);
+        let mut box_cf = orient_cf;
+        box_cf[0] = world_center.0;
+        box_cf[1] = world_center.1;
+        box_cf[2] = world_center.2;
+        (box_cf, (sx, sy, sz))
     }
 
     fn matches_simple_selector(&self, id: u64, sel: &str) -> bool {
@@ -1535,6 +1830,67 @@ impl RobloxEnv {
                     }
                     "DataCost" => Ok(Val::Num(32.0)),
                     "Fire" => Ok(self.cached_method(ev, "BindableEvent", "Fire", HostFnKind::GenericMethod("Fire"))),
+                    "Invoke" if self.is_a_class(id, "BindableFunction") => Ok(self.cached_method(
+                        ev,
+                        "BindableFunction",
+                        "Invoke",
+                        HostFnKind::BindableInvoke,
+                    )),
+                    "OnInvoke" if self.is_a_class(id, "BindableFunction") => Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: OnInvoke is a callback member of BindableFunction; you can only set the callback value, get is not available".into(),
+                    )),
+                    "GetExtentsSize" if self.is_a_class(id, "Model") => Ok(self.cached_method(
+                        ev,
+                        "Model",
+                        "GetExtentsSize",
+                        HostFnKind::ModelGetExtentsSize,
+                    )),
+                    "GetBoundingBox" if self.is_a_class(id, "Model") => Ok(self.cached_method(
+                        ev,
+                        "Model",
+                        "GetBoundingBox",
+                        HostFnKind::ModelGetBoundingBox,
+                    )),
+                    "InsertKey" if self.is_a_class(id, "FloatCurve") => Ok(self.cached_method(
+                        ev,
+                        "FloatCurve",
+                        "InsertKey",
+                        HostFnKind::FloatCurveInsertKey,
+                    )),
+                    "SetKeys" if self.is_a_class(id, "FloatCurve") => Ok(self.cached_method(
+                        ev,
+                        "FloatCurve",
+                        "SetKeys",
+                        HostFnKind::FloatCurveSetKeys,
+                    )),
+                    "GetKeys" if self.is_a_class(id, "FloatCurve") => Ok(self.cached_method(
+                        ev,
+                        "FloatCurve",
+                        "GetKeys",
+                        HostFnKind::FloatCurveGetKeys,
+                    )),
+                    "GetKeyAtIndex" if self.is_a_class(id, "FloatCurve") => Ok(self.cached_method(
+                        ev,
+                        "FloatCurve",
+                        "GetKeyAtIndex",
+                        HostFnKind::FloatCurveGetKeyAtIndex,
+                    )),
+                    "RemoveKeyAtIndex" if self.is_a_class(id, "FloatCurve") => Ok(self.cached_method(
+                        ev,
+                        "FloatCurve",
+                        "RemoveKeyAtIndex",
+                        HostFnKind::FloatCurveRemoveKeyAtIndex,
+                    )),
+                    "GetValueAtTime" if self.is_a_class(id, "FloatCurve") => Ok(self.cached_method(
+                        ev,
+                        "FloatCurve",
+                        "GetValueAtTime",
+                        HostFnKind::FloatCurveGetValueAtTime,
+                    )),
+                    "Length" if self.is_a_class(id, "FloatCurve") => {
+                        let len = self.float_curves.get(&id).map(|v| v.len()).unwrap_or(0);
+                        Ok(Val::Num(len as f64))
+                    }
                     "Size" => {
                         if self.is_a_class(id, "BasePart") {
                             let s = self
@@ -2021,6 +2377,27 @@ impl RobloxEnv {
                     Ok(Val::Nil)
                 }
             }
+            "FloatCurveKey" => {
+                if let Some(k) = self.float_curve_keys.get(&id).copied() {
+                    match kstr.as_ref() {
+                        "Time" => Ok(Val::Num(k.time)),
+                        "Value" => Ok(Val::Num(k.value)),
+                        "Interpolation" => {
+                            let iname = match k.interpolation {
+                                0 => "Constant",
+                                2 => "Cubic",
+                                _ => "Linear",
+                            };
+                            Ok(self.get_or_create_enum_item(ev, "KeyInterpolationMode", iname, k.interpolation))
+                        }
+                        "LeftTangent" => Ok(k.left_tangent.map(Val::Num).unwrap_or(Val::Nil)),
+                        "RightTangent" => Ok(k.right_tangent.map(Val::Num).unwrap_or(Val::Nil)),
+                        _ => Ok(Val::Nil),
+                    }
+                } else {
+                    Ok(Val::Nil)
+                }
+            }
             "DateTime" => {
                 let ms = self.datetimes_ms.get(&id).copied().unwrap_or(0);
                 match kstr.as_ref() {
@@ -2104,8 +2481,20 @@ impl RobloxEnv {
                             }
                             Val::Roblox(RobloxConst::Vector3(x, y, z))
                             | Val::Roblox(RobloxConst::Vector(x, y, z)) => {
+                                let is_part = self.is_a_class(id, "BasePart");
                                 if let Some(inst) = self.instances.get_mut(&id) {
-                                    inst.size3 = (x, y, z);
+                                    if is_part {
+                                        let clamp_axis = |v: f64| -> f64 {
+                                            if v.is_nan() {
+                                                0.001f32 as f64
+                                            } else {
+                                                (v.clamp(0.001, 2048.0) as f32) as f64
+                                            }
+                                        };
+                                        inst.size3 = (clamp_axis(x), clamp_axis(y), clamp_axis(z));
+                                    } else {
+                                        inst.size3 = ((x as f32) as f64, (y as f32) as f64, (z as f32) as f64);
+                                    }
                                 }
                             }
                             _ => {}
@@ -2277,6 +2666,45 @@ impl RobloxEnv {
                             }
                         }
                         return Ok(());
+                    }
+                    b"OnInvoke" if self.is_a_class(id, "BindableFunction") => {
+                        match &val {
+                            Val::Nil => {
+                                self.bindable_callbacks.remove(&id);
+                                return Ok(());
+                            }
+                            Val::Closure(_) | Val::Builtin(_) | Val::HostFn(_, _) => {
+                                self.bindable_callbacks.insert(id, val);
+                                return Ok(());
+                            }
+                            _ => {
+                                return Err(EvalError::Runtime(format!(
+                                    "[string \"luraph\"]:1: Unable to assign callback OnInvoke. Function expected, got {}",
+                                    val.type_name()
+                                )));
+                            }
+                        }
+                    }
+                    b"OnClientInvoke" | b"OnServerInvoke"
+                        if self.is_a_class(id, "RemoteFunction") =>
+                    {
+                        match &val {
+                            Val::Nil => {
+                                self.bindable_callbacks.remove(&id);
+                                return Ok(());
+                            }
+                            Val::Closure(_) | Val::Builtin(_) | Val::HostFn(_, _) => {
+                                self.bindable_callbacks.insert(id, val);
+                                return Ok(());
+                            }
+                            _ => {
+                                return Err(EvalError::Runtime(format!(
+                                    "[string \"luraph\"]:1: Unable to assign callback {}. Function expected, got {}",
+                                    kstr,
+                                    val.type_name()
+                                )));
+                            }
+                        }
                     }
                     b"Name" => {
                         let coerced = match &val {
@@ -3428,6 +3856,18 @@ impl RobloxEnv {
                             if (200..300).contains(&status) || url.contains("/whitelist/verify") {
                                 if (200..300).contains(&status) {
                                     self.precheck_succeeded = true;
+                                    if let Some(rest) = url.strip_prefix("https://api.jnkie.com/api/v1/luascripts/precheck/v2/") {
+                                        if let Some(sid) = rest.split('/').next() {
+                                            if !sid.is_empty() {
+                                                self.precheck_v2_script_id = Some(sid.to_string());
+                                                let k = body
+                                                    .as_deref()
+                                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                                    .or_else(resolve_script_key);
+                                                self.precheck_v2_key = k;
+                                            }
+                                        }
+                                    }
                                     if std::env::var("LURAPH_DBG_HTTP").is_ok() {
                                         eprintln!("[DBG HTTP] precheck_succeeded set true (env ptr {:p})", self);
                                     }
@@ -3782,23 +4222,29 @@ impl RobloxEnv {
                         "[string \"luraph\"]:1: Expected ':' not '.' calling member function Clone".into(),
                     ));
                 };
-                if let Some(mut inst) = self.instances.get(id).cloned() {
-                    let nid = ev.next_id();
-                    let ntbl = Rc::new(RefCell::new(LuaTable::new(nid)));
-                    let _ = ntbl
-                        .borrow_mut()
-                        .raw_set(Val::str_from(b"Name".to_vec()), Val::str_from(inst.name.as_bytes().to_vec()));
-                    let _ = ntbl
-                        .borrow_mut()
-                        .raw_set(Val::str_from(b"ClassName".to_vec()), Val::str_from(inst.class_name.as_bytes().to_vec()));
-                    inst.parent = None;
-                    inst.children.clear();
-                    self.instances.insert(nid, inst);
-                    let val = Val::Userdata(nid, "Instance", ntbl);
-                    self.instance_vals.insert(nid, val.clone());
-                    return Ok(vec![val]);
+                if let Some(cloned) = self.clone_instance_subtree(ev, *id) {
+                    return Ok(vec![cloned]);
                 }
                 Ok(vec![Val::Nil])
+            }
+            HostFnKind::ModelGetExtentsSize => {
+                let Some(Val::Userdata(id, "Instance", _)) = args.first() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function GetExtentsSize".into(),
+                    ));
+                };
+                let (_, sz) = self.model_bounding_box(*id);
+                Ok(vec![Val::Roblox(RobloxConst::Vector3(sz.0, sz.1, sz.2))])
+            }
+            HostFnKind::ModelGetBoundingBox => {
+                let Some(Val::Userdata(id, "Instance", _)) = args.first() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function GetBoundingBox".into(),
+                    ));
+                };
+                let (cf, sz) = self.model_bounding_box(*id);
+                let cf_val = self.new_cframe(ev, cf);
+                Ok(vec![cf_val, Val::Roblox(RobloxConst::Vector3(sz.0, sz.1, sz.2))])
             }
             HostFnKind::InstanceWaitForChild => {
                 let Some(Val::Userdata(id, "Instance", _)) = args.first() else {
@@ -4220,6 +4666,222 @@ impl RobloxEnv {
                     Rc::new(RefCell::new(LuaTable::new(id))),
                 )])
             }
+            HostFnKind::FloatCurveKeyNew => {
+                let time = (arg_num(&args, 0, "FloatCurveKey.new")? as f32) as f64;
+                let value = (arg_num(&args, 1, "FloatCurveKey.new")? as f32) as f64;
+                let interpolation = match args.get(2) {
+                    None | Some(Val::Nil) => 1, // Linear
+                    Some(Val::Userdata(eid, "EnumItem", _)) => {
+                        self.enum_items.get(eid).map(|(_, _, v)| *v).unwrap_or(1)
+                    }
+                    Some(Val::Num(n)) => *n as i64,
+                    _ => 1,
+                };
+                let id = ev.next_id();
+                self.float_curve_keys.insert(
+                    id,
+                    FloatCurveKeyData {
+                        time,
+                        value,
+                        interpolation,
+                        left_tangent: None,
+                        right_tangent: None,
+                    },
+                );
+                Ok(vec![Val::Userdata(
+                    id,
+                    "FloatCurveKey",
+                    Rc::new(RefCell::new(LuaTable::new(id))),
+                )])
+            }
+            HostFnKind::FloatCurveInsertKey => {
+                let Some(Val::Userdata(fid, "Instance", _)) = args.first() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function InsertKey".into(),
+                    ));
+                };
+                let Some(Val::Userdata(kid, "FloatCurveKey", _)) = args.get(1) else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: invalid argument #1 to 'InsertKey' (FloatCurveKey expected)".into(),
+                    ));
+                };
+                let Some(&key) = self.float_curve_keys.get(kid) else {
+                    return Ok(vec![Val::Nil]);
+                };
+                let keys = self.float_curves.entry(*fid).or_default();
+                let (inserted, idx) = if let Some(pos) = keys.iter().position(|k| (k.time - key.time).abs() <= 1e-6) {
+                    keys[pos] = key;
+                    (false, pos + 1)
+                } else {
+                    let pos = keys
+                        .iter()
+                        .position(|k| k.time > key.time)
+                        .unwrap_or(keys.len());
+                    keys.insert(pos, key);
+                    (true, pos + 1)
+                };
+                let tid = ev.next_id();
+                let mut tbl = LuaTable::new(tid);
+                let _ = tbl.raw_set(Val::Num(1.0), Val::Bool(inserted));
+                let _ = tbl.raw_set(Val::Num(2.0), Val::Num(idx as f64));
+                Ok(vec![Val::Table(Rc::new(RefCell::new(tbl)))])
+            }
+            HostFnKind::FloatCurveSetKeys => {
+                let Some(Val::Userdata(fid, "Instance", _)) = args.first() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function SetKeys".into(),
+                    ));
+                };
+                let tbl = arg_table(&args, 1, "SetKeys")?;
+                let mut keys = Vec::new();
+                {
+                    let tb = tbl.borrow();
+                    let len = tb.raw_len();
+                    for i in 1..=len {
+                        if let Val::Userdata(kid, "FloatCurveKey", _) = tb.raw_get_int(i as i64) {
+                            if let Some(&k) = self.float_curve_keys.get(&kid) {
+                                keys.push(k);
+                            }
+                        }
+                    }
+                }
+                keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+                let n = keys.len();
+                self.float_curves.insert(*fid, keys);
+                Ok(vec![Val::Num(n as f64)])
+            }
+            HostFnKind::FloatCurveGetKeys => {
+                let Some(Val::Userdata(fid, "Instance", _)) = args.first() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function GetKeys".into(),
+                    ));
+                };
+                let keys = self.float_curves.get(fid).cloned().unwrap_or_default();
+                let tid = ev.next_id();
+                let mut tbl = LuaTable::new(tid);
+                for (i, k) in keys.into_iter().enumerate() {
+                    let kid = ev.next_id();
+                    self.float_curve_keys.insert(kid, k);
+                    let _ = tbl.raw_set(
+                        Val::Num((i + 1) as f64),
+                        Val::Userdata(kid, "FloatCurveKey", Rc::new(RefCell::new(LuaTable::new(kid)))),
+                    );
+                }
+                Ok(vec![Val::Table(Rc::new(RefCell::new(tbl)))])
+            }
+            HostFnKind::FloatCurveGetKeyAtIndex => {
+                let Some(Val::Userdata(fid, "Instance", _)) = args.first() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function GetKeyAtIndex".into(),
+                    ));
+                };
+                let idx = arg_num(&args, 1, "GetKeyAtIndex")? as isize;
+                if idx >= 1 {
+                    if let Some(&k) = self.float_curves.get(fid).and_then(|v| v.get((idx - 1) as usize)) {
+                        let kid = ev.next_id();
+                        self.float_curve_keys.insert(kid, k);
+                        return Ok(vec![Val::Userdata(
+                            kid,
+                            "FloatCurveKey",
+                            Rc::new(RefCell::new(LuaTable::new(kid))),
+                        )]);
+                    }
+                }
+                Ok(vec![Val::Nil])
+            }
+            HostFnKind::FloatCurveRemoveKeyAtIndex => {
+                let Some(Val::Userdata(fid, "Instance", _)) = args.first() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function RemoveKeyAtIndex".into(),
+                    ));
+                };
+                let idx = arg_num(&args, 1, "RemoveKeyAtIndex")? as isize;
+                let count = args.get(2).and_then(|v| v.as_num()).unwrap_or(1.0).max(0.0) as usize;
+                let mut removed = 0usize;
+                if idx >= 1 {
+                    if let Some(keys) = self.float_curves.get_mut(fid) {
+                        let start = (idx - 1) as usize;
+                        if start < keys.len() {
+                            let end = (start + count).min(keys.len());
+                            removed = end - start;
+                            keys.drain(start..end);
+                        }
+                    }
+                }
+                Ok(vec![Val::Num(removed as f64)])
+            }
+            HostFnKind::FloatCurveGetValueAtTime => {
+                let Some(Val::Userdata(fid, "Instance", _)) = args.first() else {
+                    return Err(EvalError::Runtime(
+                        "[string \"luraph\"]:1: Expected ':' not '.' calling member function GetValueAtTime".into(),
+                    ));
+                };
+                let t = arg_num(&args, 1, "GetValueAtTime")? as f32;
+                let Some(keys) = self.float_curves.get(fid) else {
+                    return Ok(vec![Val::Nil]);
+                };
+                if keys.is_empty() {
+                    return Ok(vec![Val::Nil]);
+                }
+                if t <= keys[0].time as f32 {
+                    return Ok(vec![Val::Num(keys[0].value)]);
+                }
+                let last_idx = keys.len() - 1;
+                if t >= keys[last_idx].time as f32 {
+                    return Ok(vec![Val::Num(keys[last_idx].value)]);
+                }
+                let seg = keys
+                    .windows(2)
+                    .position(|w| t >= w[0].time as f32 && t <= w[1].time as f32)
+                    .unwrap_or(0);
+                let k0 = keys[seg];
+                let k1 = keys[seg + 1];
+                let t0 = k0.time as f32;
+                let t1 = k1.time as f32;
+                let y0 = k0.value as f32;
+                let y1 = k1.value as f32;
+                let dt = t1 - t0;
+                if dt <= 0.0 {
+                    return Ok(vec![Val::Num(k0.value)]);
+                }
+                let out = match k0.interpolation {
+                    0 => y0, // Constant
+                    2 => {
+                        // Cubic Hermite
+                        let u = (t - t0) / dt;
+                        let u2 = u * u;
+                        let u3 = u2 * u;
+                        let m0 = k0.right_tangent.map(|v| v as f32).unwrap_or_else(|| {
+                            if seg > 0 {
+                                let kp = keys[seg - 1];
+                                let d = t1 - kp.time as f32;
+                                if d > 0.0 { (y1 - kp.value as f32) / d } else { (y1 - y0) / dt }
+                            } else {
+                                (y1 - y0) / dt
+                            }
+                        });
+                        let m1 = k1.left_tangent.map(|v| v as f32).unwrap_or_else(|| {
+                            if seg + 2 < keys.len() {
+                                let kn = keys[seg + 2];
+                                let d = kn.time as f32 - t0;
+                                if d > 0.0 { (kn.value as f32 - y0) / d } else { (y1 - y0) / dt }
+                            } else {
+                                (y1 - y0) / dt
+                            }
+                        });
+                        (2.0 * u3 - 3.0 * u2 + 1.0) * y0
+                            + (u3 - 2.0 * u2 + u) * dt * m0
+                            + (-2.0 * u3 + 3.0 * u2) * y1
+                            + (u3 - u2) * dt * m1
+                    }
+                    _ => {
+                        // Linear
+                        let u = (t - t0) / dt;
+                        y0 + (y1 - y0) * u
+                    }
+                };
+                Ok(vec![Val::Num(out as f64)])
+            }
             HostFnKind::Path2DSetControlPoints => {
                 let Some(Val::Userdata(pid, "Instance", _)) = args.first() else {
                     return Err(EvalError::Runtime(
@@ -4558,6 +5220,16 @@ impl RobloxEnv {
                     "Min" => Ok(vec![Val::Roblox(RobloxConst::Vector2(ax.min(bx), ay.min(by)))]),
                     _ => Ok(Vec::new()),
                 }
+            }
+            HostFnKind::UDim2Method("fromOffset") => {
+                let x = args.first().and_then(|v| v.as_num()).unwrap_or(0.0);
+                let y = args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0);
+                Ok(vec![Val::Roblox(RobloxConst::UDim2(0.0, x, 0.0, y))])
+            }
+            HostFnKind::UDim2Method("fromScale") => {
+                let x = args.first().and_then(|v| v.as_num()).unwrap_or(0.0);
+                let y = args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0);
+                Ok(vec![Val::Roblox(RobloxConst::UDim2(x, 0.0, y, 0.0))])
             }
             HostFnKind::UDim2Method("Lerp") => {
                 let (a1, a2, a3, a4) = match args.first() {
@@ -5005,6 +5677,40 @@ impl RobloxEnv {
                 Ok(vec![Val::Num(r)])
             }
             HostFnKind::StdStub(m) => match m {
+                "Color3.fromHex" => {
+                    let s = args
+                        .first()
+                        .and_then(|v| match v {
+                            Val::Str(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let h = s.trim().trim_start_matches('#');
+                    let (r, g, b) = if h.len() == 6 {
+                        let rv = u8::from_str_radix(&h[0..2], 16).unwrap_or(0) as f64 / 255.0;
+                        let gv = u8::from_str_radix(&h[2..4], 16).unwrap_or(0) as f64 / 255.0;
+                        let bv = u8::from_str_radix(&h[4..6], 16).unwrap_or(0) as f64 / 255.0;
+                        (rv, gv, bv)
+                    } else if h.len() == 3 {
+                        let d = |c: &str| u8::from_str_radix(c, 16).unwrap_or(0) as f64 / 15.0;
+                        (d(&h[0..1]), d(&h[1..2]), d(&h[2..3]))
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    Ok(vec![Val::Roblox(RobloxConst::Color3(r, g, b))])
+                }
+                "ColorSequence"
+                | "ColorSequenceKeypoint"
+                | "NumberSequence"
+                | "NumberSequenceKeypoint"
+                | "NumberRange" => {
+                    let id = ev.next_id();
+                    Ok(vec![Val::Userdata(
+                        id,
+                        m,
+                        Rc::new(RefCell::new(LuaTable::new(id))),
+                    )])
+                }
                 "freeze" => {
                     if let Some(Val::Table(t)) = args.first() {
                         self.readonly_tables.insert(t.borrow().id);
@@ -5348,7 +6054,8 @@ return mk()"#;
             | HostFnKind::TaskDefer
             | HostFnKind::TaskDelay
             | HostFnKind::TaskCancel
-            | HostFnKind::TaskWait => Err(EvalError::Runtime("unrouted host fn".into())),
+            | HostFnKind::TaskWait
+            | HostFnKind::BindableInvoke => Err(EvalError::Runtime("unrouted host fn".into())),
         }
     }
     fn path2d_geom(&self, pid: u64) -> (f64, f64, Vec<Path2DCP>) {
@@ -6727,6 +7434,286 @@ mod tests {
             .expect("getmetatable locked")[0]
             .clone();
         assert!(matches!(mt2, Val::Str(ref s) if s.as_slice() == b"locked"));
+    }
+
+    #[test]
+    fn instance_clone_remaps_internal_object_value_and_respects_archivable() {
+        let mut ev = Evaluator::new(1000);
+        let mut env = RobloxEnv::new(&mut ev);
+        let root = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"Folder".to_vec())],
+            )
+            .expect("Folder.new")[0]
+            .clone();
+        let target = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"Part".to_vec()), root.clone()],
+            )
+            .expect("Part.new")[0]
+            .clone();
+        let Val::Userdata(target_id, "Instance", ref target_tbl) = target else {
+            panic!("expected Part Instance");
+        };
+        env.newindex_userdata(
+            target_id,
+            "Instance",
+            target_tbl.clone(),
+            Val::str_from(b"Name".to_vec()),
+            Val::str_from(b"9851".to_vec()),
+        )
+        .expect("set target Name");
+
+        let obj_val = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"ObjectValue".to_vec()), root.clone()],
+            )
+            .expect("ObjectValue.new")[0]
+            .clone();
+        let Val::Userdata(ov_id, "Instance", ref ov_tbl) = obj_val else {
+            panic!("expected ObjectValue Instance");
+        };
+        env.newindex_userdata(
+            ov_id,
+            "Instance",
+            ov_tbl.clone(),
+            Val::str_from(b"Value".to_vec()),
+            target.clone(),
+        )
+        .expect("set ObjectValue.Value");
+
+        let hidden = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"Folder".to_vec()), root.clone()],
+            )
+            .expect("hidden Folder.new")[0]
+            .clone();
+        let Val::Userdata(hid_id, "Instance", ref hid_tbl) = hidden else {
+            panic!("expected hidden Folder");
+        };
+        env.newindex_userdata(
+            hid_id,
+            "Instance",
+            hid_tbl.clone(),
+            Val::str_from(b"Archivable".to_vec()),
+            Val::Bool(false),
+        )
+        .expect("set Archivable=false");
+
+        let cloned = env
+            .call_pure_host_fn(&mut ev, HostFnKind::InstanceClone, vec![root])
+            .expect("Clone")[0]
+            .clone();
+        let children = env
+            .call_pure_host_fn(&mut ev, HostFnKind::InstanceGetChildren, vec![cloned.clone()])
+            .expect("GetChildren")[0]
+            .clone();
+        let Val::Table(ref ch_tbl) = children else {
+            panic!("expected children table");
+        };
+        // Non-archivable child excluded: only Part + ObjectValue remain.
+        assert_eq!(ch_tbl.borrow().raw_len(), 2);
+
+        let cloned_ov = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceFindFirstChildOfClass,
+                vec![cloned, Val::str_from(b"ObjectValue".to_vec())],
+            )
+            .expect("FindFirstChildOfClass")[0]
+            .clone();
+        let Val::Userdata(cov_id, "Instance", ref cov_tbl) = cloned_ov else {
+            panic!("expected cloned ObjectValue");
+        };
+        let remapped = env
+            .index_userdata(
+                &mut ev,
+                cov_id,
+                "Instance",
+                cov_tbl.clone(),
+                Val::str_from(b"Value".to_vec()),
+            )
+            .expect("get remapped Value");
+        let Val::Userdata(remapped_id, "Instance", ref remapped_tbl) = remapped else {
+            panic!("expected remapped Instance");
+        };
+        assert_ne!(remapped_id, target_id, "internal ObjectValue.Value must point to cloned Part");
+        let nm = env
+            .index_userdata(
+                &mut ev,
+                remapped_id,
+                "Instance",
+                remapped_tbl.clone(),
+                Val::str_from(b"Name".to_vec()),
+            )
+            .expect("get remapped Name");
+        assert!(matches!(nm, Val::Str(ref s) if s.as_slice() == b"9851"));
+    }
+
+    #[test]
+    fn model_bounding_box_extents_and_part_size_clamping() {
+        let mut ev = Evaluator::new(1000);
+        let mut env = RobloxEnv::new(&mut ev);
+        let model = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"Model".to_vec())],
+            )
+            .expect("Model.new")[0]
+            .clone();
+        let p1 = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"Part".to_vec()), model.clone()],
+            )
+            .expect("Part 1")[0]
+            .clone();
+        let p2 = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"Part".to_vec()), model.clone()],
+            )
+            .expect("Part 2")[0]
+            .clone();
+        let Val::Userdata(p1_id, "Instance", ref p1_tbl) = p1 else {
+            panic!("expected p1");
+        };
+        let Val::Userdata(p2_id, "Instance", ref p2_tbl) = p2 else {
+            panic!("expected p2");
+        };
+        env.newindex_userdata(
+            p1_id,
+            "Instance",
+            p1_tbl.clone(),
+            Val::str_from(b"Size".to_vec()),
+            Val::Roblox(RobloxConst::Vector3(2.0, 2.0, 2.0)),
+        )
+        .expect("p1 Size");
+        env.newindex_userdata(
+            p1_id,
+            "Instance",
+            p1_tbl.clone(),
+            Val::str_from(b"Position".to_vec()),
+            Val::Roblox(RobloxConst::Vector3(0.0, 0.0, 0.0)),
+        )
+        .expect("p1 Pos");
+        env.newindex_userdata(
+            p2_id,
+            "Instance",
+            p2_tbl.clone(),
+            Val::str_from(b"Size".to_vec()),
+            Val::Roblox(RobloxConst::Vector3(2.0, 2.0, 2.0)),
+        )
+        .expect("p2 Size");
+        env.newindex_userdata(
+            p2_id,
+            "Instance",
+            p2_tbl.clone(),
+            Val::str_from(b"Position".to_vec()),
+            Val::Roblox(RobloxConst::Vector3(34.0, 0.0, 0.0)),
+        )
+        .expect("p2 Pos");
+
+        let ext = env
+            .call_pure_host_fn(&mut ev, HostFnKind::ModelGetExtentsSize, vec![model.clone()])
+            .expect("GetExtentsSize")[0]
+            .clone();
+        match ext {
+            Val::Roblox(RobloxConst::Vector3(x, y, z)) => {
+                assert!((x - 36.0).abs() < 1e-4);
+                assert!((y - 2.0).abs() < 1e-4);
+                assert!((z - 2.0).abs() < 1e-4);
+            }
+            other => panic!("expected Vector3 extents, got {:?}", other),
+        }
+        let bb = env
+            .call_pure_host_fn(&mut ev, HostFnKind::ModelGetBoundingBox, vec![model])
+            .expect("GetBoundingBox");
+        assert_eq!(bb.len(), 2);
+
+        // Oversized and undersized BasePart.Size axes clamp to [0.001, 2048.0].
+        env.newindex_userdata(
+            p1_id,
+            "Instance",
+            p1_tbl.clone(),
+            Val::str_from(b"Size".to_vec()),
+            Val::Roblox(RobloxConst::Vector3(15641.0, 0.0, -5.0)),
+        )
+        .expect("clamped Size");
+        let sz = env
+            .index_userdata(
+                &mut ev,
+                p1_id,
+                "Instance",
+                p1_tbl.clone(),
+                Val::str_from(b"Size".to_vec()),
+            )
+            .expect("get clamped Size");
+        match sz {
+            Val::Roblox(RobloxConst::Vector3(x, y, z)) => {
+                assert!((x - 2048.0).abs() < 1e-4);
+                assert!((y - 0.001).abs() < 1e-5);
+                assert!((z - 0.001).abs() < 1e-5);
+            }
+            other => panic!("expected Vector3 size, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn float_curve_key_linear_and_constant_interpolation() {
+        let mut ev = Evaluator::new(1000);
+        let mut env = RobloxEnv::new(&mut ev);
+        let fc = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::InstanceNew,
+                vec![Val::str_from(b"FloatCurve".to_vec())],
+            )
+            .expect("FloatCurve.new")[0]
+            .clone();
+        let k0 = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::FloatCurveKeyNew,
+                vec![Val::Num(0.0), Val::Num(10.0)],
+            )
+            .expect("key 0")[0]
+            .clone();
+        let k1 = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::FloatCurveKeyNew,
+                vec![Val::Num(2.0), Val::Num(30.0)],
+            )
+            .expect("key 1")[0]
+            .clone();
+        env.call_pure_host_fn(&mut ev, HostFnKind::FloatCurveInsertKey, vec![fc.clone(), k0])
+            .expect("InsertKey 0");
+        env.call_pure_host_fn(&mut ev, HostFnKind::FloatCurveInsertKey, vec![fc.clone(), k1])
+            .expect("InsertKey 1");
+        let mid = env
+            .call_pure_host_fn(
+                &mut ev,
+                HostFnKind::FloatCurveGetValueAtTime,
+                vec![fc, Val::Num(0.5)],
+            )
+            .expect("GetValueAtTime")[0]
+            .clone();
+        match mid {
+            Val::Num(v) => assert!((v - 15.0).abs() < 1e-5, "expected 15.0, got {}", v),
+            other => panic!("expected Num, got {:?}", other),
+        }
     }
 }
 

@@ -446,6 +446,9 @@ pub fn call_builtin_hosted<'h>(
                 ));
             }
             let src = arg_str(&args, 0, "loadstring")?.to_vec();
+            if let Some(h) = host.as_deref_mut() {
+                h.on_loadstring(&src);
+            }
             match crate::luau::parse(&src) {
                 Ok(chunk) => {
                     let body = Rc::new(crate::luau::ast::FuncBody {
@@ -1863,11 +1866,10 @@ fn lua_gsub<'h>(
             break;
         }
         let mut caps = vec![(None, None); cap_count];
-        let matched = if last_match_end == Some(pos) {
-            None
-        } else {
-            match_nodes(s, pos, &nodes, 0, &mut caps)
-        };
+        // Match Lua/Luau `str_gsub`: only skip a zero-length match at the previous match's end
+        // (`end == last_match_end`); adjacent non-empty matches (`end > pos`) must still match.
+        let matched = match_nodes(s, pos, &nodes, 0, &mut caps)
+            .filter(|&end| last_match_end != Some(end));
         if let Some(end) = matched {
             count += 1;
             let whole = &s[pos..end];
